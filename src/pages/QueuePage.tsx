@@ -1,0 +1,458 @@
+import { useEffect, useMemo, useState } from 'react';
+import {
+  Calendar,
+  ExternalLink,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  XCircle,
+} from 'lucide-react';
+import { apiRequest, formatDateId } from '../api';
+import { PlatformIcon, platformLabel, StatusIndicator } from '../components/PlatformIcons';
+import type { PlatformId, PublishJob } from '../types';
+
+const STATUS_TABS = [
+  'Semua',
+  'Scheduled',
+  'Queued',
+  'Uploading',
+  'Processing',
+  'Published',
+  'Failed',
+  'Cancelled',
+  'Action Required',
+  'Draft',
+] as const;
+
+export function QueuePage({ timezone }: { timezone: string }) {
+  const [jobs, setJobs] = useState<PublishJob[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [statusFilter, setStatusFilter] = useState<string>('Semua');
+  const [platformFilter, setPlatformFilter] = useState<string>('all');
+  const [accountFilter, setAccountFilter] = useState<string>('all');
+  const [dateFilter, setDateFilter] = useState<string>('');
+  const [search, setSearch] = useState('');
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [rescheduleJob, setRescheduleJob] = useState<PublishJob | null>(null);
+  const [rescheduleTime, setRescheduleTime] = useState('');
+  const [busyMsg, setBusyMsg] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const loadJobs = async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await apiRequest<{ jobs: PublishJob[] }>('/api/queue');
+      setJobs(res.jobs);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Gagal memuat antrean.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadJobs();
+  }, []);
+
+  const uniqueAccounts = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const j of jobs) {
+      map.set(j.social_account_id, j.account_name);
+    }
+    return Array.from(map.entries());
+  }, [jobs]);
+
+  const filtered = useMemo(() => {
+    return jobs.filter((j) => {
+      if (statusFilter !== 'Semua' && j.status !== statusFilter) return false;
+      if (platformFilter !== 'all' && j.platform !== platformFilter) return false;
+      if (accountFilter !== 'all' && j.social_account_id !== accountFilter) return false;
+      if (dateFilter && !j.scheduled_for.startsWith(dateFilter)) return false;
+      if (search.trim()) {
+        const q = search.toLowerCase();
+        const hit =
+          j.title.toLowerCase().includes(q) ||
+          j.account_name.toLowerCase().includes(q) ||
+          (j.error_message || '').toLowerCase().includes(q);
+        if (!hit) return false;
+      }
+      return true;
+    });
+  }, [jobs, statusFilter, platformFilter, accountFilter, dateFilter, search]);
+
+  const toggleSelect = (id: string) => {
+    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  };
+
+  const toggleSelectAll = () => {
+    if (selectedIds.length === filtered.length) {
+      setSelectedIds([]);
+    } else {
+      setSelectedIds(filtered.map((j) => j.id));
+    }
+  };
+
+  const runAction = async (fn: () => Promise<void>, message: string) => {
+    setBusyMsg(message);
+    setError(null);
+    try {
+      await fn();
+      await loadJobs();
+      setSelectedIds([]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Aksi gagal.');
+    } finally {
+      setBusyMsg(null);
+    }
+  };
+
+  const handleBulk = (action: 'retry' | 'cancel') => {
+    if (selectedIds.length === 0) return;
+    void runAction(
+      () =>
+        apiRequest('/api/queue/bulk', {
+          method: 'POST',
+          body: JSON.stringify({ jobIds: selectedIds, action }),
+        }).then(() => undefined),
+      action === 'retry' ? 'Mengulangi job terpilih...' : 'Membatalkan job terpilih...'
+    );
+  };
+
+  const handleRescheduleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!rescheduleJob || !rescheduleTime) return;
+    const iso = new Date(rescheduleTime).toISOString();
+    void runAction(async () => {
+      await apiRequest(`/api/queue/${rescheduleJob.id}/reschedule`, {
+        method: 'POST',
+        body: JSON.stringify({ scheduledFor: iso }),
+      });
+      setRescheduleJob(null);
+    }, 'Menyimpan jadwal baru...');
+  };
+
+  return (
+    <div className="space-y-5">
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-bold tracking-tight">Antrean Publikasi</h1>
+          <p className="text-sm text-zinc-600 dark:text-zinc-400">
+            Pantau status setiap platform secara independen, ulangi kegagalan, atau atur ulang jadwal.
+          </p>
+        </div>
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() =>
+              void runAction(
+                () => apiRequest('/api/queue/run-now', { method: 'POST' }).then(() => undefined),
+                'Memproses antrean aktif...'
+              )
+            }
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-yellow-400 hover:bg-yellow-300 text-zinc-950 transition-colors"
+          >
+            <Play className="w-3.5 h-3.5" />
+            <span>Jalankan Antrean Sekarang</span>
+          </button>
+          <button
+            type="button"
+            onClick={loadJobs}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span>Segarkan</span>
+          </button>
+        </div>
+      </div>
+
+      {error && (
+        <div className="p-3 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-xs text-red-700 dark:text-red-300">
+          {error}
+        </div>
+      )}
+      {busyMsg && (
+        <div className="p-3 rounded-xl bg-amber-50 dark:bg-yellow-950/20 border border-amber-200 dark:border-yellow-900 text-xs text-amber-800 dark:text-yellow-300">
+          {busyMsg}
+        </div>
+      )}
+
+      {/* Status Segmented Tabs */}
+      <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+        {STATUS_TABS.map((tab) => {
+          const active = statusFilter === tab;
+          return (
+            <button
+              key={tab}
+              type="button"
+              onClick={() => setStatusFilter(tab)}
+              className={`px-3 py-1.5 text-xs font-medium rounded-lg whitespace-nowrap shrink-0 transition-colors ${
+                active
+                  ? 'bg-zinc-900 text-white dark:bg-yellow-400 dark:text-zinc-950'
+                  : 'bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100'
+              }`}
+            >
+              {tab === 'Semua' ? 'Semua' : tab}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Filters & Bulk Actions */}
+      <div className="p-4 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+        <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5 flex-1">
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Cari judul atau pesan galat..."
+              className="w-full pl-8 pr-3 py-1.5 text-xs rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950"
+            />
+          </div>
+          <select
+            value={platformFilter}
+            onChange={(e) => setPlatformFilter(e.target.value)}
+            className="px-2.5 py-1.5 text-xs rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950"
+          >
+            <option value="all">Semua Platform</option>
+            {(['youtube', 'tiktok', 'facebook', 'instagram'] as PlatformId[]).map((p) => (
+              <option key={p} value={p}>
+                {platformLabel(p)}
+              </option>
+            ))}
+          </select>
+          <select
+            value={accountFilter}
+            onChange={(e) => setAccountFilter(e.target.value)}
+            className="px-2.5 py-1.5 text-xs rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950"
+          >
+            <option value="all">Semua Akun</option>
+            {uniqueAccounts.map(([id, name]) => (
+              <option key={id} value={id}>
+                {name}
+              </option>
+            ))}
+          </select>
+          <input
+            type="date"
+            value={dateFilter}
+            onChange={(e) => setDateFilter(e.target.value)}
+            className="px-2.5 py-1.5 text-xs rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 font-mono-tabular"
+          />
+        </div>
+
+        {selectedIds.length > 0 && (
+          <div className="flex items-center gap-2 shrink-0">
+            <span className="text-xs font-mono-tabular text-zinc-500">
+              {selectedIds.length} dipilih
+            </span>
+            <button
+              type="button"
+              onClick={() => handleBulk('retry')}
+              className="px-2.5 py-1.5 text-xs font-medium rounded-lg border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+            >
+              Ulangi Terpilih
+            </button>
+            <button
+              type="button"
+              onClick={() => handleBulk('cancel')}
+              className="px-2.5 py-1.5 text-xs font-medium rounded-lg border border-red-200 dark:border-red-900 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30"
+            >
+              Batalkan Terpilih
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* Table */}
+      <div className="rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 overflow-hidden">
+        {loading && jobs.length === 0 ? (
+          <div className="p-8 text-center text-xs text-zinc-500">Memuat antrean...</div>
+        ) : filtered.length === 0 ? (
+          <div className="p-10 text-center space-y-2">
+            <p className="text-sm font-medium">Antrean publikasi kosong</p>
+            <p className="text-xs text-zinc-500 dark:text-zinc-400">
+              Belum ada job publikasi yang cocok dengan filter saat ini.
+            </p>
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="border-b border-zinc-200 dark:border-zinc-800 text-[11px] font-semibold text-zinc-500 dark:text-zinc-400">
+                  <th className="py-3 px-4 w-8">
+                    <input
+                      type="checkbox"
+                      checked={selectedIds.length === filtered.length && filtered.length > 0}
+                      onChange={toggleSelectAll}
+                    />
+                  </th>
+                  <th className="py-3 px-3">Video</th>
+                  <th className="py-3 px-3">Platform & Akun</th>
+                  <th className="py-3 px-3">Jadwal</th>
+                  <th className="py-3 px-3">Status & Progres</th>
+                  <th className="py-3 px-4 text-right">Aksi</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-zinc-200 dark:divide-zinc-800 text-xs">
+                {filtered.map((job) => (
+                  <tr key={job.id} className="hover:bg-zinc-50/70 dark:hover:bg-zinc-800/30">
+                    <td className="py-3 px-4 align-top">
+                      <input
+                        type="checkbox"
+                        checked={selectedIds.includes(job.id)}
+                        onChange={() => toggleSelect(job.id)}
+                      />
+                    </td>
+                    <td className="py-3 px-3 align-top max-w-xs">
+                      <p className="font-semibold text-sm truncate">{job.title}</p>
+                      <p className="text-zinc-500 truncate">
+                        {job.original_filename} · {job.source_type === 'muse_agent' ? 'Muse Agent' : 'Manual'}
+                      </p>
+                      {job.error_message && (
+                        <p className="mt-1 text-[11px] text-red-600 dark:text-red-400">
+                          {job.error_code ? `${job.error_code}: ` : ''}
+                          {job.error_message}
+                        </p>
+                      )}
+                    </td>
+                    <td className="py-3 px-3 align-top">
+                      <div className="flex items-center gap-2">
+                        <PlatformIcon platform={job.platform} className="w-4 h-4 shrink-0" />
+                        <div>
+                          <p className="font-medium">{platformLabel(job.platform)}</p>
+                          <p className="text-zinc-500">{job.account_name}</p>
+                        </div>
+                      </div>
+                    </td>
+                    <td className="py-3 px-3 align-top font-mono-tabular text-zinc-600 dark:text-zinc-400 whitespace-nowrap">
+                      {formatDateId(job.scheduled_for, timezone)}
+                    </td>
+                    <td className="py-3 px-3 align-top space-y-1">
+                      <StatusIndicator status={job.status} />
+                      <div className="flex items-center gap-2 text-[11px] font-mono-tabular text-zinc-500">
+                        <span>{job.progress_pct}%</span>
+                        <span>·</span>
+                        <span>
+                          Percobaan {job.retry_count}/{job.max_retries}
+                        </span>
+                      </div>
+                    </td>
+                    <td className="py-3 px-4 align-top text-right whitespace-nowrap space-x-2">
+                      {job.published_url && /^https:\/\//i.test(job.published_url) && (
+                        <a
+                          href={job.published_url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 text-amber-700 dark:text-yellow-400 hover:underline font-medium"
+                        >
+                          <span>Lihat</span>
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                      )}
+                      {['Failed', 'Action Required', 'Draft'].includes(job.status) && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void runAction(
+                              () =>
+                                apiRequest(`/api/queue/${job.id}/retry`, { method: 'POST' }).then(
+                                  () => undefined
+                                ),
+                              'Menjadwalkan ulang job...'
+                            )
+                          }
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          <span>Ulangi</span>
+                        </button>
+                      )}
+                      {['Draft', 'Queued', 'Scheduled', 'Failed'].includes(job.status) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRescheduleJob(job);
+                            const d = new Date(job.scheduled_for);
+                            setRescheduleTime(
+                              new Date(d.getTime() - d.getTimezoneOffset() * 60000)
+                                .toISOString()
+                                .slice(0, 16)
+                            );
+                          }}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                        >
+                          <Calendar className="w-3 h-3" />
+                          <span>Jadwal</span>
+                        </button>
+                      )}
+                      {['Draft', 'Queued', 'Scheduled'].includes(job.status) && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void runAction(
+                              () =>
+                                apiRequest(`/api/queue/${job.id}/cancel`, { method: 'POST' }).then(
+                                  () => undefined
+                                ),
+                              'Membatalkan job...'
+                            )
+                          }
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded border border-red-200 dark:border-red-900 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30"
+                        >
+                          <XCircle className="w-3 h-3" />
+                          <span>Batal</span>
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {/* Reschedule Modal */}
+      {rescheduleJob && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleRescheduleSubmit}
+            className="w-full max-w-sm rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 p-5 space-y-4"
+          >
+            <h3 className="text-sm font-bold">Jadwalkan Ulang Publikasi</h3>
+            <p className="text-xs text-zinc-500 truncate">{rescheduleJob.title}</p>
+            <div>
+              <label className="block text-xs font-medium mb-1">Waktu Publikasi Baru</label>
+              <input
+                type="datetime-local"
+                required
+                value={rescheduleTime}
+                onChange={(e) => setRescheduleTime(e.target.value)}
+                className="w-full px-3 py-2 text-xs rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 font-mono-tabular"
+              />
+            </div>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setRescheduleJob(null)}
+                className="px-3 py-1.5 text-xs font-medium rounded-lg border border-zinc-200 dark:border-zinc-800"
+              >
+                Batal
+              </button>
+              <button
+                type="submit"
+                className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-yellow-400 hover:bg-yellow-300 text-zinc-950"
+              >
+                Simpan Jadwal
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+}

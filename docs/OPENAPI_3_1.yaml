@@ -1,0 +1,213 @@
+openapi: 3.1.0
+info:
+  title: ClipFlow Auto Publisher API
+  version: 1.0.0
+  description: >
+    API-first REST interface untuk mendistribusikan dan menjadwalkan video dari
+    agen AI eksternal (seperti Muse) ke YouTube Shorts, TikTok, Instagram Reels,
+    dan Facebook Reels melalui ClipFlow.
+servers:
+  - url: /api/v1
+    description: ClipFlow Versioned REST API
+security:
+  - BearerApiKey: []
+components:
+  securitySchemes:
+    BearerApiKey:
+      type: http
+      scheme: bearer
+      description: Scoped API key dibuat dari halaman Integrasi ClipFlow.
+  schemas:
+    PresignRequest:
+      type: object
+      required: [filename, contentType, fileSizeBytes]
+      properties:
+        filename:
+          type: string
+          example: clip_podcast_01.mp4
+        contentType:
+          type: string
+          example: video/mp4
+        fileSizeBytes:
+          type: integer
+          example: 24500000
+        sha256Hash:
+          type: string
+        retentionHours:
+          type: integer
+          default: 168
+    MediaCompleteRequest:
+      type: object
+      properties:
+        mediaAssetId:
+          type: string
+        remoteUrl:
+          type: string
+          format: uri
+        filename:
+          type: string
+        durationSeconds:
+          type: number
+        width:
+          type: integer
+        height:
+          type: integer
+        sha256Hash:
+          type: string
+    PublishRequest:
+      type: object
+      required: [mediaAssetId, title]
+      properties:
+        mediaAssetId:
+          type: string
+        title:
+          type: string
+        caption:
+          type: string
+        hashtags:
+          type: string
+        platformCaptions:
+          type: object
+          additionalProperties:
+            type: string
+        accountIds:
+          type: array
+          items:
+            type: string
+        accountGroupIds:
+          type: array
+          items:
+            type: string
+        privacyStatus:
+          type: string
+          enum: [public, unlisted, private, followers_only]
+        idempotencyKey:
+          type: string
+    ScheduleRequest:
+      allOf:
+        - $ref: '#/components/schemas/PublishRequest'
+        - type: object
+          required: [scheduledAt]
+          properties:
+            scheduledAt:
+              type: string
+              format: date-time
+            intervalMinutes:
+              type: integer
+              default: 0
+paths:
+  /health:
+    get:
+      summary: Status kesehatan API dan infrastruktur
+      security: []
+      responses:
+        '200':
+          description: Layanan aktif
+  /media/presign:
+    post:
+      summary: Minta URL unggah sementara (presigned URL) ke Cloudflare R2
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PresignRequest'
+      responses:
+        '200':
+          description: URL unggah sementara berhasil dibuat
+  /media/complete:
+    post:
+      summary: Daftarkan unggahan video selesai atau tarik dari remote URL aman
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MediaCompleteRequest'
+      responses:
+        '200':
+          description: Aset media siap dipublikasikan
+  /publish:
+    post:
+      summary: Publikasikan video segera ke platform atau grup akun terpilih
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PublishRequest'
+      responses:
+        '201':
+          description: Job publikasi dibuat
+  /schedule:
+    post:
+      summary: Jadwalkan publikasi video dengan interval opsional
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ScheduleRequest'
+      responses:
+        '201':
+          description: Job jadwal dibuat
+  /accounts:
+    get:
+      summary: Daftar akun media sosial terhubung
+      responses:
+        '200':
+          description: Daftar akun sosial
+  /account-groups:
+    get:
+      summary: Daftar grup akun publikasi
+      responses:
+        '200':
+          description: Daftar grup akun
+  /jobs:
+    get:
+      summary: Daftar antrean publikasi
+      responses:
+        '200':
+          description: Daftar job publikasi
+  /jobs/{id}:
+    get:
+      summary: Detail status job publikasi
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Detail job
+  /jobs/{id}/retry:
+    post:
+      summary: Ulangi job yang gagal
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Job dijadwalkan ulang
+  /jobs/{id}/cancel:
+    post:
+      summary: Batalkan job yang tertunda
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Job dibatalkan
+  /history:
+    get:
+      summary: Riwayat hasil publikasi
+      responses:
+        '200':
+          description: Daftar riwayat publikasi

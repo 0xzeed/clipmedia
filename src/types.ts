@@ -1,0 +1,541 @@
+export type PageId =
+  | 'dashboard'
+  | 'upload'
+  | 'queue'
+  | 'accounts'
+  | 'history'
+  | 'integrations'
+  | 'settings';
+
+export type PlatformId = 'youtube' | 'tiktok' | 'facebook' | 'instagram';
+
+export interface InfraStatus {
+  supabaseConfigured: boolean;
+  r2Configured: boolean;
+  encryptionKeyConfigured: boolean;
+  cronSecretConfigured: boolean;
+  adminPasscodeConfigured: boolean;
+  missingMandatoryVars: string[];
+}
+
+export interface UserProfile {
+  id: string;
+  workspace_id: string;
+  full_name: string;
+  email: string;
+  role: string;
+  created_at?: string;
+}
+
+export interface AuthStatusResponse {
+  initialized: boolean;
+  authenticated: boolean;
+  profile: UserProfile | null;
+  infra: InfraStatus;
+  baseUrl: string;
+  previewOrigin?: string;
+  productionUrl?: string | null;
+}
+
+export interface DashboardResponse {
+  stats: {
+    scheduled: number;
+    processing: number;
+    published: number;
+    failed: number;
+    connectedAccounts: number;
+    totalAccounts: number;
+    tempFiles: number;
+    tempBytes: number;
+    activeApiKeys: number;
+  };
+  lastAgentRequest: { created_at: string; path: string; status_code: number } | null;
+  integrations: Array<{ platform: PlatformId; status: string; is_enabled: number }>;
+  recentActivity: Array<{
+    id: string;
+    title: string;
+    source_type: string;
+    platform: PlatformId;
+    account_name: string;
+    status: string;
+    published_url: string | null;
+    error_message: string | null;
+    updated_at: string;
+  }>;
+  upcomingScheduled: Array<{
+    id: string;
+    title: string;
+    platform: PlatformId;
+    account_name: string;
+    scheduled_for: string;
+    status: string;
+  }>;
+  infra: InfraStatus;
+}
+
+export interface IntegrationItem {
+  platform: PlatformId;
+  label: string;
+  apiName: string;
+  consoleUrl: string;
+  clientIdLabel: string;
+  clientSecretLabel: string;
+  requiredScopes: string[];
+  approvalNote: string;
+  setupSteps: string[];
+  callbackUrl: string | null;
+  hasCredentials: boolean;
+  clientIdMasked: string;
+  clientSecretMasked: string;
+  isEnabled: boolean;
+  status: string;
+  connectedAccounts: number;
+  lastTestedAt: string | null;
+  lastError: string | null;
+  updatedAt: string | null;
+}
+
+export interface SocialAccount {
+  id: string;
+  platform: PlatformId;
+  platform_account_id: string;
+  username: string | null;
+  display_name: string;
+  profile_picture_url: string | null;
+  connection_status: string;
+  is_default: number;
+  token_expires_at: string | null;
+  last_synced_at: string | null;
+  last_error: string | null;
+  created_at: string;
+}
+
+export interface AccountGroup {
+  id: string;
+  name: string;
+  description: string | null;
+  is_default: number;
+  memberIds: string[];
+}
+
+export interface PublishJob {
+  id: string;
+  post_id: string;
+  media_asset_id: string;
+  social_account_id: string;
+  platform: PlatformId;
+  status: string;
+  progress_pct: number;
+  retry_count: number;
+  max_retries: number;
+  scheduled_for: string;
+  next_retry_at: string | null;
+  completed_at: string | null;
+  duration_ms: number | null;
+  platform_post_id: string | null;
+  published_url: string | null;
+  error_code: string | null;
+  error_message: string | null;
+  created_at: string;
+  updated_at: string;
+  title: string;
+  universal_caption: string;
+  hashtags: string;
+  source_type: string;
+  account_name: string;
+  account_username: string | null;
+  original_filename: string;
+  file_size_bytes: number;
+}
+
+export interface HistoryItem {
+  id: string;
+  title: string;
+  universal_caption: string;
+  hashtags: string;
+  source_type: string;
+  platform: PlatformId;
+  account_name: string;
+  status: string;
+  published_url: string | null;
+  platform_post_id: string | null;
+  duration_ms: number | null;
+  error_code: string | null;
+  error_message: string | null;
+  completed_at: string | null;
+  created_at: string;
+}
+
+export interface ApiKeyItem {
+  id: string;
+  name: string;
+  key_prefix: string;
+  permissions_json: string;
+  allowed_group_ids_json: string;
+  rate_limit_per_min: number;
+  expires_at: string | null;
+  last_used_at: string | null;
+  revoked_at: string | null;
+  created_at: string;
+}
+
+export interface ApiActivityLog {
+  id: string;
+  method: string;
+  path: string;
+  status_code: number;
+  duration_ms: number | null;
+  error_message: string | null;
+  created_at: string;
+  key_name: string | null;
+}
+
+export interface WebhookEndpointItem {
+  id: string;
+  name: string;
+  url: string;
+  secret_masked: string;
+  events_json: string;
+  is_enabled: number;
+  last_delivered_at: string | null;
+  created_at: string;
+}
+
+export interface WebhookDeliveryItem {
+  id: string;
+  event_type: string;
+  response_status: number | null;
+  success: number;
+  response_body: string | null;
+  delivered_at: string;
+  endpoint_name: string;
+}
+
+export interface CaptionTemplate {
+  id: string;
+  name: string;
+  caption_body: string;
+  hashtags: string;
+  platform: string;
+  created_at: string;
+}
+
+export interface AppSettings {
+  workspace_id: string;
+  app_name: string;
+  production_url: string | null;
+  timezone: string;
+  default_publish_interval_minutes: number;
+  default_account_group_id: string | null;
+  default_max_retries: number;
+  retry_backoff_seconds: number;
+  default_retention_hours: number;
+  failed_retention_hours: number;
+  auto_cleanup_enabled: number;
+  theme_mode: 'light' | 'dark';
+  public_registration_enabled: number;
+}
+
+export interface MediaAssetItem {
+  id: string;
+  original_filename: string;
+  mime_type: string;
+  file_size_bytes: number;
+  duration_seconds: number | null;
+  width: number | null;
+  height: number | null;
+  storage_provider: string;
+  source_type: string;
+  status: string;
+  retention_hours: number;
+  expires_at: string | null;
+  deleted_at: string | null;
+  created_at: string;
+}
+
+export type SupabaseKeyKind = 'publishable' | 'secret' | 'jwt' | 'unknown' | 'missing';
+export type SupabaseCheckStatus = 'passed' | 'failed' | 'not_tested';
+
+export interface SupabaseStageResult {
+  status: SupabaseCheckStatus;
+  ok: boolean;
+  latencyMs: number | null;
+  message: string;
+}
+
+export interface SupabaseSecretValidationResult extends SupabaseStageResult {
+  keyKind: SupabaseKeyKind;
+  serverOnly: boolean;
+  notTreatedAsUserJwt: boolean;
+}
+
+export interface SupabaseAuthServiceResult extends SupabaseStageResult {
+  publishableKeyKind: SupabaseKeyKind;
+  publishableKeyAccepted: boolean;
+  adminApiReady: boolean;
+  userCount: number | null;
+}
+
+export interface SupabaseSchemaValidationResult extends SupabaseStageResult {
+  tested: boolean;
+  verifiedTablesCount: number;
+  totalRequiredTables: number;
+  missingTables: string[];
+  missingColumns: string[];
+}
+
+export interface SupabaseTestResult {
+  configured: boolean;
+  ok: boolean;
+  reachable: boolean;
+  authReady: boolean;
+  schemaReady: boolean;
+  latencyMs: number | null;
+  url: string | null;
+  urlNormalizedFromPath: string | null;
+  anonKeyKind: SupabaseKeyKind;
+  serviceKeyKind: SupabaseKeyKind;
+  missingTables: string[];
+  message: string;
+  dbConnectivity: SupabaseStageResult;
+  secretKeyValidation: SupabaseSecretValidationResult;
+  authService: SupabaseAuthServiceResult;
+  schemaValidation: SupabaseSchemaValidationResult;
+}
+
+export interface R2TestResult {
+  configured: boolean;
+  ok: boolean;
+  bucketExists: boolean;
+  readWriteProbeReady: boolean;
+  presignReady: boolean;
+  directUploadOk: boolean;
+  signedPreviewOk: boolean;
+  deleteObjectOk: boolean;
+  latencyMs: number | null;
+  bucket: string | null;
+  endpoint: string | null;
+  message: string;
+}
+
+export interface EncryptionKeyCheckResult {
+  configured: boolean;
+  isHex64: boolean;
+  decodedByteLength: number;
+  aes256GcmRoundTripOk: boolean;
+  usingEphemeralFallback: boolean;
+  message: string;
+}
+
+export interface R2CorsRule {
+  AllowedOrigins: string[];
+  AllowedMethods: string[];
+  AllowedHeaders: string[];
+  ExposeHeaders: string[];
+  MaxAgeSeconds: number;
+}
+
+export interface SyncParityTable {
+  table: string;
+  localCount: number;
+  remoteCount: number | null;
+  inSync: boolean;
+  error?: string;
+}
+
+export interface SyncParityReport {
+  configured: boolean;
+  ok: boolean;
+  inSync: boolean;
+  tables: SyncParityTable[];
+  message: string;
+}
+
+export interface SupabaseSyncResult {
+  configured: boolean;
+  ok: boolean;
+  syncedCounts: Record<string, number>;
+  errors: string[];
+  message: string;
+}
+
+export interface InfraTestResponse {
+  testedAt: string;
+  infra: InfraStatus;
+  supabase: SupabaseTestResult;
+  r2: R2TestResult;
+  encryptionKey: EncryptionKeyCheckResult;
+  syncParity: SyncParityReport;
+  dashboardProbe: {
+    ok: boolean;
+    message: string;
+  };
+  apiKeyReadiness: {
+    ok: boolean;
+    prefixFormat: string;
+    hashAlgorithm: string;
+    activeKeysCount: number;
+  };
+  auth: {
+    adminPasscodeConfigured: boolean;
+    localAdminProfiles: number;
+    supabaseAuthReady: boolean;
+    supabaseAuthUsers: number | null;
+    conflictFree: boolean;
+    note: string;
+  };
+  r2CorsPolicy: R2CorsRule[];
+}
+
+export interface ContentTargetItem {
+  id: string;
+  social_account_id: string;
+  platform: PlatformId;
+  custom_caption: string | null;
+  privacy_status: string;
+  account_name: string;
+  account_username: string | null;
+  connection_status: string;
+  job_id: string | null;
+  job_status: string | null;
+  progress_pct: number | null;
+  scheduled_for: string | null;
+  published_url: string | null;
+  error_message: string | null;
+  job_updated_at: string | null;
+}
+
+export interface ContentItem {
+  id: string;
+  mediaAssetId: string;
+  title: string;
+  universalCaption: string;
+  hashtags: string;
+  tags?: string;
+  sourceType: string;
+  scheduleMode: string;
+  scheduledAt: string | null;
+  overallStatus: string;
+  createdAt: string;
+  updatedAt: string;
+  media: {
+    id: string;
+    filename: string;
+    mimeType: string;
+    fileSizeBytes: number;
+    durationSeconds: number | null;
+    width: number | null;
+    height: number | null;
+    storageProvider: string;
+    deleted: boolean;
+    previewUrl: string | null;
+  };
+  targets: ContentTargetItem[];
+}
+
+export interface ContentListResponse {
+  items: ContentItem[];
+  museStatus: {
+    activeApiKeys: number;
+    lastActivity: {
+      method: string;
+      path: string;
+      status_code: number;
+      created_at: string;
+    } | null;
+  };
+}
+
+export interface MuseTestResult {
+  ok: boolean;
+  testedAt: string;
+  restApiReady: boolean;
+  activeApiKeys: number;
+  totalApiKeys: number;
+  connectedAccounts: number;
+  enabledPlatforms: number;
+  enabledWebhooks: number;
+  telegramStatus?: string;
+  telegramEnabled?: boolean;
+  latestActivity: {
+    id: string;
+    method: string;
+    path: string;
+    status_code: number;
+    duration_ms: number | null;
+    error_message: string | null;
+    created_at: string;
+  } | null;
+  previewApiBaseUrl: string;
+  productionApiBaseUrl: string | null;
+  message: string;
+}
+
+export type TelegramNotificationKey =
+  | 'video_received'
+  | 'publishing_scheduled'
+  | 'publishing_started'
+  | 'publishing_successful'
+  | 'publishing_failed'
+  | 'published_post_links'
+  | 'batch_summary';
+
+export type TelegramNotificationPrefs = Record<TelegramNotificationKey, boolean>;
+
+export interface TelegramConfig {
+  configured: boolean;
+  hasBotToken: boolean;
+  botTokenMasked: string;
+  chatId: string;
+  botUsername: string | null;
+  botName: string | null;
+  chatTitle: string | null;
+  isEnabled: boolean;
+  connectionStatus: string;
+  notifications: TelegramNotificationPrefs;
+  lastTestedAt: string | null;
+  lastNotifiedAt: string | null;
+  lastError: string | null;
+  updatedAt: string | null;
+}
+
+export interface TelegramLogItem {
+  id: string;
+  workspace_id: string;
+  event_type: string;
+  chat_id: string | null;
+  message_preview: string;
+  status: 'success' | 'failed' | 'skipped';
+  telegram_message_id: string | null;
+  http_status: number | null;
+  error_message: string | null;
+  created_at: string;
+}
+
+export interface TelegramIntegrationResponse {
+  config: TelegramConfig;
+  logs: TelegramLogItem[];
+}
+
+export interface TelegramTestResponse {
+  ok: boolean;
+  testedAt: string;
+  connectionStatus: string;
+  botUsername: string | null;
+  botName: string | null;
+  chatTitle: string | null;
+  message: string;
+  config: TelegramConfig;
+  logs: TelegramLogItem[];
+}
+
+export interface TelegramSendMessageResponse {
+  ok: boolean;
+  sentAt: string;
+  telegramMessageId: string | null;
+  httpStatus: number | null;
+  connectionStatus: string;
+  message: string;
+  config: TelegramConfig;
+  logs: TelegramLogItem[];
+}

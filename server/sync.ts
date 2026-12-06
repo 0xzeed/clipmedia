@@ -1,0 +1,1309 @@
+import crypto from 'node:crypto';
+import { db, IS_SERVERLESS } from './db.ts';
+import { createSupabaseAdminClient, sanitizeSupabaseErrorMessage } from './supabase.ts';
+
+function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+export interface SyncParityTable {
+  table: string;
+  localCount: number;
+  remoteCount: number | null;
+  inSync: boolean;
+  error?: string;
+}
+
+export interface SupabaseSyncResult {
+  configured: boolean;
+  ok: boolean;
+  syncedCounts: Record<string, number>;
+  errors: string[];
+  message: string;
+}
+
+export interface SyncParityReport {
+  configured: boolean;
+  ok: boolean;
+  inSync: boolean;
+  tables: SyncParityTable[];
+  message: string;
+}
+
+async function ensureSupabaseAuthUser(
+  profile: { id: string; email: string; full_name: string; role: string },
+  plainPassword?: string
+): Promise<string> {
+  const admin = createSupabaseAdminClient();
+  if (!admin) return profile.id;
+
+  const byId = await admin.auth.admin.getUserById(profile.id);
+  if (!byId.error && byId.data?.user) {
+    return byId.data.user.id;
+  }
+
+  const listed = await admin.auth.admin.listUsers({ page: 1, perPage: 200 });
+  if (!listed.error && listed.data?.users) {
+    const byEmail = listed.data.users.find(
+      (u) => (u.email || '').toLowerCase() === profile.email.toLowerCase()
+    );
+    if (byEmail) {
+      return byEmail.id;
+    }
+  }
+
+  const created = await admin.auth.admin.createUser({
+    id: profile.id,
+    email: profile.email,
+    password: plainPassword || crypto.randomBytes(24).toString('hex'),
+    email_confirm: true,
+    user_metadata: {
+      full_name: profile.full_name,
+      role: profile.role,
+    },
+  });
+
+  if (created.error) {
+    throw new Error(`auth.users sync (${profile.email}): ${sanitizeSupabaseErrorMessage(created.error.message)}`);
+  }
+  return created.data.user?.id || profile.id;
+}
+
+export async function registerAdminInSupabaseAuth(
+  profile: { id: string; email: string; full_name: string; role: string },
+  plainPassword: string
+): Promise<{ ok: boolean; userId: string; error?: string }> {
+  const admin = createSupabaseAdminClient();
+  if (!admin) {
+    return { ok: false, userId: profile.id, error: 'Supabase belum dikonfigurasi.' };
+  }
+  try {
+    const resolvedId = await ensureSupabaseAuthUser(profile, plainPassword);
+    return { ok: true, userId: resolvedId };
+  } catch (err) {
+    return {
+      ok: false,
+      userId: profile.id,
+      error: sanitizeSupabaseErrorMessage(
+        err instanceof Error ? err.message : 'Gagal mendaftarkan user ke Supabase Auth.'
+      ),
+    };
+  }
+}
+
+export async function syncWorkspaceToSupabase(workspaceId?: string): Promise<SupabaseSyncResult> {
+  const admin = createSupabaseAdminClient();
+  if (!admin) {
+    return {
+      configured: false,
+      ok: false,
+      syncedCounts: {},
+      errors: ['Supabase client tidak tersedia.'],
+      message: 'Variabel Supabase belum dikonfigurasi.',
+    };
+  }
+
+  const syncedCounts: Record<string, number> = {};
+  const errors: string[] = [];
+
+  const upsertBatch = async (
+    table: string,
+    rows: Record<string, unknown>[],
+    onConflict = 'id'
+  ): Promise<void> => {
+    if (!rows.length) {
+      syncedCounts[table] = 0;
+      return;
+    }
+    const { error } = await admin.from(table).upsert(rows, { onConflict });
+    if (error) {
+      errors.push(`${table}: ${sanitizeSupabaseErrorMessage(error.message)}`);
+      syncedCounts[table] = 0;
+    } else {
+      syncedCounts[table] = rows.length;
+    }
+  };
+
+  const upsertOptionalBatch = async (
+    table: string,
+    rows: Record<string, unknown>[],
+    onConflict = 'id'
+  ): Promise<void> => {
+    if (!rows.length) return;
+    const { error } = await admin.from(table).upsert(rows, { onConflict });
+    if (error) {
+      const code = (error as { code?: string }).code || '';
+      const msg = error.message || '';
+      if (code === 'PGRST205' || /could not find the table/i.test(msg)) {
+        return;
+      }
+      errors.push(`${table}: ${sanitizeSupabaseErrorMessage(msg)}`);
+      return;
+    }
+    syncedCounts[table] = rows.length;
+  };
+
+  try {
+    const wsFilter = workspaceId ? `WHERE workspace_id = ?` : '';
+    const wsArgs = workspaceId ? [workspaceId] : [];
+
+    // 1. Workspaces
+    const workspaces = (
+      workspaceId
+        ? db.prepare(`SELECT * FROM workspaces WHERE id = ?`).all(workspaceId)
+        : db.prepare(`SELECT * FROM workspaces`).all()
+    ) as Array<Record<string, unknown>>;
+    await upsertBatch('workspaces', workspaces, 'id');
+
+    // 2. Profiles (ensure auth.users FK exists first)
+    const profiles = db
+      .prepare(`SELECT * FROM profiles ${wsFilter}`)
+      .all(...wsArgs) as Array<{
+      id: string;
+      workspace_id: string | null;
+      full_name: string;
+      email: string;
+      password_hash: string;
+      role: string;
+      created_at: string;
+      updated_at: string;
+    }>;
+
+    const mappedProfiles: Record<string, unknown>[] = [];
+    for (const p of profiles) {
+      try {
+        const authUserId = await ensureSupabaseAuthUser(p);
+        mappedProfiles.push({
+          id: authUserId,
+          workspace_id: p.workspace_id,
+          full_name: p.full_name,
+          email: p.email,
+          password_hash: p.password_hash,
+          role: p.role,
+          created_at: p.created_at,
+          updated_at: p.updated_at,
+        });
+      } catch (err) {
+        errors.push(
+          sanitizeSupabaseErrorMessage(
+            err instanceof Error ? err.message : `profiles (${p.email}): gagal sinkron auth.users`
+          )
+        );
+      }
+    }
+    await upsertBatch('profiles', mappedProfiles, 'id');
+
+    // 3. Integration configs
+    const intRows = db
+      .prepare(`SELECT * FROM integration_configs ${wsFilter}`)
+      .all(...wsArgs) as Array<Record<string, unknown>>;
+    await upsertBatch(
+      'integration_configs',
+      intRows.map((r) => ({
+        id: r.id,
+        workspace_id: r.workspace_id,
+        platform: r.platform,
+        client_id_encrypted: r.client_id_encrypted ?? null,
+        client_secret_encrypted: r.client_secret_encrypted ?? null,
+        client_id_masked: r.client_id_masked ?? null,
+        client_secret_masked: r.client_secret_masked ?? null,
+        is_enabled: Boolean(r.is_enabled),
+        status: r.status,
+        scopes: safeJsonParse<string[]>(r.scopes_json as string, []),
+        config_metadata: safeJsonParse<Record<string, unknown>>(r.config_metadata_json as string, {}),
+        last_tested_at: r.last_tested_at ?? null,
+        last_error: r.last_error ?? null,
+        created_at: r.created_at,
+        updated_at: r.updated_at,
+      })),
+      'id'
+    );
+
+    // 4. Social accounts
+    const accRows = db
+      .prepare(`SELECT * FROM social_accounts ${wsFilter}`)
+      .all(...wsArgs) as Array<Record<string, unknown>>;
+    await upsertBatch(
+      'social_accounts',
+      accRows.map((r) => ({
+        id: r.id,
+        workspace_id: r.workspace_id,
+        platform: r.platform,
+        platform_account_id: r.platform_account_id,
+        username: r.username ?? null,
+        display_name: r.display_name,
+        profile_picture_url: r.profile_picture_url ?? null,
+        connection_status: r.connection_status,
+        is_default: Boolean(r.is_default),
+        token_expires_at: r.token_expires_at ?? null,
+        last_synced_at: r.last_synced_at ?? null,
+        last_error: r.last_error ?? null,
+        metadata: safeJsonParse<Record<string, unknown>>(r.metadata_json as string, {}),
+        created_at: r.created_at,
+        updated_at: r.updated_at,
+      })),
+      'id'
+    );
+
+    // 5. OAuth credentials & states
+    const oauthCreds = db
+      .prepare(`SELECT * FROM oauth_credentials ${wsFilter}`)
+      .all(...wsArgs) as Array<Record<string, unknown>>;
+    await upsertBatch('oauth_credentials', oauthCreds, 'id');
+
+    const oauthStates = db
+      .prepare(`SELECT * FROM oauth_states ${wsFilter}`)
+      .all(...wsArgs) as Array<Record<string, unknown>>;
+    await upsertBatch('oauth_states', oauthStates, 'state');
+
+    // 6. Account groups & members
+    const groups = db
+      .prepare(`SELECT * FROM account_groups ${wsFilter}`)
+      .all(...wsArgs) as Array<Record<string, unknown>>;
+    await upsertBatch(
+      'account_groups',
+      groups.map((g) => ({
+        id: g.id,
+        workspace_id: g.workspace_id,
+        name: g.name,
+        description: g.description ?? null,
+        is_default: Boolean(g.is_default),
+        created_at: g.created_at,
+        updated_at: g.updated_at,
+      })),
+      'id'
+    );
+
+    const groupMembers = workspaceId
+      ? (db
+          .prepare(
+            `SELECT m.* FROM account_group_members m
+             JOIN account_groups g ON g.id = m.group_id
+             WHERE g.workspace_id = ?`
+          )
+          .all(workspaceId) as Array<Record<string, unknown>>)
+      : (db.prepare(`SELECT * FROM account_group_members`).all() as Array<Record<string, unknown>>);
+    await upsertBatch('account_group_members', groupMembers, 'id');
+
+    // 7. App settings (needs account_groups synced first because of default_account_group_id FK)
+    const appSettings = db
+      .prepare(`SELECT * FROM app_settings ${wsFilter}`)
+      .all(...wsArgs) as Array<Record<string, unknown>>;
+    await upsertBatch(
+      'app_settings',
+      appSettings.map((s) => ({
+        workspace_id: s.workspace_id,
+        app_name: s.app_name,
+        production_url: s.production_url ?? null,
+        timezone: s.timezone,
+        default_publish_interval_minutes: s.default_publish_interval_minutes,
+        default_account_group_id: s.default_account_group_id ?? null,
+        default_max_retries: s.default_max_retries,
+        retry_backoff_seconds: s.retry_backoff_seconds,
+        default_retention_hours: s.default_retention_hours,
+        failed_retention_hours: s.failed_retention_hours,
+        auto_cleanup_enabled: Boolean(s.auto_cleanup_enabled),
+        theme_mode: s.theme_mode,
+        public_registration_enabled: Boolean(s.public_registration_enabled),
+        updated_at: s.updated_at,
+      })),
+      'workspace_id'
+    );
+
+    // 8. Media assets, posts, post_targets, publish_jobs, attempts, logs
+    const mediaAssets = db
+      .prepare(`SELECT * FROM media_assets ${wsFilter}`)
+      .all(...wsArgs) as Array<Record<string, unknown>>;
+    await upsertBatch('media_assets', mediaAssets, 'id');
+
+    const postsRaw = db
+      .prepare(`SELECT * FROM posts ${wsFilter}`)
+      .all(...wsArgs) as Array<Record<string, unknown>>;
+    if (!postsRaw.length) {
+      syncedCounts.posts = 0;
+    } else {
+      const mappedPosts = postsRaw.map((p) => ({
+        id: p.id,
+        workspace_id: p.workspace_id,
+        media_asset_id: p.media_asset_id,
+        title: p.title,
+        universal_caption: p.universal_caption,
+        hashtags: p.hashtags,
+        tags: (p.tags as string) || '',
+        instructions: safeJsonParse<Record<string, unknown>>(p.instructions_json as string, {}),
+        source_type: p.source_type,
+        schedule_mode: p.schedule_mode,
+        scheduled_at: p.scheduled_at ?? null,
+        idempotency_key: p.idempotency_key ?? null,
+        created_at: p.created_at,
+        updated_at: p.updated_at,
+      }));
+      const { error: postsErr } = await admin.from('posts').upsert(mappedPosts, { onConflict: 'id' });
+      if (postsErr && ((postsErr as { code?: string }).code === 'PGRST204' || /column.*posts/i.test(postsErr.message || ''))) {
+        const legacyPosts = postsRaw.map((p) => ({
+          id: p.id,
+          workspace_id: p.workspace_id,
+          media_asset_id: p.media_asset_id,
+          title: p.title,
+          universal_caption: p.universal_caption,
+          hashtags: p.hashtags,
+          source_type: p.source_type,
+          schedule_mode: p.schedule_mode,
+          scheduled_at: p.scheduled_at ?? null,
+          idempotency_key: p.idempotency_key ?? null,
+          created_at: p.created_at,
+          updated_at: p.updated_at,
+        }));
+        await upsertBatch('posts', legacyPosts, 'id');
+      } else if (postsErr) {
+        errors.push(`posts: ${sanitizeSupabaseErrorMessage(postsErr.message)}`);
+        syncedCounts.posts = 0;
+      } else {
+        syncedCounts.posts = mappedPosts.length;
+      }
+    }
+
+    const postTargets = workspaceId
+      ? (db
+          .prepare(
+            `SELECT pt.* FROM post_targets pt
+             JOIN posts p ON p.id = pt.post_id
+             WHERE p.workspace_id = ?`
+          )
+          .all(workspaceId) as Array<Record<string, unknown>>)
+      : (db.prepare(`SELECT * FROM post_targets`).all() as Array<Record<string, unknown>>);
+    await upsertBatch(
+      'post_targets',
+      postTargets.map((pt) => ({
+        id: pt.id,
+        post_id: pt.post_id,
+        social_account_id: pt.social_account_id,
+        platform: pt.platform,
+        custom_caption: pt.custom_caption ?? null,
+        custom_title: pt.custom_title ?? null,
+        privacy_status: pt.privacy_status,
+        platform_options: safeJsonParse<Record<string, unknown>>(pt.platform_options_json as string, {}),
+        created_at: pt.created_at,
+      })),
+      'id'
+    );
+
+    const jobs = db
+      .prepare(`SELECT * FROM publish_jobs ${wsFilter}`)
+      .all(...wsArgs) as Array<Record<string, unknown>>;
+    await upsertBatch('publish_jobs', jobs, 'id');
+
+    const attempts = workspaceId
+      ? (db
+          .prepare(
+            `SELECT pa.* FROM publish_attempts pa
+             JOIN publish_jobs pj ON pj.id = pa.publish_job_id
+             WHERE pj.workspace_id = ?`
+          )
+          .all(workspaceId) as Array<Record<string, unknown>>)
+      : (db.prepare(`SELECT * FROM publish_attempts`).all() as Array<Record<string, unknown>>);
+    await upsertBatch('publish_attempts', attempts, 'id');
+
+    const logs = db
+      .prepare(`SELECT * FROM publish_logs ${wsFilter}`)
+      .all(...wsArgs) as Array<Record<string, unknown>>;
+    await upsertBatch(
+      'publish_logs',
+      logs.map((l) => ({
+        id: l.id,
+        workspace_id: l.workspace_id,
+        publish_job_id: l.publish_job_id,
+        level: l.level,
+        message: l.message,
+        context: safeJsonParse<Record<string, unknown>>(l.context_json as string, {}),
+        created_at: l.created_at,
+      })),
+      'id'
+    );
+
+    // 9. API keys & activity logs
+    const apiKeys = db
+      .prepare(`SELECT * FROM api_keys ${wsFilter}`)
+      .all(...wsArgs) as Array<Record<string, unknown>>;
+    await upsertBatch(
+      'api_keys',
+      apiKeys.map((k) => ({
+        id: k.id,
+        workspace_id: k.workspace_id,
+        name: k.name,
+        key_prefix: k.key_prefix,
+        key_hash: k.key_hash,
+        permissions: safeJsonParse<string[]>(k.permissions_json as string, []),
+        allowed_group_ids: safeJsonParse<string[]>(k.allowed_group_ids_json as string, []),
+        rate_limit_per_min: k.rate_limit_per_min,
+        expires_at: k.expires_at ?? null,
+        last_used_at: k.last_used_at ?? null,
+        revoked_at: k.revoked_at ?? null,
+        created_at: k.created_at,
+      })),
+      'id'
+    );
+
+    const activityLogs = db
+      .prepare(`SELECT * FROM api_activity_logs ${wsFilter} ORDER BY created_at DESC LIMIT 500`)
+      .all(...wsArgs) as Array<Record<string, unknown>>;
+    await upsertBatch('api_activity_logs', activityLogs, 'id');
+
+    // 10. Webhooks & deliveries
+    const webhooks = db
+      .prepare(`SELECT * FROM webhook_endpoints ${wsFilter}`)
+      .all(...wsArgs) as Array<Record<string, unknown>>;
+    await upsertBatch(
+      'webhook_endpoints',
+      webhooks.map((w) => ({
+        id: w.id,
+        workspace_id: w.workspace_id,
+        name: w.name,
+        url: w.url,
+        secret_encrypted: w.secret_encrypted,
+        secret_masked: w.secret_masked,
+        events: safeJsonParse<string[]>(w.events_json as string, []),
+        is_enabled: Boolean(w.is_enabled),
+        last_delivered_at: w.last_delivered_at ?? null,
+        created_at: w.created_at,
+        updated_at: w.updated_at,
+      })),
+      'id'
+    );
+
+    const deliveries = db
+      .prepare(`SELECT * FROM webhook_deliveries ${wsFilter} ORDER BY delivered_at DESC LIMIT 500`)
+      .all(...wsArgs) as Array<Record<string, unknown>>;
+    await upsertBatch(
+      'webhook_deliveries',
+      deliveries.map((d) => ({
+        id: d.id,
+        workspace_id: d.workspace_id,
+        webhook_endpoint_id: d.webhook_endpoint_id,
+        event_type: d.event_type,
+        payload: safeJsonParse<Record<string, unknown>>(d.payload_json as string, {}),
+        response_status: d.response_status ?? null,
+        response_body: d.response_body ?? null,
+        success: Boolean(d.success),
+        attempt_count: d.attempt_count,
+        delivered_at: d.delivered_at,
+      })),
+      'id'
+    );
+
+    // 11. Caption templates
+    const templates = db
+      .prepare(`SELECT * FROM caption_templates ${wsFilter}`)
+      .all(...wsArgs) as Array<Record<string, unknown>>;
+    await upsertBatch('caption_templates', templates, 'id');
+
+    // 12. Optional Telegram outgoing notification configs & logs
+    const tgConfigs = db
+      .prepare(`SELECT * FROM telegram_configs ${wsFilter}`)
+      .all(...wsArgs) as Array<Record<string, unknown>>;
+    await upsertOptionalBatch(
+      'telegram_configs',
+      tgConfigs.map((c) => ({
+        workspace_id: c.workspace_id,
+        bot_token_encrypted: c.bot_token_encrypted ?? null,
+        bot_token_masked: c.bot_token_masked ?? null,
+        chat_id: c.chat_id ?? null,
+        bot_username: c.bot_username ?? null,
+        bot_name: c.bot_name ?? null,
+        chat_title: c.chat_title ?? null,
+        is_enabled: Boolean(c.is_enabled),
+        connection_status: c.connection_status,
+        notifications: safeJsonParse<Record<string, boolean>>(c.notifications_json as string, {}),
+        last_tested_at: c.last_tested_at ?? null,
+        last_notified_at: c.last_notified_at ?? null,
+        last_error: c.last_error ?? null,
+        created_at: c.created_at,
+        updated_at: c.updated_at,
+      })),
+      'workspace_id'
+    );
+
+    const tgLogs = db
+      .prepare(`SELECT * FROM telegram_notification_logs ${wsFilter} ORDER BY created_at DESC LIMIT 300`)
+      .all(...wsArgs) as Array<Record<string, unknown>>;
+    await upsertOptionalBatch('telegram_notification_logs', tgLogs, 'id');
+
+    return {
+      configured: true,
+      ok: errors.length === 0,
+      syncedCounts,
+      errors,
+      message:
+        errors.length === 0
+          ? 'Sinkronisasi ke Supabase PostgreSQL berhasil untuk seluruh tabel aktif.'
+          : `Sinkronisasi selesai dengan ${errors.length} peringatan: ${errors.slice(0, 3).join('; ')}`,
+    };
+  } catch (err) {
+    const msg = sanitizeSupabaseErrorMessage(
+      err instanceof Error ? err.message : 'Gagal menyinkronkan data ke Supabase.'
+    );
+    return {
+      configured: true,
+      ok: false,
+      syncedCounts,
+      errors: [...errors, msg],
+      message: msg,
+    };
+  }
+}
+
+export async function deleteRemoteRecord(
+  table: string,
+  matchColumn: string,
+  matchValue: string
+): Promise<void> {
+  const admin = createSupabaseAdminClient();
+  if (!admin) return;
+  try {
+    await admin.from(table).delete().eq(matchColumn, matchValue);
+  } catch {
+    // Non-blocking remote delete mirror
+  }
+}
+
+let pendingSyncTimer: NodeJS.Timeout | null = null;
+const pendingWorkspaces = new Set<string>();
+
+export async function flushPendingSync(explicitWorkspaceId?: string): Promise<void> {
+  if (explicitWorkspaceId) {
+    pendingWorkspaces.add(explicitWorkspaceId);
+  }
+  if (pendingSyncTimer) {
+    clearTimeout(pendingSyncTimer);
+    pendingSyncTimer = null;
+  }
+  const targets = Array.from(pendingWorkspaces);
+  pendingWorkspaces.clear();
+  if (targets.length === 0) {
+    await syncWorkspaceToSupabase().catch(() => undefined);
+    return;
+  }
+  await Promise.all(targets.map((wsId) => syncWorkspaceToSupabase(wsId).catch(() => undefined)));
+}
+
+export function scheduleBackgroundSync(workspaceId?: string): void {
+  if (workspaceId) pendingWorkspaces.add(workspaceId);
+  if (pendingSyncTimer) return;
+  pendingSyncTimer = setTimeout(() => {
+    pendingSyncTimer = null;
+    const targets = Array.from(pendingWorkspaces);
+    pendingWorkspaces.clear();
+    if (targets.length === 0) {
+      void syncWorkspaceToSupabase();
+    } else {
+      for (const wsId of targets) {
+        void syncWorkspaceToSupabase(wsId);
+      }
+    }
+  }, 150);
+}
+
+/**
+ * Ensures writes are persisted to Supabase before response completion on serverless runtimes
+ * (e.g. Vercel where timers freeze after response), while keeping non-blocking debounced sync on persistent hosts.
+ */
+export async function syncAfterWrite(workspaceId?: string): Promise<void> {
+  if (IS_SERVERLESS) {
+    await flushPendingSync(workspaceId).catch(() => undefined);
+  } else {
+    scheduleBackgroundSync(workspaceId);
+  }
+}
+
+export async function deleteRemoteRecordSafe(
+  table: string,
+  matchColumn: string,
+  matchValue: string
+): Promise<void> {
+  if (IS_SERVERLESS) {
+    await deleteRemoteRecord(table, matchColumn, matchValue);
+  } else {
+    void deleteRemoteRecord(table, matchColumn, matchValue);
+  }
+}
+
+export interface RemoteOAuthStateRow {
+  state: string;
+  workspace_id: string;
+  platform: string;
+  code_verifier: string;
+  redirect_uri: string;
+  reconnect_account_id: string | null;
+  expires_at: string;
+  created_at: string;
+}
+
+export async function persistOAuthStateRemote(row: RemoteOAuthStateRow): Promise<void> {
+  const admin = createSupabaseAdminClient();
+  if (!admin) return;
+  try {
+    await admin.from('oauth_states').upsert([row], { onConflict: 'state' });
+  } catch {
+    // Non-blocking fallback when Supabase is unreachable
+  }
+}
+
+export async function consumeOAuthStateRemote(
+  state: string,
+  platform: string
+): Promise<RemoteOAuthStateRow | null> {
+  const admin = createSupabaseAdminClient();
+  if (!admin) return null;
+  try {
+    const { data, error } = await admin
+      .from('oauth_states')
+      .select('*')
+      .eq('state', state)
+      .eq('platform', platform)
+      .maybeSingle();
+    if (error || !data) return null;
+    // Single-use deletion on remote store as well
+    await admin.from('oauth_states').delete().eq('state', state);
+    return data as RemoteOAuthStateRow;
+  } catch {
+    return null;
+  }
+}
+
+export async function hydrateFromSupabase(): Promise<{
+  hydrated: boolean;
+  workspacesLoaded: number;
+  message: string;
+}> {
+  const admin = createSupabaseAdminClient();
+  if (!admin) {
+    return { hydrated: false, workspacesLoaded: 0, message: 'Supabase belum dikonfigurasi.' };
+  }
+
+  try {
+    const { data: remoteWorkspaces, error: wsErr } = await admin.from('workspaces').select('*');
+    if (wsErr) {
+      return {
+        hydrated: false,
+        workspacesLoaded: 0,
+        message: `Gagal membaca workspaces Supabase: ${sanitizeSupabaseErrorMessage(wsErr.message)}`,
+      };
+    }
+
+    const localWsCount = (db.prepare(`SELECT COUNT(*) AS cnt FROM workspaces`).get() as { cnt: number }).cnt;
+    if ((!remoteWorkspaces || remoteWorkspaces.length === 0) && localWsCount > 0) {
+      await syncWorkspaceToSupabase();
+      return {
+        hydrated: true,
+        workspacesLoaded: 0,
+        message: 'Data lokal berhasil disinkronkan ke Supabase.',
+      };
+    }
+
+    if (!remoteWorkspaces || remoteWorkspaces.length === 0) {
+      return { hydrated: true, workspacesLoaded: 0, message: 'Belum ada workspace di Supabase.' };
+    }
+
+    const pull = async (table: string): Promise<Record<string, unknown>[]> => {
+      const { data } = await admin.from(table).select('*');
+      return (data || []) as Record<string, unknown>[];
+    };
+
+    const pullOptional = async (table: string): Promise<Record<string, unknown>[]> => {
+      try {
+        const { data, error } = await admin.from(table).select('*');
+        if (error) return [];
+        return (data || []) as Record<string, unknown>[];
+      } catch {
+        return [];
+      }
+    };
+
+    const [
+      profiles,
+      integrationConfigs,
+      socialAccounts,
+      oauthCreds,
+      accountGroups,
+      groupMembers,
+      appSettings,
+      mediaAssets,
+      posts,
+      postTargets,
+      publishJobs,
+      publishAttempts,
+      publishLogs,
+      apiKeys,
+      apiActivityLogs,
+      webhookEndpoints,
+      webhookDeliveries,
+      captionTemplates,
+      telegramConfigs,
+      telegramLogs,
+    ] = await Promise.all([
+      pull('profiles'),
+      pull('integration_configs'),
+      pull('social_accounts'),
+      pull('oauth_credentials'),
+      pull('account_groups'),
+      pull('account_group_members'),
+      pull('app_settings'),
+      pull('media_assets'),
+      pull('posts'),
+      pull('post_targets'),
+      pull('publish_jobs'),
+      pull('publish_attempts'),
+      pull('publish_logs'),
+      pull('api_keys'),
+      pull('api_activity_logs'),
+      pull('webhook_endpoints'),
+      pull('webhook_deliveries'),
+      pull('caption_templates'),
+      pullOptional('telegram_configs'),
+      pullOptional('telegram_notification_logs'),
+    ]);
+
+    db.exec('PRAGMA foreign_keys = OFF;');
+    try {
+      for (const w of remoteWorkspaces as Record<string, unknown>[]) {
+        db.prepare(
+          `INSERT OR IGNORE INTO workspaces (id, name, slug, owner_id, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?)`
+        ).run(w.id as string, w.name as string, w.slug as string, w.owner_id as string, w.created_at as string, w.updated_at as string);
+      }
+
+      for (const p of profiles) {
+        db.prepare(
+          `INSERT OR IGNORE INTO profiles (id, workspace_id, full_name, email, password_hash, role, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          p.id as string,
+          (p.workspace_id as string) || '',
+          p.full_name as string,
+          p.email as string,
+          (p.password_hash as string) || '',
+          (p.role as string) || 'admin',
+          p.created_at as string,
+          p.updated_at as string
+        );
+      }
+
+      for (const c of integrationConfigs) {
+        db.prepare(
+          `INSERT OR IGNORE INTO integration_configs (
+            id, workspace_id, platform, client_id_encrypted, client_secret_encrypted,
+            client_id_masked, client_secret_masked, is_enabled, status, scopes_json,
+            config_metadata_json, last_tested_at, last_error, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          c.id as string,
+          c.workspace_id as string,
+          c.platform as string,
+          (c.client_id_encrypted as string) ?? null,
+          (c.client_secret_encrypted as string) ?? null,
+          (c.client_id_masked as string) ?? null,
+          (c.client_secret_masked as string) ?? null,
+          c.is_enabled ? 1 : 0,
+          c.status as string,
+          JSON.stringify(c.scopes || []),
+          JSON.stringify(c.config_metadata || {}),
+          (c.last_tested_at as string) ?? null,
+          (c.last_error as string) ?? null,
+          c.created_at as string,
+          c.updated_at as string
+        );
+      }
+
+      for (const a of socialAccounts) {
+        db.prepare(
+          `INSERT OR IGNORE INTO social_accounts (
+            id, workspace_id, platform, platform_account_id, username, display_name,
+            profile_picture_url, connection_status, is_default, token_expires_at,
+            last_synced_at, last_error, metadata_json, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          a.id as string,
+          a.workspace_id as string,
+          a.platform as string,
+          a.platform_account_id as string,
+          (a.username as string) ?? null,
+          a.display_name as string,
+          (a.profile_picture_url as string) ?? null,
+          a.connection_status as string,
+          a.is_default ? 1 : 0,
+          (a.token_expires_at as string) ?? null,
+          (a.last_synced_at as string) ?? null,
+          (a.last_error as string) ?? null,
+          JSON.stringify(a.metadata || {}),
+          a.created_at as string,
+          a.updated_at as string
+        );
+      }
+
+      for (const oc of oauthCreds) {
+        db.prepare(
+          `INSERT OR IGNORE INTO oauth_credentials (
+            id, workspace_id, social_account_id, access_token_encrypted, refresh_token_encrypted,
+            token_type, scope, expires_at, refresh_expires_at, rotated_at, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          oc.id as string,
+          oc.workspace_id as string,
+          oc.social_account_id as string,
+          oc.access_token_encrypted as string,
+          (oc.refresh_token_encrypted as string) ?? null,
+          (oc.token_type as string) || 'Bearer',
+          (oc.scope as string) ?? null,
+          (oc.expires_at as string) ?? null,
+          (oc.refresh_expires_at as string) ?? null,
+          (oc.rotated_at as string) ?? null,
+          oc.created_at as string,
+          oc.updated_at as string
+        );
+      }
+
+      for (const g of accountGroups) {
+        db.prepare(
+          `INSERT OR IGNORE INTO account_groups (id, workspace_id, name, description, is_default, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          g.id as string,
+          g.workspace_id as string,
+          g.name as string,
+          (g.description as string) ?? null,
+          g.is_default ? 1 : 0,
+          g.created_at as string,
+          g.updated_at as string
+        );
+      }
+
+      for (const m of groupMembers) {
+        db.prepare(
+          `INSERT OR IGNORE INTO account_group_members (id, group_id, social_account_id, created_at)
+           VALUES (?, ?, ?, ?)`
+        ).run(m.id as string, m.group_id as string, m.social_account_id as string, m.created_at as string);
+      }
+
+      for (const s of appSettings) {
+        db.prepare(
+          `INSERT OR IGNORE INTO app_settings (
+            workspace_id, app_name, production_url, timezone, default_publish_interval_minutes,
+            default_account_group_id, default_max_retries, retry_backoff_seconds,
+            default_retention_hours, failed_retention_hours, auto_cleanup_enabled,
+            theme_mode, public_registration_enabled, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          s.workspace_id as string,
+          (s.app_name as string) || 'ClipMedia',
+          (s.production_url as string) ?? null,
+          (s.timezone as string) || 'Asia/Jakarta',
+          Number(s.default_publish_interval_minutes ?? 30),
+          (s.default_account_group_id as string) ?? null,
+          Number(s.default_max_retries ?? 3),
+          Number(s.retry_backoff_seconds ?? 60),
+          Number(s.default_retention_hours ?? 168),
+          Number(s.failed_retention_hours ?? 168),
+          s.auto_cleanup_enabled === false ? 0 : 1,
+          (s.theme_mode as string) || 'dark',
+          s.public_registration_enabled ? 1 : 0,
+          s.updated_at as string
+        );
+      }
+
+      for (const m of mediaAssets) {
+        db.prepare(
+          `INSERT OR IGNORE INTO media_assets (
+            id, workspace_id, storage_provider, object_key, original_filename, mime_type,
+            file_size_bytes, sha256_hash, duration_seconds, width, height, source_type,
+            source_url, retention_hours, expires_at, status, deleted_at, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          m.id as string,
+          m.workspace_id as string,
+          m.storage_provider as string,
+          m.object_key as string,
+          m.original_filename as string,
+          m.mime_type as string,
+          Number(m.file_size_bytes),
+          m.sha256_hash as string,
+          m.duration_seconds !== null && m.duration_seconds !== undefined ? Number(m.duration_seconds) : null,
+          m.width !== null && m.width !== undefined ? Number(m.width) : null,
+          m.height !== null && m.height !== undefined ? Number(m.height) : null,
+          m.source_type as string,
+          (m.source_url as string) ?? null,
+          Number(m.retention_hours ?? 168),
+          (m.expires_at as string) ?? null,
+          m.status as string,
+          (m.deleted_at as string) ?? null,
+          m.created_at as string,
+          m.updated_at as string
+        );
+      }
+
+      for (const p of posts) {
+        db.prepare(
+          `INSERT OR IGNORE INTO posts (
+            id, workspace_id, media_asset_id, title, universal_caption, hashtags, tags, instructions_json,
+            source_type, schedule_mode, scheduled_at, idempotency_key, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          p.id as string,
+          p.workspace_id as string,
+          p.media_asset_id as string,
+          p.title as string,
+          (p.universal_caption as string) || '',
+          (p.hashtags as string) || '',
+          (p.tags as string) || '',
+          JSON.stringify(p.instructions || {}),
+          p.source_type as string,
+          p.schedule_mode as string,
+          (p.scheduled_at as string) ?? null,
+          (p.idempotency_key as string) ?? null,
+          p.created_at as string,
+          p.updated_at as string
+        );
+      }
+
+      for (const pt of postTargets) {
+        db.prepare(
+          `INSERT OR IGNORE INTO post_targets (
+            id, post_id, social_account_id, platform, custom_caption, custom_title,
+            privacy_status, platform_options_json, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          pt.id as string,
+          pt.post_id as string,
+          pt.social_account_id as string,
+          pt.platform as string,
+          (pt.custom_caption as string) ?? null,
+          (pt.custom_title as string) ?? null,
+          (pt.privacy_status as string) || 'public',
+          JSON.stringify(pt.platform_options || {}),
+          pt.created_at as string
+        );
+      }
+
+      for (const pj of publishJobs) {
+        db.prepare(
+          `INSERT OR IGNORE INTO publish_jobs (
+            id, workspace_id, post_id, post_target_id, media_asset_id, social_account_id,
+            platform, status, progress_pct, idempotency_key, retry_count, max_retries,
+            scheduled_for, next_retry_at, locked_at, locked_by, started_at, completed_at,
+            duration_ms, platform_post_id, published_url, error_code, error_message,
+            created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          pj.id as string,
+          pj.workspace_id as string,
+          pj.post_id as string,
+          pj.post_target_id as string,
+          pj.media_asset_id as string,
+          pj.social_account_id as string,
+          pj.platform as string,
+          pj.status as string,
+          Number(pj.progress_pct ?? 0),
+          pj.idempotency_key as string,
+          Number(pj.retry_count ?? 0),
+          Number(pj.max_retries ?? 3),
+          pj.scheduled_for as string,
+          (pj.next_retry_at as string) ?? null,
+          (pj.locked_at as string) ?? null,
+          (pj.locked_by as string) ?? null,
+          (pj.started_at as string) ?? null,
+          (pj.completed_at as string) ?? null,
+          pj.duration_ms !== null && pj.duration_ms !== undefined ? Number(pj.duration_ms) : null,
+          (pj.platform_post_id as string) ?? null,
+          (pj.published_url as string) ?? null,
+          (pj.error_code as string) ?? null,
+          (pj.error_message as string) ?? null,
+          pj.created_at as string,
+          pj.updated_at as string
+        );
+      }
+
+      for (const pa of publishAttempts) {
+        db.prepare(
+          `INSERT OR IGNORE INTO publish_attempts (
+            id, publish_job_id, attempt_number, status, http_status, error_code, error_message, started_at, finished_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          pa.id as string,
+          pa.publish_job_id as string,
+          Number(pa.attempt_number),
+          pa.status as string,
+          pa.http_status !== null && pa.http_status !== undefined ? Number(pa.http_status) : null,
+          (pa.error_code as string) ?? null,
+          (pa.error_message as string) ?? null,
+          pa.started_at as string,
+          (pa.finished_at as string) ?? null
+        );
+      }
+
+      for (const pl of publishLogs) {
+        db.prepare(
+          `INSERT OR IGNORE INTO publish_logs (id, workspace_id, publish_job_id, level, message, context_json, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          pl.id as string,
+          pl.workspace_id as string,
+          pl.publish_job_id as string,
+          pl.level as string,
+          pl.message as string,
+          JSON.stringify(pl.context || {}),
+          pl.created_at as string
+        );
+      }
+
+      for (const ak of apiKeys) {
+        db.prepare(
+          `INSERT OR IGNORE INTO api_keys (
+            id, workspace_id, name, key_prefix, key_hash, permissions_json,
+            allowed_group_ids_json, rate_limit_per_min, expires_at, last_used_at, revoked_at, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          ak.id as string,
+          ak.workspace_id as string,
+          ak.name as string,
+          ak.key_prefix as string,
+          ak.key_hash as string,
+          JSON.stringify(ak.permissions || []),
+          JSON.stringify(ak.allowed_group_ids || []),
+          Number(ak.rate_limit_per_min ?? 60),
+          (ak.expires_at as string) ?? null,
+          (ak.last_used_at as string) ?? null,
+          (ak.revoked_at as string) ?? null,
+          ak.created_at as string
+        );
+      }
+
+      for (const al of apiActivityLogs) {
+        db.prepare(
+          `INSERT OR IGNORE INTO api_activity_logs (
+            id, workspace_id, api_key_id, method, path, status_code, ip_address, duration_ms, error_message, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          al.id as string,
+          al.workspace_id as string,
+          (al.api_key_id as string) ?? null,
+          al.method as string,
+          al.path as string,
+          Number(al.status_code),
+          (al.ip_address as string) ?? null,
+          al.duration_ms !== null && al.duration_ms !== undefined ? Number(al.duration_ms) : null,
+          (al.error_message as string) ?? null,
+          al.created_at as string
+        );
+      }
+
+      for (const wh of webhookEndpoints) {
+        db.prepare(
+          `INSERT OR IGNORE INTO webhook_endpoints (
+            id, workspace_id, name, url, secret_encrypted, secret_masked, events_json,
+            is_enabled, last_delivered_at, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          wh.id as string,
+          wh.workspace_id as string,
+          wh.name as string,
+          wh.url as string,
+          wh.secret_encrypted as string,
+          (wh.secret_masked as string) || '',
+          JSON.stringify(wh.events || []),
+          wh.is_enabled === false ? 0 : 1,
+          (wh.last_delivered_at as string) ?? null,
+          wh.created_at as string,
+          wh.updated_at as string
+        );
+      }
+
+      for (const wd of webhookDeliveries) {
+        db.prepare(
+          `INSERT OR IGNORE INTO webhook_deliveries (
+            id, workspace_id, webhook_endpoint_id, event_type, payload_json,
+            response_status, response_body, success, attempt_count, delivered_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          wd.id as string,
+          wd.workspace_id as string,
+          wd.webhook_endpoint_id as string,
+          wd.event_type as string,
+          JSON.stringify(wd.payload || {}),
+          wd.response_status !== null && wd.response_status !== undefined ? Number(wd.response_status) : null,
+          (wd.response_body as string) ?? null,
+          wd.success ? 1 : 0,
+          Number(wd.attempt_count ?? 1),
+          wd.delivered_at as string
+        );
+      }
+
+      for (const ct of captionTemplates) {
+        db.prepare(
+          `INSERT OR IGNORE INTO caption_templates (
+            id, workspace_id, name, caption_body, hashtags, platform, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          ct.id as string,
+          ct.workspace_id as string,
+          ct.name as string,
+          (ct.caption_body as string) || '',
+          (ct.hashtags as string) || '',
+          (ct.platform as string) || 'all',
+          ct.created_at as string,
+          ct.updated_at as string
+        );
+      }
+
+      for (const tc of telegramConfigs) {
+        db.prepare(
+          `INSERT OR IGNORE INTO telegram_configs (
+            workspace_id, bot_token_encrypted, bot_token_masked, chat_id,
+            bot_username, bot_name, chat_title, is_enabled, connection_status,
+            notifications_json, last_tested_at, last_notified_at, last_error, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          tc.workspace_id as string,
+          (tc.bot_token_encrypted as string) ?? null,
+          (tc.bot_token_masked as string) ?? null,
+          (tc.chat_id as string) ?? null,
+          (tc.bot_username as string) ?? null,
+          (tc.bot_name as string) ?? null,
+          (tc.chat_title as string) ?? null,
+          tc.is_enabled ? 1 : 0,
+          (tc.connection_status as string) || 'Not Configured',
+          JSON.stringify(tc.notifications || {}),
+          (tc.last_tested_at as string) ?? null,
+          (tc.last_notified_at as string) ?? null,
+          (tc.last_error as string) ?? null,
+          tc.created_at as string,
+          tc.updated_at as string
+        );
+      }
+
+      for (const tl of telegramLogs) {
+        db.prepare(
+          `INSERT OR IGNORE INTO telegram_notification_logs (
+            id, workspace_id, event_type, chat_id, message_preview, status,
+            telegram_message_id, http_status, error_message, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          tl.id as string,
+          tl.workspace_id as string,
+          tl.event_type as string,
+          (tl.chat_id as string) ?? null,
+          (tl.message_preview as string) || '',
+          (tl.status as string) || 'success',
+          (tl.telegram_message_id as string) ?? null,
+          tl.http_status !== null && tl.http_status !== undefined ? Number(tl.http_status) : null,
+          (tl.error_message as string) ?? null,
+          tl.created_at as string
+        );
+      }
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON;');
+    }
+
+    return {
+      hydrated: true,
+      workspacesLoaded: remoteWorkspaces.length,
+      message: `${remoteWorkspaces.length} workspace berhasil dimuat dari Supabase PostgreSQL.`,
+    };
+  } catch (err) {
+    return {
+      hydrated: false,
+      workspacesLoaded: 0,
+      message: sanitizeSupabaseErrorMessage(
+        err instanceof Error ? err.message : 'Gagal memuat data dari Supabase.'
+      ),
+    };
+  }
+}
+
+const PARITY_TABLES = [
+  'workspaces',
+  'profiles',
+  'integration_configs',
+  'social_accounts',
+  'account_groups',
+  'media_assets',
+  'posts',
+  'publish_jobs',
+  'api_keys',
+  'webhook_endpoints',
+  'caption_templates',
+  'app_settings',
+] as const;
+
+export async function checkSupabaseSyncParity(workspaceId: string): Promise<SyncParityReport> {
+  const admin = createSupabaseAdminClient();
+  if (!admin) {
+    return {
+      configured: false,
+      ok: false,
+      inSync: false,
+      tables: [],
+      message: 'Supabase belum dikonfigurasi.',
+    };
+  }
+
+  const tables: SyncParityTable[] = [];
+  for (const table of PARITY_TABLES) {
+    const col = table === 'workspaces' ? 'id' : 'workspace_id';
+    const localCount = (
+      db.prepare(`SELECT COUNT(*) AS cnt FROM ${table} WHERE ${col} = ?`).get(workspaceId) as { cnt: number }
+    ).cnt;
+
+    try {
+      const { count: remoteCount, error } = await admin
+        .from(table)
+        .select('*', { count: 'exact', head: true })
+        .eq(col, workspaceId);
+
+      if (error) {
+        tables.push({
+          table,
+          localCount,
+          remoteCount: null,
+          inSync: false,
+          error: sanitizeSupabaseErrorMessage(error.message),
+        });
+      } else {
+        const rCount = remoteCount ?? 0;
+        tables.push({
+          table,
+          localCount,
+          remoteCount: rCount,
+          inSync: localCount === rCount,
+        });
+      }
+    } catch (err) {
+      tables.push({
+        table,
+        localCount,
+        remoteCount: null,
+        inSync: false,
+        error: sanitizeSupabaseErrorMessage(err instanceof Error ? err.message : 'Koneksi gagal'),
+      });
+    }
+  }
+
+  const allOk = tables.every((t) => !t.error);
+  const inSync = allOk && tables.every((t) => t.inSync);
+  const mismatchCount = tables.filter((t) => !t.inSync).length;
+
+  return {
+    configured: true,
+    ok: allOk,
+    inSync,
+    tables,
+    message: !allOk
+      ? 'Sebagian tabel Supabase gagal diperiksa.'
+      : inSync
+      ? `Seluruh ${tables.length} tabel inti sinkron antara SQLite lokal dan Supabase PostgreSQL.`
+      : `${mismatchCount} tabel memiliki perbedaan jumlah baris antara lokal dan Supabase. Klik Sinkronkan ke Supabase.`,
+  };
+}

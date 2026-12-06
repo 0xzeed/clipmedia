@@ -1,0 +1,12 @@
+node_modules/
+build/
+dist/
+.next/
+.vercel/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+.clipflow-data/
+.clipmedia-data/

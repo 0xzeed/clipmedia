@@ -1,0 +1,482 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+import { normalizeTrustedProductionUrl } from './config.ts';
+
+export const IS_SERVERLESS = Boolean(
+  process.env.VERCEL ||
+    process.env.VERCEL_ENV ||
+    process.env.AWS_LAMBDA_FUNCTION_NAME ||
+    process.env.NOW_REGION
+);
+
+function resolveWritableDataDir(): string {
+  const preferred = IS_SERVERLESS
+    ? path.resolve(os.tmpdir(), '.clipflow-data')
+    : path.resolve(process.cwd(), '.clipflow-data');
+  try {
+    if (!fs.existsSync(preferred)) {
+      fs.mkdirSync(preferred, { recursive: true });
+    }
+    return preferred;
+  } catch {
+    const fallback = path.resolve(os.tmpdir(), '.clipflow-data');
+    if (!fs.existsSync(fallback)) {
+      fs.mkdirSync(fallback, { recursive: true });
+    }
+    return fallback;
+  }
+}
+
+export const DATA_DIR = resolveWritableDataDir();
+const DB_PATH = path.resolve(DATA_DIR, 'clipflow.sqlite');
+
+export const db = new DatabaseSync(DB_PATH);
+db.exec('PRAGMA journal_mode = WAL;');
+db.exec('PRAGMA foreign_keys = ON;');
+
+export function nowIso(): string {
+  return new Date().toISOString();
+}
+
+export function newId(): string {
+  return crypto.randomUUID();
+}
+
+export function initDatabase(): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS workspaces (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      slug TEXT NOT NULL UNIQUE,
+      owner_id TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS profiles (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      full_name TEXT NOT NULL,
+      email TEXT NOT NULL UNIQUE,
+      password_hash TEXT NOT NULL,
+      role TEXT NOT NULL DEFAULT 'admin',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS integration_configs (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      platform TEXT NOT NULL CHECK (platform IN ('youtube', 'tiktok', 'facebook', 'instagram')),
+      client_id_encrypted TEXT,
+      client_secret_encrypted TEXT,
+      client_id_masked TEXT,
+      client_secret_masked TEXT,
+      is_enabled INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'Not Configured',
+      scopes_json TEXT NOT NULL DEFAULT '[]',
+      config_metadata_json TEXT NOT NULL DEFAULT '{}',
+      last_tested_at TEXT,
+      last_error TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE (workspace_id, platform),
+      FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS social_accounts (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      platform TEXT NOT NULL CHECK (platform IN ('youtube', 'tiktok', 'facebook', 'instagram')),
+      platform_account_id TEXT NOT NULL,
+      username TEXT,
+      display_name TEXT NOT NULL,
+      profile_picture_url TEXT,
+      connection_status TEXT NOT NULL DEFAULT 'Connected',
+      is_default INTEGER NOT NULL DEFAULT 0,
+      token_expires_at TEXT,
+      last_synced_at TEXT,
+      last_error TEXT,
+      metadata_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE (workspace_id, platform, platform_account_id),
+      FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS oauth_credentials (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      social_account_id TEXT NOT NULL UNIQUE,
+      access_token_encrypted TEXT NOT NULL,
+      refresh_token_encrypted TEXT,
+      token_type TEXT NOT NULL DEFAULT 'Bearer',
+      scope TEXT,
+      expires_at TEXT,
+      refresh_expires_at TEXT,
+      rotated_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE,
+      FOREIGN KEY (social_account_id) REFERENCES social_accounts(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS oauth_states (
+      state TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      platform TEXT NOT NULL,
+      code_verifier TEXT NOT NULL,
+      redirect_uri TEXT NOT NULL,
+      reconnect_account_id TEXT,
+      expires_at TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS account_groups (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      name TEXT NOT NULL,
+      description TEXT,
+      is_default INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE (workspace_id, name),
+      FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS account_group_members (
+      id TEXT PRIMARY KEY,
+      group_id TEXT NOT NULL,
+      social_account_id TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      UNIQUE (group_id, social_account_id),
+      FOREIGN KEY (group_id) REFERENCES account_groups(id) ON DELETE CASCADE,
+      FOREIGN KEY (social_account_id) REFERENCES social_accounts(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS media_assets (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      storage_provider TEXT NOT NULL DEFAULT 'r2',
+      object_key TEXT NOT NULL UNIQUE,
+      original_filename TEXT NOT NULL,
+      mime_type TEXT NOT NULL,
+      file_size_bytes INTEGER NOT NULL,
+      sha256_hash TEXT NOT NULL,
+      duration_seconds REAL,
+      width INTEGER,
+      height INTEGER,
+      source_type TEXT NOT NULL DEFAULT 'manual',
+      source_url TEXT,
+      retention_hours INTEGER NOT NULL DEFAULT 168,
+      expires_at TEXT,
+      status TEXT NOT NULL DEFAULT 'pending_upload',
+      deleted_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_media_ws_hash ON media_assets (workspace_id, sha256_hash);
+
+    CREATE TABLE IF NOT EXISTS posts (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      media_asset_id TEXT NOT NULL,
+      title TEXT NOT NULL,
+      universal_caption TEXT NOT NULL DEFAULT '',
+      hashtags TEXT NOT NULL DEFAULT '',
+      tags TEXT NOT NULL DEFAULT '',
+      instructions_json TEXT NOT NULL DEFAULT '{}',
+      source_type TEXT NOT NULL DEFAULT 'manual',
+      schedule_mode TEXT NOT NULL DEFAULT 'now',
+      scheduled_at TEXT,
+      idempotency_key TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE (workspace_id, idempotency_key),
+      FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE,
+      FOREIGN KEY (media_asset_id) REFERENCES media_assets(id) ON DELETE RESTRICT
+    );
+
+    CREATE TABLE IF NOT EXISTS post_targets (
+      id TEXT PRIMARY KEY,
+      post_id TEXT NOT NULL,
+      social_account_id TEXT NOT NULL,
+      platform TEXT NOT NULL,
+      custom_caption TEXT,
+      custom_title TEXT,
+      privacy_status TEXT NOT NULL DEFAULT 'public',
+      platform_options_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL,
+      UNIQUE (post_id, social_account_id),
+      FOREIGN KEY (post_id) REFERENCES posts(id) ON DELETE CASCADE,
+      FOREIGN KEY (social_account_id) REFERENCES social_accounts(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS publish_jobs (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      post_id TEXT NOT NULL,
+      post_target_id TEXT NOT NULL,
+      media_asset_id TEXT NOT NULL,
+      social_account_id TEXT NOT NULL,
+      platform TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'Queued',
+      progress_pct INTEGER NOT NULL DEFAULT 0,
+      idempotency_key TEXT NOT NULL UNIQUE,
+      retry_count INTEGER NOT NULL DEFAULT 0,
+      max_retries INTEGER NOT NULL DEFAULT 3,
+      scheduled_for TEXT NOT NULL,
+      next_retry_at TEXT,
+      locked_at TEXT,
+      locked_by TEXT,
+      started_at TEXT,
+      completed_at TEXT,
+      duration_ms INTEGER,
+      platform_post_id TEXT,
+      published_url TEXT,
+      error_code TEXT,
+      error_message TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE,
+      FOREIGN KEY (post_id) REFERENCES posts(id) ON DELETE CASCADE,
+      FOREIGN KEY (post_target_id) REFERENCES post_targets(id) ON DELETE CASCADE,
+      FOREIGN KEY (media_asset_id) REFERENCES media_assets(id) ON DELETE RESTRICT,
+      FOREIGN KEY (social_account_id) REFERENCES social_accounts(id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_jobs_queue ON publish_jobs (workspace_id, status, scheduled_for, next_retry_at);
+
+    CREATE TABLE IF NOT EXISTS publish_attempts (
+      id TEXT PRIMARY KEY,
+      publish_job_id TEXT NOT NULL,
+      attempt_number INTEGER NOT NULL,
+      status TEXT NOT NULL,
+      http_status INTEGER,
+      error_code TEXT,
+      error_message TEXT,
+      started_at TEXT NOT NULL,
+      finished_at TEXT,
+      FOREIGN KEY (publish_job_id) REFERENCES publish_jobs(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS publish_logs (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      publish_job_id TEXT NOT NULL,
+      level TEXT NOT NULL DEFAULT 'info',
+      message TEXT NOT NULL,
+      context_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE,
+      FOREIGN KEY (publish_job_id) REFERENCES publish_jobs(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS api_keys (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      name TEXT NOT NULL,
+      key_prefix TEXT NOT NULL,
+      key_hash TEXT NOT NULL UNIQUE,
+      permissions_json TEXT NOT NULL DEFAULT '[]',
+      allowed_group_ids_json TEXT NOT NULL DEFAULT '[]',
+      rate_limit_per_min INTEGER NOT NULL DEFAULT 60,
+      expires_at TEXT,
+      last_used_at TEXT,
+      revoked_at TEXT,
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS api_activity_logs (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      api_key_id TEXT,
+      method TEXT NOT NULL,
+      path TEXT NOT NULL,
+      status_code INTEGER NOT NULL,
+      ip_address TEXT,
+      duration_ms INTEGER,
+      error_message TEXT,
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS webhook_endpoints (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      name TEXT NOT NULL,
+      url TEXT NOT NULL,
+      secret_encrypted TEXT NOT NULL,
+      secret_masked TEXT NOT NULL,
+      events_json TEXT NOT NULL DEFAULT '[]',
+      is_enabled INTEGER NOT NULL DEFAULT 1,
+      last_delivered_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS webhook_deliveries (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      webhook_endpoint_id TEXT NOT NULL,
+      event_type TEXT NOT NULL,
+      payload_json TEXT NOT NULL,
+      response_status INTEGER,
+      response_body TEXT,
+      success INTEGER NOT NULL DEFAULT 0,
+      attempt_count INTEGER NOT NULL DEFAULT 1,
+      delivered_at TEXT NOT NULL,
+      FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE,
+      FOREIGN KEY (webhook_endpoint_id) REFERENCES webhook_endpoints(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS caption_templates (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      name TEXT NOT NULL,
+      caption_body TEXT NOT NULL DEFAULT '',
+      hashtags TEXT NOT NULL DEFAULT '',
+      platform TEXT NOT NULL DEFAULT 'all',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS app_settings (
+      workspace_id TEXT PRIMARY KEY,
+      app_name TEXT NOT NULL DEFAULT 'ClipMedia',
+      production_url TEXT,
+      timezone TEXT NOT NULL DEFAULT 'Asia/Jakarta',
+      default_publish_interval_minutes INTEGER NOT NULL DEFAULT 30,
+      default_account_group_id TEXT,
+      default_max_retries INTEGER NOT NULL DEFAULT 3,
+      retry_backoff_seconds INTEGER NOT NULL DEFAULT 60,
+      default_retention_hours INTEGER NOT NULL DEFAULT 168,
+      failed_retention_hours INTEGER NOT NULL DEFAULT 168,
+      auto_cleanup_enabled INTEGER NOT NULL DEFAULT 1,
+      theme_mode TEXT NOT NULL DEFAULT 'dark',
+      public_registration_enabled INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+    );
+    CREATE TABLE IF NOT EXISTS telegram_configs (
+      workspace_id TEXT PRIMARY KEY,
+      bot_token_encrypted TEXT,
+      bot_token_masked TEXT,
+      chat_id TEXT,
+      bot_username TEXT,
+      bot_name TEXT,
+      chat_title TEXT,
+      is_enabled INTEGER NOT NULL DEFAULT 0,
+      connection_status TEXT NOT NULL DEFAULT 'Not Configured',
+      notifications_json TEXT NOT NULL DEFAULT '{"video_received":true,"publishing_scheduled":true,"publishing_started":true,"publishing_successful":true,"publishing_failed":true,"published_post_links":true,"batch_summary":true}',
+      last_tested_at TEXT,
+      last_notified_at TEXT,
+      last_error TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS telegram_notification_logs (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      event_type TEXT NOT NULL,
+      chat_id TEXT,
+      message_preview TEXT NOT NULL,
+      status TEXT NOT NULL,
+      telegram_message_id TEXT,
+      http_status INTEGER,
+      error_message TEXT,
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_telegram_logs_ws_created ON telegram_notification_logs (workspace_id, created_at DESC);
+  `);
+
+  const appSettingsCols = db.prepare(`PRAGMA table_info(app_settings)`).all() as Array<{ name: string }>;
+  if (!appSettingsCols.some((col) => col.name === 'production_url')) {
+    db.exec(`ALTER TABLE app_settings ADD COLUMN production_url TEXT;`);
+  }
+
+  const postsCols = db.prepare(`PRAGMA table_info(posts)`).all() as Array<{ name: string }>;
+  if (!postsCols.some((col) => col.name === 'tags')) {
+    db.exec(`ALTER TABLE posts ADD COLUMN tags TEXT NOT NULL DEFAULT '';`);
+  }
+  if (!postsCols.some((col) => col.name === 'instructions_json')) {
+    db.exec(`ALTER TABLE posts ADD COLUMN instructions_json TEXT NOT NULL DEFAULT '{}';`);
+  }
+}
+
+export function getTrustedProductionUrl(workspaceId?: string): string | null {
+  if (workspaceId) {
+    const row = db
+      .prepare(`SELECT production_url FROM app_settings WHERE workspace_id = ?`)
+      .get(workspaceId) as { production_url: string | null } | undefined;
+    if (row?.production_url) {
+      try {
+        return normalizeTrustedProductionUrl(row.production_url);
+      } catch {
+        return null;
+      }
+    }
+  } else {
+    const row = db
+      .prepare(`SELECT production_url FROM app_settings WHERE production_url IS NOT NULL LIMIT 1`)
+      .get() as { production_url: string | null } | undefined;
+    if (row?.production_url) {
+      try {
+        return normalizeTrustedProductionUrl(row.production_url);
+      } catch {
+        return null;
+      }
+    }
+  }
+
+  const envUrl = process.env.NEXT_PUBLIC_APP_URL?.trim();
+  if (envUrl) {
+    try {
+      return normalizeTrustedProductionUrl(envUrl);
+    } catch {
+      return null;
+    }
+  }
+
+  return null;
+}
+
+export const PLATFORMS = ['youtube', 'tiktok', 'facebook', 'instagram'] as const;
+export type PlatformType = (typeof PLATFORMS)[number];
+
+export function ensureDefaultIntegrationRows(workspaceId: string): void {
+  const ts = nowIso();
+  const stmt = db.prepare(`
+    INSERT OR IGNORE INTO integration_configs (
+      id, workspace_id, platform, is_enabled, status, scopes_json, config_metadata_json, created_at, updated_at
+    ) VALUES (?, ?, ?, 0, 'Not Configured', ?, '{}', ?, ?)
+  `);
+
+  const defaultScopes: Record<PlatformType, string[]> = {
+    youtube: [
+      'https://www.googleapis.com/auth/youtube.upload',
+      'https://www.googleapis.com/auth/youtube.readonly',
+    ],
+    tiktok: ['user.info.basic', 'video.publish', 'video.upload'],
+    facebook: ['pages_show_list', 'pages_read_engagement', 'pages_manage_posts'],
+    instagram: ['instagram_basic', 'instagram_content_publish', 'pages_show_list'],
+  };
+
+  for (const platform of PLATFORMS) {
+    stmt.run(newId(), workspaceId, platform, JSON.stringify(defaultScopes[platform]), ts, ts);
+  }
+}

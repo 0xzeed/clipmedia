@@ -1,0 +1,50 @@
+import path from 'node:path';
+import express from 'express';
+import dotenv from 'dotenv';
+import { createServer as createViteServer } from 'vite';
+import { createClipMediaExpressApp, ensureBackendReady } from './server/app.ts';
+import { processPendingQueue } from './server/queue.ts';
+
+dotenv.config();
+
+async function startServer() {
+  await ensureBackendReady();
+
+  const app = createClipMediaExpressApp();
+  const PORT = 3000;
+
+  if (process.env.NODE_ENV !== 'production') {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.resolve(distDir, 'index.html'));
+    });
+  }
+
+  // Non-overlapping background scheduler tick for Muse & scheduled jobs
+  let tickRunning = false;
+  setInterval(() => {
+    if (tickRunning) return;
+    tickRunning = true;
+    processPendingQueue('scheduler-tick', 5)
+      .catch(() => undefined)
+      .finally(() => {
+        tickRunning = false;
+      });
+  }, 30_000);
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`ClipMedia server berjalan di http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Gagal menjalankan server ClipMedia:', err);
+  process.exit(1);
+});

@@ -1,0 +1,2634 @@
+import fs from 'node:fs';
+import crypto from 'node:crypto';
+import path from 'node:path';
+import express from 'express';
+import type { Request, Response, NextFunction } from 'express';
+import { z } from 'zod';
+import { db, ensureDefaultIntegrationRows, getTrustedProductionUrl, IS_SERVERLESS, newId, nowIso, PLATFORMS } from '../db.ts';
+import type { PlatformType } from '../db.ts';
+import {
+  encryptSecret,
+  hashPassword,
+  maskSecret,
+  sha256Hex,
+  signSessionToken,
+  verifyPassword,
+  verifySessionToken,
+} from '../crypto.ts';
+import type { SessionPayload } from '../crypto.ts';
+import {
+  getInfraStatus,
+  getPreviewOrigin,
+  getSessionSecret,
+  normalizeTrustedProductionUrl,
+  verifyTokenEncryptionKey,
+} from '../config.ts';
+import {
+  buildR2CorsPolicy,
+  createPresignedUpload,
+  getTemporaryDownloadUrl,
+  resolveSafeLocalPath,
+  testR2Connection,
+  verifySignedLocalUploadQuery,
+  verifyStoredObject,
+} from '../storage.ts';
+import {
+  createSupabaseAnonClient,
+  sanitizeSupabaseErrorMessage,
+  testSupabaseConnection,
+} from '../supabase.ts';
+import {
+  createOAuthAuthorizationUrl,
+  exchangeOAuthCallback,
+  PLATFORM_GUIDES,
+  testIntegrationConnection,
+} from '../oauth.ts';
+import { cleanupExpiredMedia, deleteMediaAssetSafely, processPendingQueue } from '../queue.ts';
+import { deliverSingleWebhook, dispatchWebhookEvent } from '../webhooks.ts';
+import { validateExternalUrl } from '../ssrf.ts';
+import {
+  checkSupabaseSyncParity,
+  deleteRemoteRecordSafe,
+  flushPendingSync,
+  registerAdminInSupabaseAuth,
+  syncAfterWrite,
+  syncWorkspaceToSupabase,
+} from '../sync.ts';
+import {
+  deleteTelegramConfig,
+  getTelegramIntegrationState,
+  notifyTelegramPublishingScheduled,
+  notifyTelegramVideoReceived,
+  saveTelegramConfig,
+  sendTelegramTestMessage,
+  testTelegramConnection,
+} from '../telegram.ts';
+
+interface AuthedRequest extends Request {
+  session?: SessionPayload;
+}
+
+function safeInlineJson(value: unknown): string {
+  return JSON.stringify(value)
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/&/g, '\\u0026')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+}
+
+function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
+  const authHeader = req.headers.authorization || '';
+  if (!authHeader.startsWith('Bearer ')) {
+    res.status(401).json({ error: 'Sesi login diperlukan.' });
+    return;
+  }
+  const token = authHeader.slice(7).trim();
+  const session = verifySessionToken(token);
+  if (!session) {
+    res.status(401).json({ error: 'Sesi telah kedaluwarsa atau tidak valid.' });
+    return;
+  }
+  const existingProfile = db
+    .prepare(`SELECT id, workspace_id FROM profiles WHERE id = ?`)
+    .get(session.userId) as { id: string; workspace_id: string } | undefined;
+  if (!existingProfile || existingProfile.workspace_id !== session.workspaceId) {
+    res.status(401).json({ error: 'Profil sesi tidak ditemukan atau telah diperbarui.' });
+    return;
+  }
+  req.session = session;
+  next();
+}
+
+function getProfileCount(): number {
+  const row = db.prepare(`SELECT COUNT(*) AS cnt FROM profiles`).get() as { cnt: number };
+  return row.cnt;
+}
+
+function createSignedLocalPreviewQuery(mediaAssetId: string, ttlSeconds = 3600): string {
+  const exp = Math.floor(Date.now() / 1000) + ttlSeconds;
+  const sig = crypto
+    .createHmac('sha256', getSessionSecret())
+    .update(`preview:${mediaAssetId}:${exp}`)
+    .digest('base64url');
+  return `?exp=${exp}&sig=${encodeURIComponent(sig)}`;
+}
+
+function verifySignedLocalPreviewQuery(mediaAssetId: string, expRaw: unknown, sigRaw: unknown): boolean {
+  if (typeof expRaw !== 'string' || typeof sigRaw !== 'string') return false;
+  const exp = Number(expRaw);
+  if (!Number.isFinite(exp) || exp < Math.floor(Date.now() / 1000)) return false;
+  const expectedSig = crypto
+    .createHmac('sha256', getSessionSecret())
+    .update(`preview:${mediaAssetId}:${exp}`)
+    .digest('base64url');
+  const sigBuf = Buffer.from(sigRaw);
+  const expBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expBuf.length) return false;
+  return crypto.timingSafeEqual(sigBuf, expBuf);
+}
+
+async function resolveMediaPreviewUrl(
+  asset: { id: string; storage_provider: string; object_key: string; deleted_at?: string | null; status?: string },
+  baseUrl: string
+): Promise<string | null> {
+  if (asset.deleted_at || asset.status === 'pending_upload') return null;
+  if (asset.storage_provider === 'r2') {
+    const infra = getInfraStatus();
+    if (!infra.r2Configured) return null;
+    try {
+      return await getTemporaryDownloadUrl({
+        storageProvider: 'r2',
+        objectKey: asset.object_key,
+        baseUrl,
+        mediaAssetId: asset.id,
+      });
+    } catch {
+      return null;
+    }
+  }
+  return `${baseUrl}/api/media/preview/${encodeURIComponent(asset.id)}${createSignedLocalPreviewQuery(asset.id)}`;
+}
+
+export function createAppRouter(): express.Router {
+  const router = express.Router();
+
+  // =========================================================================
+  // AUTH & BOOTSTRAP SETUP
+  // =========================================================================
+  router.get('/auth/status', (req, res) => {
+    const profileCount = getProfileCount();
+    const infra = getInfraStatus();
+    const authHeader = req.headers.authorization || '';
+    const session = authHeader.startsWith('Bearer ')
+      ? verifySessionToken(authHeader.slice(7).trim())
+      : null;
+
+    let profile: unknown = null;
+    if (session) {
+      profile = db
+        .prepare(`SELECT id, workspace_id, full_name, email, role, created_at FROM profiles WHERE id = ?`)
+        .get(session.userId);
+    }
+
+    const previewOrigin = getPreviewOrigin(req);
+    const productionUrl = getTrustedProductionUrl(session?.workspaceId);
+
+    res.json({
+      initialized: profileCount > 0,
+      authenticated: Boolean(session && profile),
+      profile,
+      infra,
+      baseUrl: previewOrigin,
+      previewOrigin,
+      productionUrl,
+    });
+  });
+
+  const setupSchema = z.object({
+    fullName: z.string().min(2).max(100),
+    email: z.string().email().max(160),
+    password: z.string().min(8).max(128),
+    workspaceName: z.string().min(2).max(100).optional().default('ClipMedia Studio'),
+  });
+
+  router.post('/auth/setup', async (req, res) => {
+    if (getProfileCount() > 0) {
+      res.status(403).json({
+        error: 'Akun admin utama sudah dibuat. Pendaftaran publik dinonaktifkan.',
+      });
+      return;
+    }
+
+    const parsed = setupSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Data pengaturan awal tidak valid.', details: parsed.error.flatten() });
+      return;
+    }
+
+    const { fullName, email, password, workspaceName } = parsed.data;
+    const normalizedEmail = email.toLowerCase();
+    const ts = nowIso();
+    const workspaceId = newId();
+    const initialUserId = newId();
+
+    const authSync = await registerAdminInSupabaseAuth(
+      { id: initialUserId, email: normalizedEmail, full_name: fullName, role: 'admin' },
+      password
+    );
+    const userId = authSync.ok ? authSync.userId : initialUserId;
+    const slug = `${workspaceName.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 30)}-${workspaceId.slice(0, 6)}`;
+
+    db.prepare(
+      `INSERT INTO workspaces (id, name, slug, owner_id, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    ).run(workspaceId, workspaceName, slug, userId, ts, ts);
+
+    db.prepare(
+      `INSERT INTO profiles (id, workspace_id, full_name, email, password_hash, role, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 'admin', ?, ?)`
+    ).run(userId, workspaceId, fullName, normalizedEmail, hashPassword(password), ts, ts);
+
+    db.prepare(
+      `INSERT INTO app_settings (workspace_id, app_name, timezone, updated_at)
+       VALUES (?, 'ClipMedia', 'Asia/Jakarta', ?)`
+    ).run(workspaceId, ts);
+
+    ensureDefaultIntegrationRows(workspaceId);
+    if (IS_SERVERLESS) {
+      await syncWorkspaceToSupabase(workspaceId).catch(() => undefined);
+    } else {
+      void syncWorkspaceToSupabase(workspaceId);
+    }
+
+    const token = signSessionToken({
+      userId,
+      workspaceId,
+      email: normalizedEmail,
+      role: 'admin',
+    });
+
+    res.status(201).json({
+      token,
+      profile: {
+        id: userId,
+        workspace_id: workspaceId,
+        full_name: fullName,
+        email: normalizedEmail,
+        role: 'admin',
+      },
+    });
+  });
+
+  const loginSchema = z.object({
+    email: z.preprocess(
+      (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v),
+      z.string().email().optional()
+    ),
+    password: z.string().min(1),
+  });
+
+  router.post('/auth/login', async (req, res) => {
+    const parsed = loginSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Email atau kata sandi wajib diisi.' });
+      return;
+    }
+
+    const envPasscode = process.env.ADMIN_PASSCODE?.trim();
+    const { email, password } = parsed.data;
+
+    // 1. Server-only ADMIN_PASSCODE check (isolated from Supabase Auth; never sent to Supabase)
+    if (envPasscode) {
+      const providedBuf = Buffer.from(sha256Hex(password), 'hex');
+      const expectedBuf = Buffer.from(sha256Hex(envPasscode), 'hex');
+      if (crypto.timingSafeEqual(providedBuf, expectedBuf)) {
+        const adminProfile = email
+          ? (db
+              .prepare(
+                `SELECT id, workspace_id, full_name, email, role FROM profiles WHERE LOWER(email) = ? AND role = 'admin' LIMIT 1`
+              )
+              .get(email.toLowerCase()) as
+              | { id: string; workspace_id: string; full_name: string; email: string; role: string }
+              | undefined)
+          : (db
+              .prepare(
+                `SELECT id, workspace_id, full_name, email, role FROM profiles WHERE role = 'admin' ORDER BY created_at ASC LIMIT 1`
+              )
+              .get() as
+              | { id: string; workspace_id: string; full_name: string; email: string; role: string }
+              | undefined);
+
+        if (!adminProfile) {
+          res.status(email ? 401 : 409).json({
+            error: email
+              ? 'Email admin tersebut tidak ditemukan pada workspace.'
+              : 'Akun administrator awal belum dibuat. Lengkapi pengaturan awal terlebih dahulu.',
+          });
+          return;
+        }
+
+        const token = signSessionToken({
+          userId: adminProfile.id,
+          workspaceId: adminProfile.workspace_id,
+          email: adminProfile.email,
+          role: adminProfile.role,
+        });
+        res.json({ token, profile: adminProfile });
+        return;
+      }
+    }
+
+    if (!email) {
+      res.status(401).json({ error: 'Email wajib diisi kecuali masuk menggunakan ADMIN_PASSCODE.' });
+      return;
+    }
+
+    const normalizedEmail = email.toLowerCase();
+    const user = db
+      .prepare(`SELECT * FROM profiles WHERE LOWER(email) = ?`)
+      .get(normalizedEmail) as
+      | { id: string; workspace_id: string; full_name: string; email: string; password_hash: string; role: string }
+      | undefined;
+
+    let authenticated = Boolean(user && user.password_hash && verifyPassword(password, user.password_hash));
+
+    // 2. Fallback verification via Supabase Auth when configured & user exists in Supabase Auth
+    if (!authenticated) {
+      try {
+        const supabaseAnon = createSupabaseAnonClient();
+        if (supabaseAnon) {
+          const { data: sbAuth, error: sbErr } = await supabaseAnon.auth.signInWithPassword({
+            email: normalizedEmail,
+            password,
+          });
+          if (!sbErr && sbAuth.user && user) {
+            authenticated = true;
+          }
+        }
+      } catch {
+        // Ignore remote Supabase Auth fallback errors when local auth already failed
+      }
+    }
+
+    if (!authenticated || !user) {
+      res.status(401).json({ error: 'Email atau kata sandi salah.' });
+      return;
+    }
+
+    const token = signSessionToken({
+      userId: user.id,
+      workspaceId: user.workspace_id,
+      email: user.email,
+      role: user.role,
+    });
+
+    res.json({
+      token,
+      profile: {
+        id: user.id,
+        workspace_id: user.workspace_id,
+        full_name: user.full_name,
+        email: user.email,
+        role: user.role,
+      },
+    });
+  });
+
+  // =========================================================================
+  // OAUTH CALLBACK HANDLER (PUBLIC ENDPOINT VALIDATING SERVER-SIDE STATE)
+  // =========================================================================
+  router.get(['/oauth/callback/:platform', '/oauth/callback/:platform/'], async (req, res) => {
+    const platform = req.params.platform as PlatformType;
+    if (!PLATFORMS.includes(platform)) {
+      res.status(400).send('Platform tidak dikenali.');
+      return;
+    }
+
+    const result = await exchangeOAuthCallback({
+      platform,
+      code: typeof req.query.code === 'string' ? req.query.code : undefined,
+      state: typeof req.query.state === 'string' ? req.query.state : undefined,
+      error: typeof req.query.error === 'string' ? req.query.error : undefined,
+      errorDescription:
+        typeof req.query.error_description === 'string' ? req.query.error_description : undefined,
+    });
+
+    const payload = safeInlineJson({
+      type: result.ok ? 'OAUTH_AUTH_SUCCESS' : 'OAUTH_AUTH_ERROR',
+      platform,
+      message: result.message,
+    });
+
+    if (IS_SERVERLESS) {
+      await flushPendingSync().catch(() => undefined);
+    }
+
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.send(`<!doctype html>
+<html lang="id">
+<head><meta charset="utf-8"><title>ClipMedia OAuth</title></head>
+<body style="font-family:sans-serif;background:#09090b;color:#fafafa;display:flex;align-items:center;justify-content:center;height:100vh;margin:0">
+  <div style="text-align:center;max-width:420px;padding:24px">
+    <h2 style="margin-bottom:8px">${result.ok ? 'Otorisasi Berhasil' : 'Otorisasi Gagal'}</h2>
+    <p style="color:#a1a1aa;font-size:14px">${result.message.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</p>
+    <p style="color:#71717a;font-size:12px;margin-top:16px">Jendela ini akan tertutup otomatis...</p>
+  </div>
+  <script>
+    if (window.opener) {
+      window.opener.postMessage(${payload}, window.location.origin);
+      setTimeout(function() { window.close(); }, 600);
+    }
+  </script>
+</body>
+</html>`);
+  });
+
+  // =========================================================================
+  // CRON WORKER ENDPOINT (SUPPORTS GET FOR VERCEL CRON & POST FOR MANUAL/PG_CRON)
+  // =========================================================================
+  router.all('/cron/process-queue', async (req, res) => {
+    if (req.method !== 'GET' && req.method !== 'POST') {
+      res.status(405).json({ error: 'Metode harus GET atau POST.' });
+      return;
+    }
+
+    const cronSecret = process.env.CRON_SECRET?.trim();
+    const authHeader = req.headers.authorization || '';
+    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+
+    const isCronValid =
+      Boolean(cronSecret && bearer) &&
+      crypto.timingSafeEqual(
+        Buffer.from(sha256Hex(bearer), 'hex'),
+        Buffer.from(sha256Hex(cronSecret!), 'hex')
+      );
+    const isAdminSession = Boolean(bearer && verifySessionToken(bearer));
+
+    if (!isCronValid && !isAdminSession) {
+      res.status(401).json({ error: 'Token cron atau sesi admin tidak valid.' });
+      return;
+    }
+
+    const summary = await processPendingQueue('cron-worker', IS_SERVERLESS ? 5 : 10);
+    if (IS_SERVERLESS) {
+      await flushPendingSync().catch(() => undefined);
+    }
+    res.json({ ok: true, summary });
+  });
+
+  // =========================================================================
+  // LOCAL PREVIEW DIRECT UPLOAD (FALLBACK WHEN R2 NOT YET CONFIGURED)
+  // =========================================================================
+  router.put(
+    '/media/local-upload/:mediaAssetId',
+    express.raw({ type: '*/*', limit: '500mb' }),
+    (req, res) => {
+      const authHeader = req.headers.authorization || '';
+      const bearerSession = authHeader.startsWith('Bearer ')
+        ? verifySessionToken(authHeader.slice(7).trim())
+        : null;
+      const validSignedQuery = verifySignedLocalUploadQuery(
+        req.params.mediaAssetId,
+        req.query.exp,
+        req.query.sig
+      );
+
+      if (!bearerSession && !validSignedQuery) {
+        res.status(401).json({ error: 'Token unggahan lokal tidak valid atau kedaluwarsa.' });
+        return;
+      }
+
+      const asset = db
+        .prepare(`SELECT id, workspace_id, object_key, storage_provider FROM media_assets WHERE id = ? AND status = 'pending_upload'`)
+        .get(req.params.mediaAssetId) as
+        | { id: string; workspace_id: string; object_key: string; storage_provider: string }
+        | undefined;
+
+      if (!asset || asset.storage_provider !== 'local_preview' || (bearerSession && asset.workspace_id !== bearerSession.workspaceId)) {
+        res.status(404).json({ error: 'Target unggahan sementara tidak ditemukan.' });
+        return;
+      }
+
+      const body = req.body as Buffer;
+      if (!Buffer.isBuffer(body) || body.byteLength === 0) {
+        res.status(400).json({ error: 'File video kosong.' });
+        return;
+      }
+
+      const localPath = resolveSafeLocalPath(asset.object_key);
+      fs.writeFileSync(localPath, body);
+      res.status(200).json({ ok: true, sizeBytes: body.byteLength });
+    }
+  );
+
+  // =========================================================================
+  // SIGNED MEDIA PREVIEW ROUTE (FOR VIDEO PLAYER & THUMBNAILS)
+  // =========================================================================
+  router.get('/media/preview/:mediaAssetId', async (req, res) => {
+    const authHeader = req.headers.authorization || '';
+    const bearerSession = authHeader.startsWith('Bearer ')
+      ? verifySessionToken(authHeader.slice(7).trim())
+      : null;
+    const validSignedQuery = verifySignedLocalPreviewQuery(
+      req.params.mediaAssetId,
+      req.query.exp,
+      req.query.sig
+    );
+
+    if (!bearerSession && !validSignedQuery) {
+      res.status(401).json({ error: 'Token pratinjau media tidak valid atau sudah kedaluwarsa.' });
+      return;
+    }
+
+    const asset = db
+      .prepare(
+        `SELECT id, workspace_id, storage_provider, object_key, mime_type, deleted_at
+         FROM media_assets WHERE id = ? AND deleted_at IS NULL`
+      )
+      .get(req.params.mediaAssetId) as
+      | {
+          id: string;
+          workspace_id: string;
+          storage_provider: string;
+          object_key: string;
+          mime_type: string;
+          deleted_at: string | null;
+        }
+      | undefined;
+
+    if (!asset || (bearerSession && asset.workspace_id !== bearerSession.workspaceId)) {
+      res.status(404).json({ error: 'Media tidak ditemukan atau sudah dihapus.' });
+      return;
+    }
+
+    if (asset.storage_provider === 'r2') {
+      try {
+        const signedR2Url = await getTemporaryDownloadUrl({
+          storageProvider: 'r2',
+          objectKey: asset.object_key,
+          baseUrl: getPreviewOrigin(req),
+          mediaAssetId: asset.id,
+        });
+        res.redirect(302, signedR2Url);
+      } catch (err) {
+        res.status(502).json({ error: err instanceof Error ? err.message : 'Gagal membuat signed URL R2.' });
+      }
+      return;
+    }
+
+    const localPath = resolveSafeLocalPath(asset.object_key);
+    if (!fs.existsSync(localPath)) {
+      res.status(404).json({ error: 'File media sementara tidak ditemukan.' });
+      return;
+    }
+
+    const stat = fs.statSync(localPath);
+    const totalSize = stat.size;
+    const mimeType = asset.mime_type || 'video/mp4';
+    const range = req.headers.range;
+
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Content-Type', mimeType);
+    res.setHeader('Cache-Control', 'private, max-age=300');
+
+    if (range) {
+      const match = /^bytes=(\d+)-(\d*)$/.exec(range);
+      if (!match) {
+        res.status(416).end();
+        return;
+      }
+      const start = Number(match[1]);
+      const end = match[2] ? Math.min(Number(match[2]), totalSize - 1) : totalSize - 1;
+      if (start >= totalSize || start > end) {
+        res.status(416).setHeader('Content-Range', `bytes */${totalSize}`).end();
+        return;
+      }
+      res.status(206);
+      res.setHeader('Content-Range', `bytes ${start}-${end}/${totalSize}`);
+      res.setHeader('Content-Length', String(end - start + 1));
+      fs.createReadStream(localPath, { start, end }).pipe(res);
+      return;
+    }
+
+    res.setHeader('Content-Length', String(totalSize));
+    fs.createReadStream(localPath).pipe(res);
+  });
+
+  // =========================================================================
+  // PROTECTED WORKSPACE ROUTES
+  // =========================================================================
+  router.use(requireAuth);
+
+  // Dashboard summary (100% real DB stats)
+  router.get('/dashboard', (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+
+    const counts = db
+      .prepare(
+        `SELECT
+           SUM(CASE WHEN status = 'Scheduled' THEN 1 ELSE 0 END) AS scheduled_count,
+           SUM(CASE WHEN status IN ('Queued', 'Uploading', 'Processing') THEN 1 ELSE 0 END) AS processing_count,
+           SUM(CASE WHEN status = 'Published' THEN 1 ELSE 0 END) AS published_count,
+           SUM(CASE WHEN status IN ('Failed', 'Action Required') THEN 1 ELSE 0 END) AS failed_count
+         FROM publish_jobs WHERE workspace_id = ?`
+      )
+      .get(wsId) as {
+      scheduled_count: number | null;
+      processing_count: number | null;
+      published_count: number | null;
+      failed_count: number | null;
+    };
+
+    const accountStats = db
+      .prepare(
+        `SELECT COUNT(*) AS total,
+                SUM(CASE WHEN connection_status = 'Connected' THEN 1 ELSE 0 END) AS connected
+         FROM social_accounts WHERE workspace_id = ?`
+      )
+      .get(wsId) as { total: number; connected: number | null };
+
+    const storageStats = db
+      .prepare(
+        `SELECT COUNT(*) AS active_files,
+                COALESCE(SUM(file_size_bytes), 0) AS total_bytes
+         FROM media_assets WHERE workspace_id = ? AND deleted_at IS NULL`
+      )
+      .get(wsId) as { active_files: number; total_bytes: number };
+
+    const recentActivity = db
+      .prepare(
+        `SELECT j.id, p.title, p.source_type, j.platform, sa.display_name AS account_name,
+                j.status, j.published_url, j.error_message, j.updated_at
+         FROM publish_jobs j
+         JOIN posts p ON p.id = j.post_id
+         JOIN social_accounts sa ON sa.id = j.social_account_id
+         WHERE j.workspace_id = ?
+         ORDER BY j.updated_at DESC LIMIT 8`
+      )
+      .all(wsId);
+
+    const upcomingScheduled = db
+      .prepare(
+        `SELECT j.id, p.title, j.platform, sa.display_name AS account_name, j.scheduled_for, j.status
+         FROM publish_jobs j
+         JOIN posts p ON p.id = j.post_id
+         JOIN social_accounts sa ON sa.id = j.social_account_id
+         WHERE j.workspace_id = ? AND j.status IN ('Scheduled', 'Queued')
+         ORDER BY j.scheduled_for ASC LIMIT 6`
+      )
+      .all(wsId);
+
+    const apiKeyCount = (
+      db
+        .prepare(`SELECT COUNT(*) AS cnt FROM api_keys WHERE workspace_id = ? AND revoked_at IS NULL`)
+        .get(wsId) as { cnt: number }
+    ).cnt;
+
+    const lastAgentRequest = db
+      .prepare(`SELECT created_at, path, status_code FROM api_activity_logs WHERE workspace_id = ? ORDER BY created_at DESC LIMIT 1`)
+      .get(wsId) || null;
+
+    const integrations = db
+      .prepare(`SELECT platform, status, is_enabled FROM integration_configs WHERE workspace_id = ?`)
+      .all(wsId);
+
+    res.json({
+      stats: {
+        scheduled: counts.scheduled_count ?? 0,
+        processing: counts.processing_count ?? 0,
+        published: counts.published_count ?? 0,
+        failed: counts.failed_count ?? 0,
+        connectedAccounts: accountStats.connected ?? 0,
+        totalAccounts: accountStats.total ?? 0,
+        tempFiles: storageStats.active_files ?? 0,
+        tempBytes: storageStats.total_bytes ?? 0,
+        activeApiKeys: apiKeyCount,
+      },
+      lastAgentRequest,
+      integrations,
+      recentActivity,
+      upcomingScheduled,
+      infra: getInfraStatus(),
+    });
+  });
+
+  // =========================================================================
+  // MEDIA PRESIGN, DUPLICATE CHECK, COMPLETE & STORAGE CLEANUP
+  // =========================================================================
+  router.post('/media/presign', async (req: AuthedRequest, res) => {
+    const schema = z.object({
+      filename: z.string().min(1).max(200),
+      contentType: z.string().regex(/^video\//i),
+      fileSizeBytes: z.number().int().positive().max(500 * 1024 * 1024),
+      sha256Hash: z.string().min(16).max(128),
+      durationSeconds: z.number().nonnegative().optional(),
+      width: z.number().int().positive().optional(),
+      height: z.number().int().positive().optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Validasi file video gagal. Pastikan format video valid dan ukuran ≤ 500MB.' });
+      return;
+    }
+
+    const wsId = req.session!.workspaceId;
+    const { filename, contentType, fileSizeBytes, sha256Hash, durationSeconds, width, height } = parsed.data;
+
+    // Duplicate file detection
+    const duplicate = db
+      .prepare(
+        `SELECT id, original_filename, created_at, status FROM media_assets
+         WHERE workspace_id = ? AND sha256_hash = ? AND deleted_at IS NULL
+         ORDER BY created_at DESC LIMIT 1`
+      )
+      .get(wsId, sha256Hash);
+
+    const settings = db
+      .prepare(`SELECT default_retention_hours FROM app_settings WHERE workspace_id = ?`)
+      .get(wsId) as { default_retention_hours: number } | undefined;
+    const retHours = settings?.default_retention_hours ?? 168;
+
+    const mediaAssetId = newId();
+    const ext = path.extname(filename).replace(/[^a-zA-Z0-9.]/g, '') || '.mp4';
+    const objectKey = `workspaces/${wsId}/${mediaAssetId}${ext}`;
+    const ts = nowIso();
+    const expiresAt = new Date(Date.now() + retHours * 3600 * 1000).toISOString();
+
+    const presigned = await createPresignedUpload({
+      objectKey,
+      contentType,
+      fileSizeBytes,
+      baseUrl: getPreviewOrigin(req),
+      mediaAssetId,
+    });
+
+    db.prepare(
+      `INSERT INTO media_assets (
+        id, workspace_id, storage_provider, object_key, original_filename, mime_type,
+        file_size_bytes, sha256_hash, duration_seconds, width, height, source_type,
+        retention_hours, expires_at, status, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'manual', ?, ?, 'pending_upload', ?, ?)`
+    ).run(
+      mediaAssetId,
+      wsId,
+      presigned.storageProvider,
+      objectKey,
+      filename,
+      contentType,
+      fileSizeBytes,
+      sha256Hash,
+      durationSeconds ?? null,
+      width ?? null,
+      height ?? null,
+      retHours,
+      expiresAt,
+      ts,
+      ts
+    );
+
+    await syncAfterWrite(wsId);
+
+    res.json({
+      mediaAssetId,
+      uploadUrl: presigned.uploadUrl,
+      storageProvider: presigned.storageProvider,
+      duplicateWarning: duplicate || null,
+    });
+  });
+
+  router.post('/media/:id/complete', async (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    const asset = db
+      .prepare(`SELECT * FROM media_assets WHERE id = ? AND workspace_id = ?`)
+      .get(req.params.id, wsId) as
+      | {
+          id: string;
+          storage_provider: string;
+          object_key: string;
+          original_filename: string;
+          source_type: string;
+          file_size_bytes: number;
+          duration_seconds: number | null;
+        }
+      | undefined;
+
+    if (!asset) {
+      res.status(404).json({ error: 'Aset media tidak ditemukan.' });
+      return;
+    }
+
+    const check = await verifyStoredObject({
+      storageProvider: asset.storage_provider,
+      objectKey: asset.object_key,
+    });
+    if (!check.exists) {
+      res.status(400).json({ error: 'Berkas video belum selesai diunggah.' });
+      return;
+    }
+
+    db.prepare(`UPDATE media_assets SET status = 'ready', updated_at = ? WHERE id = ?`).run(nowIso(), asset.id);
+    await syncAfterWrite(wsId);
+    await notifyTelegramVideoReceived(wsId, {
+      mediaAssetId: asset.id,
+      filename: asset.original_filename,
+      sourceType: asset.source_type || 'manual',
+      fileSizeBytes: check.sizeBytes ?? asset.file_size_bytes,
+      durationSeconds: asset.duration_seconds,
+    }).catch(() => {});
+    res.json({ ok: true, mediaAssetId: asset.id, status: 'ready' });
+  });
+
+  router.get('/media/:id/preview-url', async (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    const asset = db
+      .prepare(
+        `SELECT id, storage_provider, object_key, mime_type, original_filename, status, deleted_at
+         FROM media_assets WHERE id = ? AND workspace_id = ?`
+      )
+      .get(req.params.id, wsId) as
+      | {
+          id: string;
+          storage_provider: string;
+          object_key: string;
+          mime_type: string;
+          original_filename: string;
+          status: string;
+          deleted_at: string | null;
+        }
+      | undefined;
+
+    if (!asset) {
+      res.status(404).json({ error: 'Aset media tidak ditemukan.' });
+      return;
+    }
+
+    if (asset.deleted_at) {
+      res.json({
+        ok: false,
+        deleted: true,
+        storageProvider: asset.storage_provider,
+        previewUrl: null,
+        message: 'File media sudah dihapus dari penyimpanan sementara.',
+      });
+      return;
+    }
+
+    const previewUrl = await resolveMediaPreviewUrl(asset, getPreviewOrigin(req));
+    res.json({
+      ok: Boolean(previewUrl),
+      deleted: false,
+      storageProvider: asset.storage_provider,
+      mimeType: asset.mime_type,
+      filename: asset.original_filename,
+      previewUrl,
+    });
+  });
+
+  router.delete('/media/:id', async (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    const asset = db
+      .prepare(`SELECT id, storage_provider, object_key, deleted_at FROM media_assets WHERE id = ? AND workspace_id = ?`)
+      .get(req.params.id, wsId) as
+      | { id: string; storage_provider: string; object_key: string; deleted_at: string | null }
+      | undefined;
+
+    if (!asset) {
+      res.status(404).json({ error: 'Aset media tidak ditemukan.' });
+      return;
+    }
+
+    const activeJobs = (
+      db
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM publish_jobs
+           WHERE workspace_id = ? AND media_asset_id = ? AND status IN ('Uploading', 'Processing')`
+        )
+        .get(wsId, asset.id) as { cnt: number }
+    ).cnt;
+
+    if (activeJobs > 0) {
+      res.status(409).json({
+        error: 'Media sedang dalam proses publikasi aktif dan tidak dapat dihapus sekarang.',
+      });
+      return;
+    }
+
+    const ts = nowIso();
+    db.prepare(
+      `UPDATE publish_jobs SET status = 'Cancelled', updated_at = ?
+       WHERE workspace_id = ? AND media_asset_id = ? AND status IN ('Draft', 'Queued', 'Scheduled')`
+    ).run(ts, wsId, asset.id);
+
+    const deleted = await deleteMediaAssetSafely(asset.id);
+    await syncAfterWrite(wsId);
+    res.json({ ok: deleted || Boolean(asset.deleted_at), mediaAssetId: asset.id });
+  });
+
+  router.post('/media/cleanup', async (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    const expiredCleaned = await cleanupExpiredMedia();
+
+    const candidates = db
+      .prepare(
+        `SELECT id FROM media_assets
+         WHERE workspace_id = ? AND deleted_at IS NULL
+           AND id NOT IN (
+             SELECT DISTINCT media_asset_id FROM publish_jobs
+             WHERE status IN ('Draft', 'Queued', 'Scheduled', 'Uploading', 'Processing', 'Failed', 'Action Required')
+           )`
+      )
+      .all(wsId) as Array<{ id: string }>;
+
+    let manualCleaned = 0;
+    for (const c of candidates) {
+      if (await deleteMediaAssetSafely(c.id)) manualCleaned++;
+    }
+
+    await syncAfterWrite(wsId);
+    res.json({ ok: true, deletedCount: expiredCleaned + manualCleaned });
+  });
+
+  router.get('/media', (req: AuthedRequest, res) => {
+    const rows = db
+      .prepare(
+        `SELECT id, original_filename, mime_type, file_size_bytes, duration_seconds, width, height,
+                storage_provider, source_type, status, retention_hours, expires_at, deleted_at, created_at
+         FROM media_assets WHERE workspace_id = ? ORDER BY created_at DESC LIMIT 100`
+      )
+      .all(req.session!.workspaceId);
+    res.json({ media: rows });
+  });
+
+  // =========================================================================
+  // POSTS & PUBLISHING CREATION (SINGLE, BULK, DRAFT, SCHEDULE)
+  // =========================================================================
+  const createPostsSchema = z.object({
+    items: z
+      .array(
+        z.object({
+          mediaAssetId: z.string().uuid(),
+          title: z.string().min(1).max(220),
+          universalCaption: z.string().max(5000).default(''),
+          hashtags: z.string().max(1000).default(''),
+          tags: z.string().max(1000).default(''),
+          platformCaptions: z.record(z.string(), z.string()).default({}),
+          accountIds: z.array(z.string().uuid()).default([]),
+          accountGroupIds: z.array(z.string().uuid()).default([]),
+          privacyStatus: z.enum(['public', 'unlisted', 'private', 'followers_only']).default('public'),
+        })
+      )
+      .min(1)
+      .max(25),
+    scheduleMode: z.enum(['now', 'scheduled', 'draft', 'bulk']),
+    scheduledAt: z.string().optional(),
+    intervalMinutes: z.number().int().min(0).max(10080).default(30),
+  });
+
+  router.post('/posts', async (req: AuthedRequest, res) => {
+    const parsed = createPostsSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Data publikasi tidak valid.', details: parsed.error.flatten() });
+      return;
+    }
+
+    const wsId = req.session!.workspaceId;
+    const { items, scheduleMode, scheduledAt, intervalMinutes } = parsed.data;
+    const settings = db
+      .prepare(`SELECT default_max_retries FROM app_settings WHERE workspace_id = ?`)
+      .get(wsId) as { default_max_retries: number } | undefined;
+    const maxRetries = settings?.default_max_retries ?? 3;
+
+    const baseTime = scheduledAt ? new Date(scheduledAt).getTime() : Date.now();
+    if (scheduleMode === 'scheduled' && Number.isNaN(baseTime)) {
+      res.status(400).json({ error: 'Format waktu jadwal tidak valid.' });
+      return;
+    }
+
+    const ts = nowIso();
+    const createdPosts: Array<{ postId: string; jobCount: number }> = [];
+
+    for (let itemIdx = 0; itemIdx < items.length; itemIdx++) {
+      const item = items[itemIdx];
+      const asset = db
+        .prepare(`SELECT id, status FROM media_assets WHERE id = ? AND workspace_id = ? AND deleted_at IS NULL`)
+        .get(item.mediaAssetId, wsId) as { id: string; status: string } | undefined;
+
+      if (!asset || asset.status === 'pending_upload') {
+        res.status(400).json({ error: `Media untuk "${item.title}" belum selesai diunggah.` });
+        return;
+      }
+
+      const accountIdSet = new Set<string>(item.accountIds);
+      for (const gid of item.accountGroupIds) {
+        const members = db
+          .prepare(
+            `SELECT m.social_account_id FROM account_group_members m
+             JOIN account_groups g ON g.id = m.group_id
+             WHERE g.id = ? AND g.workspace_id = ?`
+          )
+          .all(gid, wsId) as Array<{ social_account_id: string }>;
+        for (const m of members) accountIdSet.add(m.social_account_id);
+      }
+
+      if (accountIdSet.size === 0) {
+        res.status(400).json({ error: `Pilih minimal satu akun sosial untuk "${item.title}".` });
+        return;
+      }
+
+      const accounts = db
+        .prepare(
+          `SELECT id, platform, display_name FROM social_accounts
+           WHERE workspace_id = ? AND id IN (${Array.from(accountIdSet)
+             .map(() => '?')
+             .join(',')})`
+        )
+        .all(wsId, ...Array.from(accountIdSet)) as Array<{ id: string; platform: string; display_name: string }>;
+
+      if (!accounts.length) {
+        res.status(400).json({ error: 'Akun media sosial target tidak ditemukan.' });
+        return;
+      }
+
+      // Verify platform integrations are configured & enabled unless saving as Draft
+      if (scheduleMode !== 'draft') {
+        for (const acc of accounts) {
+          const cfg = db
+            .prepare(`SELECT is_enabled, status FROM integration_configs WHERE workspace_id = ? AND platform = ?`)
+            .get(wsId, acc.platform) as { is_enabled: number; status: string } | undefined;
+          if (!cfg || cfg.status === 'Not Configured' || !cfg.is_enabled) {
+            res.status(400).json({
+              error: `Integrasi platform ${acc.platform} belum dikonfigurasi atau sedang dinonaktifkan.`,
+            });
+            return;
+          }
+        }
+      }
+
+      const postId = newId();
+      const itemScheduledAt = new Date(baseTime + itemIdx * intervalMinutes * 60 * 1000).toISOString();
+
+      db.prepare(
+        `INSERT INTO posts (
+          id, workspace_id, media_asset_id, title, universal_caption, hashtags, tags,
+          source_type, schedule_mode, scheduled_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'manual', ?, ?, ?, ?)`
+      ).run(
+        postId,
+        wsId,
+        asset.id,
+        item.title,
+        item.universalCaption,
+        item.hashtags,
+        item.tags || '',
+        scheduleMode,
+        scheduleMode === 'now' || scheduleMode === 'draft' ? null : itemScheduledAt,
+        ts,
+        ts
+      );
+
+      for (const acc of accounts) {
+        const targetId = newId();
+        const jobId = newId();
+        const customCaption = item.platformCaptions?.[acc.platform] ?? null;
+
+        db.prepare(
+          `INSERT INTO post_targets (
+            id, post_id, social_account_id, platform, custom_caption, privacy_status, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?)`
+        ).run(targetId, postId, acc.id, acc.platform, customCaption, item.privacyStatus, ts);
+
+        const jobStatus =
+          scheduleMode === 'draft' ? 'Draft' : scheduleMode === 'now' ? 'Queued' : 'Scheduled';
+
+        db.prepare(
+          `INSERT INTO publish_jobs (
+            id, workspace_id, post_id, post_target_id, media_asset_id, social_account_id,
+            platform, status, progress_pct, idempotency_key, retry_count, max_retries,
+            scheduled_for, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?, ?)`
+        ).run(
+          jobId,
+          wsId,
+          postId,
+          targetId,
+          asset.id,
+          acc.id,
+          acc.platform,
+          jobStatus,
+          `job-${postId}-${acc.id}`,
+          maxRetries,
+          scheduleMode === 'now' || scheduleMode === 'draft' ? ts : itemScheduledAt,
+          ts,
+          ts
+        );
+      }
+
+      db.prepare(`UPDATE media_assets SET status = 'in_use', updated_at = ? WHERE id = ?`).run(ts, asset.id);
+      createdPosts.push({ postId, jobCount: accounts.length });
+
+      if (scheduleMode === 'scheduled' || scheduleMode === 'bulk') {
+        await dispatchWebhookEvent(wsId, 'scheduled.created', {
+          post_id: postId,
+          title: item.title,
+          scheduled_for: itemScheduledAt,
+        });
+        await notifyTelegramPublishingScheduled(wsId, {
+          postId,
+          title: item.title,
+          scheduledFor: itemScheduledAt,
+          sourceType: 'manual',
+          targets: accounts.map((acc) => ({
+            platform: acc.platform,
+            accountName: acc.display_name,
+            scheduledFor: itemScheduledAt,
+          })),
+        }).catch(() => {});
+      }
+    }
+
+    if (scheduleMode === 'now') {
+      if (IS_SERVERLESS) {
+        await processPendingQueue('ui-publish-now', 3).catch(() => undefined);
+      } else {
+        void processPendingQueue('ui-publish-now', 5);
+      }
+    }
+
+    await syncAfterWrite(wsId);
+    res.status(201).json({ ok: true, createdPosts });
+  });
+
+  // =========================================================================
+  // AUTOMATION-FIRST CONTENT MANAGEMENT ("KONTEN")
+  // =========================================================================
+  router.get('/content', async (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    const baseUrl = getPreviewOrigin(req);
+
+    const posts = db
+      .prepare(
+        `SELECT p.*, ma.original_filename, ma.mime_type, ma.file_size_bytes, ma.duration_seconds,
+                ma.width, ma.height, ma.storage_provider, ma.object_key, ma.status AS media_status,
+                ma.deleted_at AS media_deleted_at
+         FROM posts p
+         JOIN media_assets ma ON ma.id = p.media_asset_id
+         WHERE p.workspace_id = ?
+         ORDER BY p.created_at DESC
+         LIMIT 150`
+      )
+      .all(wsId) as Array<{
+      id: string;
+      workspace_id: string;
+      media_asset_id: string;
+      title: string;
+      universal_caption: string;
+      hashtags: string;
+      tags?: string;
+      source_type: string;
+      schedule_mode: string;
+      scheduled_at: string | null;
+      created_at: string;
+      updated_at: string;
+      original_filename: string;
+      mime_type: string;
+      file_size_bytes: number;
+      duration_seconds: number | null;
+      width: number | null;
+      height: number | null;
+      storage_provider: string;
+      object_key: string;
+      media_status: string;
+      media_deleted_at: string | null;
+    }>;
+
+    const previewCache = new Map<string, string | null>();
+    const items = [];
+
+    for (const p of posts) {
+      if (!previewCache.has(p.media_asset_id)) {
+        previewCache.set(
+          p.media_asset_id,
+          await resolveMediaPreviewUrl(
+            {
+              id: p.media_asset_id,
+              storage_provider: p.storage_provider,
+              object_key: p.object_key,
+              deleted_at: p.media_deleted_at,
+              status: p.media_status,
+            },
+            baseUrl
+          )
+        );
+      }
+
+      const targets = db
+        .prepare(
+          `SELECT pt.id, pt.social_account_id, pt.platform, pt.custom_caption, pt.privacy_status,
+                  sa.display_name AS account_name, sa.username AS account_username, sa.connection_status,
+                  pj.id AS job_id, pj.status AS job_status, pj.progress_pct, pj.scheduled_for,
+                  pj.published_url, pj.error_message, pj.updated_at AS job_updated_at
+           FROM post_targets pt
+           JOIN social_accounts sa ON sa.id = pt.social_account_id
+           LEFT JOIN publish_jobs pj ON pj.post_target_id = pt.id
+           WHERE pt.post_id = ?
+           ORDER BY pt.created_at ASC`
+        )
+        .all(p.id) as Array<{
+        id: string;
+        social_account_id: string;
+        platform: string;
+        custom_caption: string | null;
+        privacy_status: string;
+        account_name: string;
+        account_username: string | null;
+        connection_status: string;
+        job_id: string | null;
+        job_status: string | null;
+        progress_pct: number | null;
+        scheduled_for: string | null;
+        published_url: string | null;
+        error_message: string | null;
+        job_updated_at: string | null;
+      }>;
+
+      const statuses = targets.map((t) => t.job_status || 'Draft');
+      let overallStatus = 'Draft';
+      if (statuses.some((s) => s === 'Uploading' || s === 'Processing')) {
+        overallStatus = 'Processing';
+      } else if (statuses.length > 0 && statuses.every((s) => s === 'Published')) {
+        overallStatus = 'Published';
+      } else if (statuses.some((s) => s === 'Published') && statuses.some((s) => s === 'Failed' || s === 'Action Required')) {
+        overallStatus = 'Partial';
+      } else if (statuses.some((s) => s === 'Failed' || s === 'Action Required')) {
+        overallStatus = 'Failed';
+      } else if (statuses.some((s) => s === 'Queued')) {
+        overallStatus = 'Queued';
+      } else if (statuses.some((s) => s === 'Scheduled')) {
+        overallStatus = 'Scheduled';
+      } else if (statuses.some((s) => s === 'Draft')) {
+        overallStatus = 'Draft';
+      } else if (statuses.length > 0 && statuses.every((s) => s === 'Cancelled')) {
+        overallStatus = 'Cancelled';
+      }
+
+      items.push({
+        id: p.id,
+        mediaAssetId: p.media_asset_id,
+        title: p.title,
+        universalCaption: p.universal_caption,
+        hashtags: p.hashtags,
+        tags: p.tags || '',
+        sourceType: p.source_type,
+        scheduleMode: p.schedule_mode,
+        scheduledAt: p.scheduled_at,
+        overallStatus,
+        createdAt: p.created_at,
+        updatedAt: p.updated_at,
+        media: {
+          id: p.media_asset_id,
+          filename: p.original_filename,
+          mimeType: p.mime_type,
+          fileSizeBytes: p.file_size_bytes,
+          durationSeconds: p.duration_seconds,
+          width: p.width,
+          height: p.height,
+          storageProvider: p.storage_provider,
+          deleted: Boolean(p.media_deleted_at),
+          previewUrl: previewCache.get(p.media_asset_id) ?? null,
+        },
+        targets,
+      });
+    }
+
+    const activeApiKeys = (
+      db
+        .prepare(`SELECT COUNT(*) AS cnt FROM api_keys WHERE workspace_id = ? AND revoked_at IS NULL`)
+        .get(wsId) as { cnt: number }
+    ).cnt;
+
+    const lastActivity =
+      db
+        .prepare(
+          `SELECT method, path, status_code, created_at
+           FROM api_activity_logs WHERE workspace_id = ? ORDER BY created_at DESC LIMIT 1`
+        )
+        .get(wsId) || null;
+
+    res.json({
+      items,
+      museStatus: {
+        activeApiKeys,
+        lastActivity,
+      },
+    });
+  });
+
+  router.patch('/posts/:id', async (req: AuthedRequest, res) => {
+    const schema = z.object({
+      title: z.string().min(1).max(220),
+      universalCaption: z.string().max(5000).default(''),
+      hashtags: z.string().max(1000).default(''),
+      tags: z.string().max(1000).optional(),
+      privacyStatus: z.enum(['public', 'unlisted', 'private', 'followers_only']).optional(),
+      platformCaptions: z.record(z.string(), z.string()).optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Metadata konten tidak valid.', details: parsed.error.flatten() });
+      return;
+    }
+
+    const wsId = req.session!.workspaceId;
+    const post = db
+      .prepare(`SELECT id, tags FROM posts WHERE id = ? AND workspace_id = ?`)
+      .get(req.params.id, wsId) as { id: string; tags?: string } | undefined;
+    if (!post) {
+      res.status(404).json({ error: 'Konten tidak ditemukan.' });
+      return;
+    }
+
+    const busyCount = (
+      db
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM publish_jobs
+           WHERE post_id = ? AND workspace_id = ? AND status IN ('Uploading', 'Processing')`
+        )
+        .get(post.id, wsId) as { cnt: number }
+    ).cnt;
+
+    if (busyCount > 0) {
+      res.status(409).json({ error: 'Konten sedang diproses platform dan metadata tidak dapat diubah.' });
+      return;
+    }
+
+    const ts = nowIso();
+    db.prepare(
+      `UPDATE posts SET title = ?, universal_caption = ?, hashtags = ?, tags = ?, updated_at = ? WHERE id = ? AND workspace_id = ?`
+    ).run(
+      parsed.data.title,
+      parsed.data.universalCaption,
+      parsed.data.hashtags,
+      parsed.data.tags !== undefined ? parsed.data.tags : post.tags || '',
+      ts,
+      post.id,
+      wsId
+    );
+
+    if (parsed.data.privacyStatus) {
+      db.prepare(`UPDATE post_targets SET privacy_status = ? WHERE post_id = ?`).run(parsed.data.privacyStatus, post.id);
+    }
+    if (parsed.data.platformCaptions) {
+      for (const [platform, caption] of Object.entries(parsed.data.platformCaptions)) {
+        db.prepare(`UPDATE post_targets SET custom_caption = ? WHERE post_id = ? AND platform = ?`).run(
+          caption || null,
+          post.id,
+          platform
+        );
+      }
+    }
+
+    await syncAfterWrite(wsId);
+    res.json({ ok: true });
+  });
+
+  router.post('/posts/:id/publish', async (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    const post = db
+      .prepare(
+        `SELECT p.id, p.media_asset_id, ma.deleted_at, ma.status AS media_status
+         FROM posts p JOIN media_assets ma ON ma.id = p.media_asset_id
+         WHERE p.id = ? AND p.workspace_id = ?`
+      )
+      .get(req.params.id, wsId) as
+      | { id: string; media_asset_id: string; deleted_at: string | null; media_status: string }
+      | undefined;
+
+    if (!post) {
+      res.status(404).json({ error: 'Konten tidak ditemukan.' });
+      return;
+    }
+    if (post.deleted_at || post.media_status === 'pending_upload') {
+      res.status(400).json({ error: 'File video media tidak tersedia atau sudah dihapus dari penyimpanan.' });
+      return;
+    }
+
+    const targets = db
+      .prepare(
+        `SELECT pt.platform, sa.connection_status, sa.display_name
+         FROM post_targets pt
+         JOIN social_accounts sa ON sa.id = pt.social_account_id
+         WHERE pt.post_id = ?`
+      )
+      .all(post.id) as Array<{ platform: string; connection_status: string; display_name: string }>;
+
+    for (const t of targets) {
+      const cfg = db
+        .prepare(`SELECT is_enabled, status FROM integration_configs WHERE workspace_id = ? AND platform = ?`)
+        .get(wsId, t.platform) as { is_enabled: number; status: string } | undefined;
+      if (!cfg || cfg.status === 'Not Configured' || !cfg.is_enabled) {
+        res.status(400).json({
+          error: `Integrasi platform ${t.platform} belum dikonfigurasi atau dinonaktifkan.`,
+        });
+        return;
+      }
+      if (t.connection_status !== 'Connected') {
+        res.status(400).json({
+          error: `Akun ${t.display_name} (${t.platform}) belum terhubung atau memerlukan otorisasi ulang.`,
+        });
+        return;
+      }
+    }
+
+    const ts = nowIso();
+    const upd = db
+      .prepare(
+        `UPDATE publish_jobs
+         SET status = 'Queued', scheduled_for = ?, next_retry_at = NULL, error_code = NULL, error_message = NULL, updated_at = ?
+         WHERE post_id = ? AND workspace_id = ? AND status IN ('Draft', 'Scheduled', 'Failed', 'Action Required')`
+      )
+      .run(ts, ts, post.id, wsId);
+
+    if (upd.changes === 0) {
+      res.status(400).json({ error: 'Tidak ada target publikasi yang dapat dijalankan sekarang.' });
+      return;
+    }
+
+    db.prepare(`UPDATE posts SET schedule_mode = 'now', scheduled_at = NULL, updated_at = ? WHERE id = ?`).run(ts, post.id);
+    if (IS_SERVERLESS) {
+      await processPendingQueue('ui-content-publish-now', 3).catch(() => undefined);
+    } else {
+      void processPendingQueue('ui-content-publish-now', 5);
+    }
+    await syncAfterWrite(wsId);
+    res.json({ ok: true, queuedJobs: upd.changes });
+  });
+
+  router.post('/posts/:id/reschedule', async (req: AuthedRequest, res) => {
+    const schema = z.object({ scheduledAt: z.string().min(1) });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Tanggal jadwal wajib diisi.' });
+      return;
+    }
+    const dt = new Date(parsed.data.scheduledAt);
+    if (Number.isNaN(dt.getTime())) {
+      res.status(400).json({ error: 'Format tanggal jadwal tidak valid.' });
+      return;
+    }
+
+    const wsId = req.session!.workspaceId;
+    const post = db
+      .prepare(
+        `SELECT p.id, p.title, ma.deleted_at
+         FROM posts p JOIN media_assets ma ON ma.id = p.media_asset_id
+         WHERE p.id = ? AND p.workspace_id = ?`
+      )
+      .get(req.params.id, wsId) as { id: string; title: string; deleted_at: string | null } | undefined;
+
+    if (!post) {
+      res.status(404).json({ error: 'Konten tidak ditemukan.' });
+      return;
+    }
+    if (post.deleted_at) {
+      res.status(400).json({ error: 'File media sudah dihapus dari penyimpanan.' });
+      return;
+    }
+
+    const busy = (
+      db
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM publish_jobs
+           WHERE post_id = ? AND workspace_id = ? AND status IN ('Uploading', 'Processing')`
+        )
+        .get(post.id, wsId) as { cnt: number }
+    ).cnt;
+    if (busy > 0) {
+      res.status(409).json({ error: 'Konten sedang diproses dan tidak dapat dijadwalkan ulang.' });
+      return;
+    }
+
+    const iso = dt.toISOString();
+    const ts = nowIso();
+    const upd = db
+      .prepare(
+        `UPDATE publish_jobs
+         SET status = 'Scheduled', scheduled_for = ?, next_retry_at = NULL, error_code = NULL, error_message = NULL, updated_at = ?
+         WHERE post_id = ? AND workspace_id = ? AND status IN ('Draft', 'Queued', 'Scheduled', 'Failed', 'Action Required')`
+      )
+      .run(iso, ts, post.id, wsId);
+
+    if (upd.changes === 0) {
+      res.status(400).json({ error: 'Semua target konten ini sudah dipublikasikan atau dibatalkan.' });
+      return;
+    }
+
+    db.prepare(`UPDATE posts SET schedule_mode = 'scheduled', scheduled_at = ?, updated_at = ? WHERE id = ?`).run(
+      iso,
+      ts,
+      post.id
+    );
+    await syncAfterWrite(wsId);
+    await dispatchWebhookEvent(wsId, 'scheduled.created', {
+      post_id: post.id,
+      title: post.title,
+      scheduled_for: iso,
+    });
+    const reschedTargets = db
+      .prepare(
+        `SELECT pt.platform, sa.display_name AS account_name
+         FROM post_targets pt
+         JOIN social_accounts sa ON sa.id = pt.social_account_id
+         WHERE pt.post_id = ?`
+      )
+      .all(post.id) as Array<{ platform: string; account_name: string }>;
+    await notifyTelegramPublishingScheduled(wsId, {
+      postId: post.id,
+      title: post.title,
+      scheduledFor: iso,
+      targets: reschedTargets.map((t) => ({ platform: t.platform, accountName: t.account_name })),
+    }).catch(() => {});
+    res.json({ ok: true, scheduledAt: iso });
+  });
+
+  router.delete('/posts/:id', async (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    const post = db
+      .prepare(`SELECT id, media_asset_id FROM posts WHERE id = ? AND workspace_id = ?`)
+      .get(req.params.id, wsId) as { id: string; media_asset_id: string } | undefined;
+
+    if (!post) {
+      res.status(404).json({ error: 'Konten tidak ditemukan.' });
+      return;
+    }
+
+    const activeJobs = (
+      db
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM publish_jobs
+           WHERE post_id = ? AND workspace_id = ? AND status IN ('Uploading', 'Processing')`
+        )
+        .get(post.id, wsId) as { cnt: number }
+    ).cnt;
+
+    if (activeJobs > 0) {
+      res.status(409).json({ error: 'Konten sedang dalam proses publikasi aktif dan tidak dapat dihapus.' });
+      return;
+    }
+
+    db.prepare(`DELETE FROM posts WHERE id = ? AND workspace_id = ?`).run(post.id, wsId);
+    await deleteRemoteRecordSafe('posts', 'id', post.id);
+
+    const remainingRefs = (
+      db.prepare(`SELECT COUNT(*) AS cnt FROM posts WHERE media_asset_id = ?`).get(post.media_asset_id) as {
+        cnt: number;
+      }
+    ).cnt;
+
+    let mediaDeleted = false;
+    if (remainingRefs === 0) {
+      mediaDeleted = await deleteMediaAssetSafely(post.media_asset_id);
+    }
+
+    await syncAfterWrite(wsId);
+    res.json({ ok: true, mediaDeleted });
+  });
+
+  // =========================================================================
+  // QUEUE & HISTORY
+  // =========================================================================
+  router.get('/queue', (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    const jobs = db
+      .prepare(
+        `SELECT j.*, p.title, p.universal_caption, p.hashtags, p.source_type,
+                sa.display_name AS account_name, sa.username AS account_username,
+                ma.original_filename, ma.file_size_bytes
+         FROM publish_jobs j
+         JOIN posts p ON p.id = j.post_id
+         JOIN social_accounts sa ON sa.id = j.social_account_id
+         JOIN media_assets ma ON ma.id = j.media_asset_id
+         WHERE j.workspace_id = ?
+         ORDER BY j.created_at DESC
+         LIMIT 300`
+      )
+      .all(wsId);
+    res.json({ jobs });
+  });
+
+  router.post('/queue/:id/retry', async (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    const ts = nowIso();
+    const result = db
+      .prepare(
+        `UPDATE publish_jobs
+         SET status = 'Queued', retry_count = 0, scheduled_for = CASE WHEN scheduled_for > ? THEN ? ELSE scheduled_for END,
+             next_retry_at = ?, error_code = NULL, error_message = NULL, updated_at = ?
+         WHERE id = ? AND workspace_id = ? AND status IN ('Failed', 'Action Required', 'Draft')`
+      )
+      .run(ts, ts, ts, ts, req.params.id, wsId);
+
+    if (result.changes === 0) {
+      res.status(404).json({ error: 'Job tidak ditemukan atau statusnya tidak dapat diulang.' });
+      return;
+    }
+    if (IS_SERVERLESS) {
+      await processPendingQueue('ui-retry', 3).catch(() => undefined);
+    } else {
+      void processPendingQueue('ui-retry', 5);
+    }
+    await syncAfterWrite(wsId);
+    res.json({ ok: true });
+  });
+
+  router.post('/queue/:id/cancel', async (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    const ts = nowIso();
+    const result = db
+      .prepare(
+        `UPDATE publish_jobs
+         SET status = 'Cancelled', updated_at = ?
+         WHERE id = ? AND workspace_id = ? AND status IN ('Draft', 'Queued', 'Scheduled')`
+      )
+      .run(ts, req.params.id, wsId);
+
+    if (result.changes === 0) {
+      res.status(404).json({ error: 'Job tidak ditemukan atau sudah diproses.' });
+      return;
+    }
+    await syncAfterWrite(wsId);
+    res.json({ ok: true });
+  });
+
+  router.post('/queue/:id/reschedule', async (req: AuthedRequest, res) => {
+    const schema = z.object({ scheduledFor: z.string().datetime() });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Format tanggal jadwal tidak valid.' });
+      return;
+    }
+    const wsId = req.session!.workspaceId;
+    const ts = nowIso();
+    const result = db
+      .prepare(
+        `UPDATE publish_jobs
+         SET status = 'Scheduled', scheduled_for = ?, next_retry_at = NULL, updated_at = ?
+         WHERE id = ? AND workspace_id = ? AND status IN ('Draft', 'Queued', 'Scheduled', 'Failed')`
+      )
+      .run(parsed.data.scheduledFor, ts, req.params.id, wsId);
+
+    if (result.changes === 0) {
+      res.status(404).json({ error: 'Job tidak ditemukan atau tidak dapat dijadwalkan ulang.' });
+      return;
+    }
+    await syncAfterWrite(wsId);
+    res.json({ ok: true });
+  });
+
+  router.post('/queue/bulk', async (req: AuthedRequest, res) => {
+    const schema = z.object({
+      jobIds: z.array(z.string().uuid()).min(1).max(100),
+      action: z.enum(['retry', 'cancel']),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Permintaan aksi massal tidak valid.' });
+      return;
+    }
+    const wsId = req.session!.workspaceId;
+    const ts = nowIso();
+    const placeholders = parsed.data.jobIds.map(() => '?').join(',');
+
+    if (parsed.data.action === 'retry') {
+      const r = db
+        .prepare(
+          `UPDATE publish_jobs
+           SET status = 'Queued', retry_count = 0, scheduled_for = CASE WHEN scheduled_for > ? THEN ? ELSE scheduled_for END,
+               next_retry_at = ?, error_code = NULL, error_message = NULL, updated_at = ?
+           WHERE workspace_id = ? AND id IN (${placeholders}) AND status IN ('Failed', 'Action Required', 'Draft')`
+        )
+        .run(ts, ts, ts, ts, wsId, ...parsed.data.jobIds);
+      if (IS_SERVERLESS) {
+        await processPendingQueue('ui-bulk-retry', 3).catch(() => undefined);
+      } else {
+        void processPendingQueue('ui-bulk-retry', 10);
+      }
+      await syncAfterWrite(wsId);
+      res.json({ ok: true, updated: r.changes });
+      return;
+    }
+
+    const r = db
+      .prepare(
+        `UPDATE publish_jobs
+         SET status = 'Cancelled', updated_at = ?
+         WHERE workspace_id = ? AND id IN (${placeholders}) AND status IN ('Draft', 'Queued', 'Scheduled')`
+      )
+      .run(ts, wsId, ...parsed.data.jobIds);
+    await syncAfterWrite(wsId);
+    res.json({ ok: true, updated: r.changes });
+  });
+
+  router.post('/queue/run-now', async (req: AuthedRequest, res) => {
+    const summary = await processPendingQueue('manual-ui-trigger', IS_SERVERLESS ? 5 : 10);
+    await syncAfterWrite(req.session!.workspaceId);
+    res.json({ ok: true, summary });
+  });
+
+  router.get('/history', (req: AuthedRequest, res) => {
+    const rows = db
+      .prepare(
+        `SELECT j.id, p.title, p.universal_caption, p.hashtags, p.source_type,
+                j.platform, sa.display_name AS account_name, j.status, j.published_url,
+                j.platform_post_id, j.duration_ms, j.error_code, j.error_message,
+                j.completed_at, j.created_at
+         FROM publish_jobs j
+         JOIN posts p ON p.id = j.post_id
+         JOIN social_accounts sa ON sa.id = j.social_account_id
+         WHERE j.workspace_id = ? AND j.status IN ('Published', 'Failed', 'Cancelled', 'Action Required')
+         ORDER BY COALESCE(j.completed_at, j.updated_at) DESC
+         LIMIT 500`
+      )
+      .all(req.session!.workspaceId);
+    res.json({ history: rows });
+  });
+
+  // =========================================================================
+  // SOCIAL ACCOUNTS & GROUPS
+  // =========================================================================
+  router.get('/accounts', (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    const accounts = db
+      .prepare(
+        `SELECT id, platform, platform_account_id, username, display_name, profile_picture_url,
+                connection_status, is_default, token_expires_at, last_synced_at, last_error, created_at
+         FROM social_accounts WHERE workspace_id = ? ORDER BY created_at DESC`
+      )
+      .all(wsId);
+
+    const groups = db
+      .prepare(`SELECT * FROM account_groups WHERE workspace_id = ? ORDER BY created_at DESC`)
+      .all(wsId) as Array<{ id: string; name: string; description: string | null; is_default: number }>;
+
+    const groupsWithMembers = groups.map((g) => {
+      const memberIds = (
+        db
+          .prepare(`SELECT social_account_id FROM account_group_members WHERE group_id = ?`)
+          .all(g.id) as Array<{ social_account_id: string }>
+      ).map((m) => m.social_account_id);
+      return { ...g, memberIds };
+    });
+
+    res.json({
+      accounts,
+      groups: groupsWithMembers,
+      oauthReady: Boolean(getTrustedProductionUrl(wsId)),
+      productionUrl: getTrustedProductionUrl(wsId),
+    });
+  });
+
+  router.post('/accounts/:id/default', async (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    const acc = db
+      .prepare(`SELECT id, is_default FROM social_accounts WHERE id = ? AND workspace_id = ?`)
+      .get(req.params.id, wsId) as { id: string; is_default: number } | undefined;
+    if (!acc) {
+      res.status(404).json({ error: 'Akun tidak ditemukan.' });
+      return;
+    }
+    db.prepare(`UPDATE social_accounts SET is_default = ?, updated_at = ? WHERE id = ?`).run(
+      acc.is_default ? 0 : 1,
+      nowIso(),
+      acc.id
+    );
+    await syncAfterWrite(wsId);
+    res.json({ ok: true });
+  });
+
+  router.delete('/accounts/:id', async (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    const acc = db
+      .prepare(`SELECT id, platform, display_name FROM social_accounts WHERE id = ? AND workspace_id = ?`)
+      .get(req.params.id, wsId) as { id: string; platform: string; display_name: string } | undefined;
+
+    if (!acc) {
+      res.status(404).json({ error: 'Akun tidak ditemukan.' });
+      return;
+    }
+
+    db.prepare(`DELETE FROM social_accounts WHERE id = ? AND workspace_id = ?`).run(acc.id, wsId);
+
+    // Update integration status if no remaining connected accounts for that platform
+    const remaining = (
+      db
+        .prepare(`SELECT COUNT(*) AS cnt FROM social_accounts WHERE workspace_id = ? AND platform = ?`)
+        .get(wsId, acc.platform) as { cnt: number }
+    ).cnt;
+
+    if (remaining === 0) {
+      db.prepare(
+        `UPDATE integration_configs
+         SET status = CASE WHEN client_id_encrypted IS NOT NULL AND is_enabled = 1 THEN 'Authorization Required' ELSE status END,
+             updated_at = ?
+         WHERE workspace_id = ? AND platform = ?`
+      ).run(nowIso(), wsId, acc.platform);
+    }
+
+    await dispatchWebhookEvent(wsId, 'account.disconnected', {
+      account_id: acc.id,
+      platform: acc.platform,
+      display_name: acc.display_name,
+    });
+
+    await deleteRemoteRecordSafe('social_accounts', 'id', acc.id);
+    await syncAfterWrite(wsId);
+    res.json({ ok: true });
+  });
+
+  router.post('/account-groups', async (req: AuthedRequest, res) => {
+    const schema = z.object({
+      name: z.string().min(1).max(80),
+      description: z.string().max(240).optional().default(''),
+      accountIds: z.array(z.string().uuid()).default([]),
+      isDefault: z.boolean().optional().default(false),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Nama grup tidak valid.' });
+      return;
+    }
+    const wsId = req.session!.workspaceId;
+    const groupId = newId();
+    const ts = nowIso();
+
+    if (parsed.data.isDefault) {
+      db.prepare(`UPDATE account_groups SET is_default = 0 WHERE workspace_id = ?`).run(wsId);
+    }
+
+    db.prepare(
+      `INSERT INTO account_groups (id, workspace_id, name, description, is_default, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    ).run(groupId, wsId, parsed.data.name, parsed.data.description, parsed.data.isDefault ? 1 : 0, ts, ts);
+
+    for (const accId of parsed.data.accountIds) {
+      db.prepare(
+        `INSERT OR IGNORE INTO account_group_members (id, group_id, social_account_id, created_at)
+         VALUES (?, ?, ?, ?)`
+      ).run(newId(), groupId, accId, ts);
+    }
+
+    await syncAfterWrite(wsId);
+    res.status(201).json({ id: groupId });
+  });
+
+  router.delete('/account-groups/:id', async (req: AuthedRequest, res) => {
+    db.prepare(`DELETE FROM account_groups WHERE id = ? AND workspace_id = ?`).run(
+      req.params.id,
+      req.session!.workspaceId
+    );
+    await deleteRemoteRecordSafe('account_groups', 'id', req.params.id);
+    await syncAfterWrite(req.session!.workspaceId);
+    res.json({ ok: true });
+  });
+
+  // =========================================================================
+  // DYNAMIC INTEGRATIONS (AES-256-GCM ENCRYPTED, NEVER EXPOSE SECRETS)
+  // =========================================================================
+  router.get('/integrations', (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    ensureDefaultIntegrationRows(wsId);
+    const productionUrl = getTrustedProductionUrl(wsId);
+    const oauthReady = Boolean(productionUrl);
+    const previewOrigin = getPreviewOrigin(req);
+
+    const rows = db
+      .prepare(
+        `SELECT id, platform, client_id_masked, client_secret_masked, is_enabled, status,
+                scopes_json, last_tested_at, last_error, updated_at
+         FROM integration_configs WHERE workspace_id = ?`
+      )
+      .all(wsId) as Array<{
+      id: string;
+      platform: PlatformType;
+      client_id_masked: string | null;
+      client_secret_masked: string | null;
+      is_enabled: number;
+      status: string;
+      scopes_json: string;
+      last_tested_at: string | null;
+      last_error: string | null;
+      updated_at: string;
+    }>;
+
+    const integrations = PLATFORMS.map((p) => {
+      const row = rows.find((r) => r.platform === p);
+      const guide = PLATFORM_GUIDES[p];
+      const connectedCount = (
+        db
+          .prepare(
+            `SELECT COUNT(*) AS cnt FROM social_accounts WHERE workspace_id = ? AND platform = ? AND connection_status = 'Connected'`
+          )
+          .get(wsId, p) as { cnt: number }
+      ).cnt;
+
+      return {
+        platform: p,
+        label: guide.label,
+        apiName: guide.apiName,
+        consoleUrl: guide.consoleUrl,
+        clientIdLabel: guide.clientIdLabel,
+        clientSecretLabel: guide.clientSecretLabel,
+        requiredScopes: guide.requiredScopes,
+        approvalNote: guide.approvalNote,
+        setupSteps: guide.setupSteps,
+        callbackUrl: productionUrl ? `${productionUrl}/api/oauth/callback/${p}` : null,
+        hasCredentials: Boolean(row?.client_id_masked && row?.client_secret_masked),
+        clientIdMasked: row?.client_id_masked || '',
+        clientSecretMasked: row?.client_secret_masked || '',
+        isEnabled: Boolean(row?.is_enabled),
+        status: row?.status || 'Not Configured',
+        connectedAccounts: connectedCount,
+        lastTestedAt: row?.last_tested_at || null,
+        lastError: row?.last_error || null,
+        updatedAt: row?.updated_at || null,
+      };
+    });
+
+    res.json({ integrations, productionUrl, oauthReady, previewOrigin });
+  });
+
+  router.put('/integrations/:platform', async (req: AuthedRequest, res) => {
+    const platform = req.params.platform as PlatformType;
+    if (!PLATFORMS.includes(platform)) {
+      res.status(400).json({ error: 'Platform tidak valid.' });
+      return;
+    }
+
+    const schema = z.object({
+      clientId: z.string().min(4).max(300).optional(),
+      clientSecret: z.string().min(4).max(300).optional(),
+      isEnabled: z.boolean().optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Kredensial tidak valid.' });
+      return;
+    }
+
+    const wsId = req.session!.workspaceId;
+    ensureDefaultIntegrationRows(wsId);
+    const existing = db
+      .prepare(`SELECT * FROM integration_configs WHERE workspace_id = ? AND platform = ?`)
+      .get(wsId, platform) as {
+      client_id_encrypted: string | null;
+      client_secret_encrypted: string | null;
+      is_enabled: number;
+      status: string;
+    };
+
+    const ts = nowIso();
+    const newClientIdEnc = parsed.data.clientId ? encryptSecret(parsed.data.clientId.trim()) : existing.client_id_encrypted;
+    const newSecretEnc = parsed.data.clientSecret
+      ? encryptSecret(parsed.data.clientSecret.trim())
+      : existing.client_secret_encrypted;
+    const newClientIdMasked = parsed.data.clientId ? maskSecret(parsed.data.clientId) : undefined;
+    const newSecretMasked = parsed.data.clientSecret ? maskSecret(parsed.data.clientSecret) : undefined;
+    const isEnabled = parsed.data.isEnabled !== undefined ? (parsed.data.isEnabled ? 1 : 0) : existing.is_enabled;
+
+    const hasCreds = Boolean(newClientIdEnc && newSecretEnc);
+    const connectedCount = (
+      db
+        .prepare(`SELECT COUNT(*) AS cnt FROM social_accounts WHERE workspace_id = ? AND platform = ? AND connection_status = 'Connected'`)
+        .get(wsId, platform) as { cnt: number }
+    ).cnt;
+
+    let nextStatus = 'Not Configured';
+    if (!hasCreds) {
+      nextStatus = 'Not Configured';
+    } else if (!isEnabled) {
+      nextStatus = 'Disabled';
+    } else if (connectedCount > 0) {
+      nextStatus = 'Connected';
+    } else {
+      nextStatus = 'Authorization Required';
+    }
+
+    db.prepare(
+      `UPDATE integration_configs
+       SET client_id_encrypted = ?,
+           client_secret_encrypted = ?,
+           client_id_masked = COALESCE(?, client_id_masked),
+           client_secret_masked = COALESCE(?, client_secret_masked),
+           is_enabled = ?,
+           status = ?,
+           last_error = NULL,
+           updated_at = ?
+       WHERE workspace_id = ? AND platform = ?`
+    ).run(
+      newClientIdEnc,
+      newSecretEnc,
+      newClientIdMasked ?? null,
+      newSecretMasked ?? null,
+      isEnabled,
+      nextStatus,
+      ts,
+      wsId,
+      platform
+    );
+
+    await syncAfterWrite(wsId);
+    res.json({ ok: true, status: nextStatus });
+  });
+
+  router.post('/integrations/muse/test', (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    const previewOrigin = getPreviewOrigin(req);
+    const productionUrl = getTrustedProductionUrl(wsId);
+
+    const activeApiKeys = (
+      db
+        .prepare(`SELECT COUNT(*) AS cnt FROM api_keys WHERE workspace_id = ? AND revoked_at IS NULL`)
+        .get(wsId) as { cnt: number }
+    ).cnt;
+    const totalApiKeys = (
+      db.prepare(`SELECT COUNT(*) AS cnt FROM api_keys WHERE workspace_id = ?`).get(wsId) as { cnt: number }
+    ).cnt;
+    const connectedAccounts = (
+      db
+        .prepare(`SELECT COUNT(*) AS cnt FROM social_accounts WHERE workspace_id = ? AND connection_status = 'Connected'`)
+        .get(wsId) as { cnt: number }
+    ).cnt;
+    const enabledPlatforms = (
+      db
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM integration_configs WHERE workspace_id = ? AND is_enabled = 1 AND status != 'Not Configured'`
+        )
+        .get(wsId) as { cnt: number }
+    ).cnt;
+    const enabledWebhooks = (
+      db
+        .prepare(`SELECT COUNT(*) AS cnt FROM webhook_endpoints WHERE workspace_id = ? AND is_enabled = 1`)
+        .get(wsId) as { cnt: number }
+    ).cnt;
+    const latestActivity =
+      db
+        .prepare(
+          `SELECT id, method, path, status_code, duration_ms, error_message, created_at
+           FROM api_activity_logs WHERE workspace_id = ? ORDER BY created_at DESC LIMIT 1`
+        )
+        .get(wsId) || null;
+
+    const telegramState = getTelegramIntegrationState(wsId).config;
+
+    res.json({
+      ok: activeApiKeys > 0,
+      testedAt: nowIso(),
+      restApiReady: true,
+      activeApiKeys,
+      totalApiKeys,
+      connectedAccounts,
+      enabledPlatforms,
+      enabledWebhooks,
+      telegramStatus: telegramState.connectionStatus,
+      telegramEnabled: telegramState.isEnabled,
+      latestActivity,
+      previewApiBaseUrl: `${previewOrigin}/api/v1`,
+      productionApiBaseUrl: productionUrl ? `${productionUrl}/api/v1` : null,
+      message:
+        activeApiKeys === 0
+          ? 'REST API /api/v1 aktif, namun belum ada API Key Muse aktif. Buat API Key terlebih dahulu agar Muse dapat mengirim video dan instruksi terbit.'
+          : connectedAccounts === 0
+          ? `REST API siap (${activeApiKeys} API Key aktif). Hubungkan minimal satu akun sosial agar instruksi publikasi otomatis Muse dapat dieksekusi.`
+          : `REST API Muse siap digunakan (${activeApiKeys} API Key aktif, ${connectedAccounts} akun terhubung, ${enabledWebhooks} webhook aktif).`,
+    });
+  });
+
+  // =========================================================================
+  // TELEGRAM BOT OUTGOING NOTIFICATIONS (SHARED WITH MUSE AGENT)
+  // =========================================================================
+  router.get('/integrations/telegram', (req: AuthedRequest, res) => {
+    res.json(getTelegramIntegrationState(req.session!.workspaceId));
+  });
+
+  router.put('/integrations/telegram', async (req: AuthedRequest, res) => {
+    const schema = z.object({
+      botToken: z.string().max(200).optional(),
+      chatId: z.string().max(120).optional(),
+      isEnabled: z.boolean().optional(),
+      notifications: z
+        .object({
+          video_received: z.boolean().optional(),
+          publishing_scheduled: z.boolean().optional(),
+          publishing_started: z.boolean().optional(),
+          publishing_successful: z.boolean().optional(),
+          publishing_failed: z.boolean().optional(),
+          published_post_links: z.boolean().optional(),
+          batch_summary: z.boolean().optional(),
+        })
+        .optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Konfigurasi Telegram tidak valid.' });
+      return;
+    }
+
+    try {
+      const config = saveTelegramConfig(req.session!.workspaceId, {
+        botToken: parsed.data.botToken?.trim() || undefined,
+        chatId: parsed.data.chatId,
+        isEnabled: parsed.data.isEnabled,
+        notifications: parsed.data.notifications,
+      });
+      await syncAfterWrite(req.session!.workspaceId);
+      res.json({ ok: true, config });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Gagal menyimpan konfigurasi Telegram.',
+      });
+    }
+  });
+
+  router.post('/integrations/telegram/test', async (req: AuthedRequest, res) => {
+    const result = await testTelegramConnection(req.session!.workspaceId);
+    await syncAfterWrite(req.session!.workspaceId);
+    const state = getTelegramIntegrationState(req.session!.workspaceId);
+    res.json({ ...result, config: state.config, logs: state.logs });
+  });
+
+  router.post('/integrations/telegram/test-message', async (req: AuthedRequest, res) => {
+    const result = await sendTelegramTestMessage(req.session!.workspaceId);
+    await syncAfterWrite(req.session!.workspaceId);
+    const state = getTelegramIntegrationState(req.session!.workspaceId);
+    res.json({ ...result, config: state.config, logs: state.logs });
+  });
+
+  router.delete('/integrations/telegram', async (req: AuthedRequest, res) => {
+    deleteTelegramConfig(req.session!.workspaceId);
+    await deleteRemoteRecordSafe('telegram_configs', 'workspace_id', req.session!.workspaceId);
+    await syncAfterWrite(req.session!.workspaceId);
+    res.json({ ok: true, ...getTelegramIntegrationState(req.session!.workspaceId) });
+  });
+
+  router.post('/integrations/:platform/test', async (req: AuthedRequest, res) => {
+    const platform = req.params.platform as PlatformType;
+    if (!PLATFORMS.includes(platform)) {
+      res.status(400).json({ error: 'Platform tidak valid.' });
+      return;
+    }
+    const result = await testIntegrationConnection(req.session!.workspaceId, platform);
+    await syncAfterWrite(req.session!.workspaceId);
+    res.json(result);
+  });
+
+  router.get('/integrations/:platform/oauth-url', async (req: AuthedRequest, res) => {
+    const platform = req.params.platform as PlatformType;
+    if (!PLATFORMS.includes(platform)) {
+      res.status(400).json({ error: 'Platform tidak valid.' });
+      return;
+    }
+    const productionUrl = getTrustedProductionUrl(req.session!.workspaceId);
+    if (!productionUrl) {
+      res.status(400).json({
+        error: 'OAuth dinonaktifkan hingga URL Produksi yang valid dikonfigurasi di Pengaturan.',
+      });
+      return;
+    }
+    try {
+      const reconnectAccountId = typeof req.query.reconnectAccountId === 'string' ? req.query.reconnectAccountId : null;
+      const result = await createOAuthAuthorizationUrl({
+        workspaceId: req.session!.workspaceId,
+        platform,
+        baseUrl: productionUrl,
+        reconnectAccountId,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Gagal membuat URL OAuth.' });
+    }
+  });
+
+  // =========================================================================
+  // MUSE AI AGENT API KEYS & LOGS
+  // =========================================================================
+  router.get('/api-keys', (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    const keys = db
+      .prepare(
+        `SELECT id, name, key_prefix, permissions_json, allowed_group_ids_json,
+                rate_limit_per_min, expires_at, last_used_at, revoked_at, created_at
+         FROM api_keys WHERE workspace_id = ? ORDER BY created_at DESC`
+      )
+      .all(wsId);
+
+    const logs = db
+      .prepare(
+        `SELECT l.id, l.method, l.path, l.status_code, l.duration_ms, l.error_message, l.created_at,
+                k.name AS key_name
+         FROM api_activity_logs l
+         LEFT JOIN api_keys k ON k.id = l.api_key_id
+         WHERE l.workspace_id = ?
+         ORDER BY l.created_at DESC LIMIT 50`
+      )
+      .all(wsId);
+
+    res.json({ apiKeys: keys, activityLogs: logs });
+  });
+
+  router.post('/api-keys', async (req: AuthedRequest, res) => {
+    const schema = z.object({
+      name: z.string().min(2).max(80),
+      permissions: z.array(z.string()).min(1),
+      allowedGroupIds: z.array(z.string().uuid()).default([]),
+      rateLimitPerMin: z.number().int().min(5).max(600).default(60),
+      expiresInDays: z.number().int().min(1).max(3650).nullable().optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Konfigurasi API key tidak valid.' });
+      return;
+    }
+
+    const rawSecret = `cf_live_${crypto.randomBytes(24).toString('hex')}`;
+    const keyHash = sha256Hex(rawSecret);
+    const keyPrefix = rawSecret.slice(0, 14);
+    const id = newId();
+    const expiresAt = parsed.data.expiresInDays
+      ? new Date(Date.now() + parsed.data.expiresInDays * 86400 * 1000).toISOString()
+      : null;
+
+    db.prepare(
+      `INSERT INTO api_keys (
+        id, workspace_id, name, key_prefix, key_hash, permissions_json,
+        allowed_group_ids_json, rate_limit_per_min, expires_at, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      id,
+      req.session!.workspaceId,
+      parsed.data.name,
+      keyPrefix,
+      keyHash,
+      JSON.stringify(parsed.data.permissions),
+      JSON.stringify(parsed.data.allowedGroupIds),
+      parsed.data.rateLimitPerMin,
+      expiresAt,
+      nowIso()
+    );
+
+    await syncAfterWrite(req.session!.workspaceId);
+    res.status(201).json({
+      id,
+      name: parsed.data.name,
+      keyPrefix,
+      plainTextKeyOnce: rawSecret,
+    });
+  });
+
+  router.post('/api-keys/:id/revoke', async (req: AuthedRequest, res) => {
+    db.prepare(`UPDATE api_keys SET revoked_at = ? WHERE id = ? AND workspace_id = ?`).run(
+      nowIso(),
+      req.params.id,
+      req.session!.workspaceId
+    );
+    await syncAfterWrite(req.session!.workspaceId);
+    res.json({ ok: true });
+  });
+
+  // =========================================================================
+  // WEBHOOKS
+  // =========================================================================
+  router.get('/webhooks', (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    const endpoints = db
+      .prepare(
+        `SELECT id, name, url, secret_masked, events_json, is_enabled, last_delivered_at, created_at
+         FROM webhook_endpoints WHERE workspace_id = ? ORDER BY created_at DESC`
+      )
+      .all(wsId);
+
+    const deliveries = db
+      .prepare(
+        `SELECT d.id, d.event_type, d.response_status, d.success, d.response_body, d.delivered_at,
+                e.name AS endpoint_name
+         FROM webhook_deliveries d
+         JOIN webhook_endpoints e ON e.id = d.webhook_endpoint_id
+         WHERE d.workspace_id = ?
+         ORDER BY d.delivered_at DESC LIMIT 40`
+      )
+      .all(wsId);
+
+    res.json({ endpoints, deliveries });
+  });
+
+  router.post('/webhooks', async (req: AuthedRequest, res) => {
+    const schema = z.object({
+      name: z.string().min(2).max(80),
+      url: z.string().url(),
+      events: z.array(z.string()).min(1),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Konfigurasi webhook tidak valid.' });
+      return;
+    }
+
+    try {
+      await validateExternalUrl(parsed.data.url, false);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'URL webhook ditolak oleh keamanan.' });
+      return;
+    }
+
+    const rawSecret = `whsec_${crypto.randomBytes(24).toString('hex')}`;
+    const id = newId();
+    const ts = nowIso();
+
+    db.prepare(
+      `INSERT INTO webhook_endpoints (
+        id, workspace_id, name, url, secret_encrypted, secret_masked, events_json, is_enabled, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
+    ).run(
+      id,
+      req.session!.workspaceId,
+      parsed.data.name,
+      parsed.data.url,
+      encryptSecret(rawSecret),
+      maskSecret(rawSecret),
+      JSON.stringify(parsed.data.events),
+      ts,
+      ts
+    );
+
+    await syncAfterWrite(req.session!.workspaceId);
+    res.status(201).json({ id, secretOnce: rawSecret });
+  });
+
+  router.post('/webhooks/:id/test', async (req: AuthedRequest, res) => {
+    const ep = db
+      .prepare(`SELECT * FROM webhook_endpoints WHERE id = ? AND workspace_id = ?`)
+      .get(req.params.id, req.session!.workspaceId) as
+      | {
+          id: string;
+          workspace_id: string;
+          name: string;
+          url: string;
+          secret_encrypted: string;
+          events_json: string;
+          is_enabled: number;
+        }
+      | undefined;
+
+    if (!ep) {
+      res.status(404).json({ error: 'Webhook tidak ditemukan.' });
+      return;
+    }
+
+    const body = JSON.stringify({
+      id: newId(),
+      event: 'webhook.test',
+      created_at: nowIso(),
+      workspace_id: ep.workspace_id,
+      data: { message: 'Uji koneksi webhook dari ClipMedia' },
+    });
+
+    const result = await deliverSingleWebhook(ep, 'webhook.test', body);
+    await syncAfterWrite(req.session!.workspaceId);
+    res.json(result);
+  });
+
+  router.delete('/webhooks/:id', async (req: AuthedRequest, res) => {
+    db.prepare(`DELETE FROM webhook_endpoints WHERE id = ? AND workspace_id = ?`).run(
+      req.params.id,
+      req.session!.workspaceId
+    );
+    await deleteRemoteRecordSafe('webhook_endpoints', 'id', req.params.id);
+    await syncAfterWrite(req.session!.workspaceId);
+    res.json({ ok: true });
+  });
+
+  // =========================================================================
+  // CAPTION TEMPLATES & SETTINGS
+  // =========================================================================
+  router.get('/settings', (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    const settings = db.prepare(`SELECT * FROM app_settings WHERE workspace_id = ?`).get(wsId);
+    const templates = db
+      .prepare(`SELECT * FROM caption_templates WHERE workspace_id = ? ORDER BY created_at DESC`)
+      .all(wsId);
+    const profile = db
+      .prepare(`SELECT id, full_name, email, role, created_at FROM profiles WHERE id = ?`)
+      .get(req.session!.userId);
+
+    const previewOrigin = getPreviewOrigin(req);
+    const effectiveProductionUrl = getTrustedProductionUrl(wsId);
+    const corsOrigins = [
+      previewOrigin,
+      ...(effectiveProductionUrl ? [effectiveProductionUrl] : []),
+      'http://localhost:3000',
+    ];
+
+    res.json({
+      settings,
+      templates,
+      profile,
+      infra: getInfraStatus(),
+      encryptionKeyCheck: verifyTokenEncryptionKey(),
+      r2CorsPolicy: buildR2CorsPolicy(corsOrigins),
+      previewOrigin,
+      effectiveProductionUrl,
+    });
+  });
+
+  router.post('/infra/test', async (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    const previewOrigin = getPreviewOrigin(req);
+    const effectiveProductionUrl = getTrustedProductionUrl(wsId);
+
+    const [supabase, r2] = await Promise.all([
+      testSupabaseConnection(),
+      testR2Connection(),
+    ]);
+
+    const syncParity =
+      supabase.dbConnectivity.ok &&
+      supabase.secretKeyValidation.ok &&
+      supabase.schemaValidation.ok
+        ? await checkSupabaseSyncParity(wsId)
+        : {
+            configured: supabase.configured,
+            ok: false,
+            inSync: false,
+            tables: [],
+            message: !supabase.dbConnectivity.ok
+              ? 'Pemeriksaan sinkronisasi belum diuji karena koneksi ke database Supabase gagal.'
+              : !supabase.secretKeyValidation.ok
+              ? 'Pemeriksaan sinkronisasi belum diuji karena validasi secret key Supabase gagal.'
+              : 'Pemeriksaan sinkronisasi dilewati karena skema 20 tabel Supabase belum lengkap.',
+          };
+
+    const encryptionKey = verifyTokenEncryptionKey();
+    const infra = getInfraStatus();
+
+    const adminCount = (
+      db.prepare(`SELECT COUNT(*) AS cnt FROM profiles WHERE workspace_id = ? AND role = 'admin'`).get(wsId) as {
+        cnt: number;
+      }
+    ).cnt;
+
+    const supabaseAuthUserCount = supabase.authService.adminApiReady
+      ? supabase.authService.userCount
+      : null;
+
+    let dashboardProbeOk = false;
+    let dashboardProbeMsg = '';
+    try {
+      const counts = db
+        .prepare(`SELECT COUNT(*) AS jobs_count FROM publish_jobs WHERE workspace_id = ?`)
+        .get(wsId) as { jobs_count: number };
+      const accs = db
+        .prepare(`SELECT COUNT(*) AS accounts_count FROM social_accounts WHERE workspace_id = ?`)
+        .get(wsId) as { accounts_count: number };
+      const keys = db
+        .prepare(`SELECT COUNT(*) AS keys_count FROM api_keys WHERE workspace_id = ? AND revoked_at IS NULL`)
+        .get(wsId) as { keys_count: number };
+      dashboardProbeOk = true;
+      dashboardProbeMsg = `Statistik aktif (${counts.jobs_count} job, ${accs.accounts_count} akun, ${keys.keys_count} API key aktif).`;
+    } catch (err) {
+      dashboardProbeMsg = sanitizeSupabaseErrorMessage(
+        err instanceof Error ? err.message : 'Gagal membaca statistik dashboard.'
+      );
+    }
+
+    const sampleKey = `cf_live_${crypto.randomBytes(24).toString('hex')}`;
+    const apiKeyReadiness = {
+      ok: sampleKey.startsWith('cf_live_') && sha256Hex(sampleKey).length === 64,
+      prefixFormat: 'cf_live_*',
+      hashAlgorithm: 'SHA-256 (64 hex)',
+      activeKeysCount: (
+        db
+          .prepare(`SELECT COUNT(*) AS cnt FROM api_keys WHERE workspace_id = ? AND revoked_at IS NULL`)
+          .get(wsId) as { cnt: number }
+      ).cnt,
+    };
+
+    const corsOrigins = [
+      previewOrigin,
+      ...(effectiveProductionUrl ? [effectiveProductionUrl] : []),
+      'http://localhost:3000',
+    ];
+
+    res.json({
+      testedAt: nowIso(),
+      infra,
+      supabase,
+      r2,
+      encryptionKey,
+      syncParity,
+      dashboardProbe: {
+        ok: dashboardProbeOk,
+        message: dashboardProbeMsg,
+      },
+      apiKeyReadiness,
+      auth: {
+        adminPasscodeConfigured: infra.adminPasscodeConfigured,
+        localAdminProfiles: adminCount,
+        supabaseAuthReady: supabase.authService.ok,
+        supabaseAuthUsers: supabaseAuthUserCount,
+        conflictFree: true,
+        note: 'ADMIN_PASSCODE diverifikasi terpisah di server untuk sesi admin; secret key Supabase hanya dipakai di server lewat header apikey.',
+      },
+      r2CorsPolicy: buildR2CorsPolicy(corsOrigins),
+    });
+  });
+
+  router.post('/infra/sync', async (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    const syncResult = await syncWorkspaceToSupabase(wsId);
+    const syncParity = await checkSupabaseSyncParity(wsId);
+    res.json({
+      syncedAt: nowIso(),
+      syncResult,
+      syncParity,
+    });
+  });
+
+  router.put('/settings', async (req: AuthedRequest, res) => {
+    const schema = z.object({
+      appName: z.string().min(1).max(60),
+      productionUrl: z.string().max(300).nullable().optional(),
+      timezone: z.string().min(1).max(60),
+      defaultPublishIntervalMinutes: z.number().int().min(1).max(1440),
+      defaultAccountGroupId: z.string().uuid().nullable().optional(),
+      defaultMaxRetries: z.number().int().min(0).max(10),
+      retryBackoffSeconds: z.number().int().min(10).max(3600),
+      defaultRetentionHours: z.number().int().min(1).max(720),
+      failedRetentionHours: z.number().int().min(1).max(720),
+      autoCleanupEnabled: z.boolean(),
+      themeMode: z.enum(['light', 'dark']),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Pengaturan tidak valid.' });
+      return;
+    }
+
+    let normalizedProductionUrl: string | null = null;
+    try {
+      normalizedProductionUrl = normalizeTrustedProductionUrl(parsed.data.productionUrl);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'URL Produksi tidak valid.' });
+      return;
+    }
+
+    const d = parsed.data;
+    const wsId = req.session!.workspaceId;
+    db.prepare(
+      `UPDATE app_settings
+       SET app_name = ?, production_url = ?, timezone = ?, default_publish_interval_minutes = ?,
+           default_account_group_id = ?, default_max_retries = ?, retry_backoff_seconds = ?,
+           default_retention_hours = ?, failed_retention_hours = ?, auto_cleanup_enabled = ?,
+           theme_mode = ?, updated_at = ?
+       WHERE workspace_id = ?`
+    ).run(
+      d.appName,
+      normalizedProductionUrl,
+      d.timezone,
+      d.defaultPublishIntervalMinutes,
+      d.defaultAccountGroupId ?? null,
+      d.defaultMaxRetries,
+      d.retryBackoffSeconds,
+      d.defaultRetentionHours,
+      d.failedRetentionHours,
+      d.autoCleanupEnabled ? 1 : 0,
+      d.themeMode,
+      nowIso(),
+      wsId
+    );
+    await syncAfterWrite(wsId);
+    res.json({ ok: true, productionUrl: normalizedProductionUrl });
+  });
+
+  router.post('/templates', async (req: AuthedRequest, res) => {
+    const schema = z.object({
+      name: z.string().min(1).max(80),
+      captionBody: z.string().max(4000).default(''),
+      hashtags: z.string().max(1000).default(''),
+      platform: z.enum(['all', 'youtube', 'tiktok', 'facebook', 'instagram']).default('all'),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Template caption tidak valid.' });
+      return;
+    }
+    const id = newId();
+    const ts = nowIso();
+    const wsId = req.session!.workspaceId;
+    db.prepare(
+      `INSERT INTO caption_templates (id, workspace_id, name, caption_body, hashtags, platform, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      id,
+      wsId,
+      parsed.data.name,
+      parsed.data.captionBody,
+      parsed.data.hashtags,
+      parsed.data.platform,
+      ts,
+      ts
+    );
+    await syncAfterWrite(wsId);
+    res.status(201).json({ id });
+  });
+
+  router.delete('/templates/:id', async (req: AuthedRequest, res) => {
+    db.prepare(`DELETE FROM caption_templates WHERE id = ? AND workspace_id = ?`).run(
+      req.params.id,
+      req.session!.workspaceId
+    );
+    await deleteRemoteRecordSafe('caption_templates', 'id', req.params.id);
+    await syncAfterWrite(req.session!.workspaceId);
+    res.json({ ok: true });
+  });
+
+  return router;
+}
