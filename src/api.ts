@@ -1,5 +1,7 @@
-// In-memory session token holder (never stored in localStorage/sessionStorage)
+// In-memory session token holder (never stored in localStorage/sessionStorage).
+// Persistent sessions across page reloads are maintained via server-issued HttpOnly cookies.
 let authToken: string | null = null;
+let unauthorizedHandler: ((message: string) => void) | null = null;
 
 export function setAuthToken(token: string | null): void {
   authToken = token;
@@ -7,6 +9,10 @@ export function setAuthToken(token: string | null): void {
 
 export function getAuthToken(): string | null {
   return authToken;
+}
+
+export function setUnauthorizedHandler(handler: ((message: string) => void) | null): void {
+  unauthorizedHandler = handler;
 }
 
 export async function apiRequest<T>(
@@ -17,12 +23,16 @@ export async function apiRequest<T>(
   if (!headers.has('Content-Type') && options.body && typeof options.body === 'string') {
     headers.set('Content-Type', 'application/json');
   }
+  if (!headers.has('X-Requested-With')) {
+    headers.set('X-Requested-With', 'ClipMedia');
+  }
   if (authToken) {
     headers.set('Authorization', `Bearer ${authToken}`);
   }
 
   const res = await fetch(path, {
     ...options,
+    credentials: 'include',
     headers,
   });
 
@@ -36,6 +46,9 @@ export async function apiRequest<T>(
 
   if (!res.ok) {
     const errMsg = typeof json.error === 'string' ? json.error : `Permintaan gagal (${res.status})`;
+    if (res.status === 401 && !path.startsWith('/api/auth/') && unauthorizedHandler) {
+      unauthorizedHandler(errMsg);
+    }
     throw new Error(errMsg);
   }
 

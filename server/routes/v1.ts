@@ -10,7 +10,7 @@ import { createPresignedUpload, resolveSafeLocalPath, verifyStoredObject } from 
 import { validateExternalUrl } from '../ssrf.ts';
 import { dispatchWebhookEvent } from '../webhooks.ts';
 import { processPendingQueue } from '../queue.ts';
-import { flushPendingSync, scheduleBackgroundSync, syncAfterWrite } from '../sync.ts';
+import { flushPendingSync, hydrateApiKeyFromSupabase, scheduleBackgroundSync, syncAfterWrite } from '../sync.ts';
 import { notifyTelegramPublishingScheduled, notifyTelegramVideoReceived } from '../telegram.ts';
 
 interface ApiKeyRow {
@@ -77,7 +77,7 @@ function logApiActivity(
 }
 
 function requireApiKey(permission?: string) {
-  return (req: AuthedApiRequest, res: Response, next: NextFunction): void => {
+  return async (req: AuthedApiRequest, res: Response, next: NextFunction): Promise<void> => {
     const startedAt = Date.now();
     const authHeader = req.headers.authorization || '';
     if (!authHeader.startsWith('Bearer ')) {
@@ -92,9 +92,19 @@ function requireApiKey(permission?: string) {
     }
 
     const hash = sha256Hex(token);
-    const keyRow = db
+    let keyRow = db
       .prepare(`SELECT * FROM api_keys WHERE key_hash = ?`)
       .get(hash) as unknown as ApiKeyRow | undefined;
+
+    if (!keyRow) {
+      // On serverless instances, hydrate newly created API keys from Supabase on demand
+      const hydrated = await hydrateApiKeyFromSupabase(hash);
+      if (hydrated) {
+        keyRow = db
+          .prepare(`SELECT * FROM api_keys WHERE key_hash = ?`)
+          .get(hash) as unknown as ApiKeyRow | undefined;
+      }
+    }
 
     if (!keyRow || keyRow.revoked_at) {
       res.status(401).json({ error: 'API key tidak valid atau telah dicabut.' });

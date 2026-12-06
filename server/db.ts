@@ -416,6 +416,22 @@ export function initDatabase(): void {
   if (!postsCols.some((col) => col.name === 'instructions_json')) {
     db.exec(`ALTER TABLE posts ADD COLUMN instructions_json TEXT NOT NULL DEFAULT '{}';`);
   }
+
+  const profileCols = db.prepare(`PRAGMA table_info(profiles)`).all() as Array<{ name: string }>;
+  if (!profileCols.some((col) => col.name === 'is_super_admin')) {
+    db.exec(`ALTER TABLE profiles ADD COLUMN is_super_admin INTEGER NOT NULL DEFAULT 0;`);
+  }
+  if (!profileCols.some((col) => col.name === 'archived_at')) {
+    db.exec(`ALTER TABLE profiles ADD COLUMN archived_at TEXT;`);
+  }
+
+  const workspaceCols = db.prepare(`PRAGMA table_info(workspaces)`).all() as Array<{ name: string }>;
+  if (!workspaceCols.some((col) => col.name === 'is_primary')) {
+    db.exec(`ALTER TABLE workspaces ADD COLUMN is_primary INTEGER NOT NULL DEFAULT 0;`);
+  }
+  if (!workspaceCols.some((col) => col.name === 'archived_at')) {
+    db.exec(`ALTER TABLE workspaces ADD COLUMN archived_at TEXT;`);
+  }
 }
 
 export function getTrustedProductionUrl(workspaceId?: string): string | null {

@@ -9,7 +9,6 @@ export interface InfraStatus {
   r2Configured: boolean;
   encryptionKeyConfigured: boolean;
   cronSecretConfigured: boolean;
-  adminPasscodeConfigured: boolean;
   missingMandatoryVars: string[];
 }
 
@@ -27,7 +26,6 @@ export function getInfraStatus(): InfraStatus {
   );
   const encryptionKeyConfigured = Boolean(process.env.TOKEN_ENCRYPTION_KEY?.trim());
   const cronSecretConfigured = Boolean(process.env.CRON_SECRET?.trim());
-  const adminPasscodeConfigured = Boolean(process.env.ADMIN_PASSCODE?.trim());
 
   const missingMandatoryVars: string[] = [];
   if (!process.env.NEXT_PUBLIC_SUPABASE_URL?.trim()) missingMandatoryVars.push('NEXT_PUBLIC_SUPABASE_URL');
@@ -45,7 +43,6 @@ export function getInfraStatus(): InfraStatus {
     r2Configured,
     encryptionKeyConfigured,
     cronSecretConfigured,
-    adminPasscodeConfigured,
     missingMandatoryVars,
   };
 }

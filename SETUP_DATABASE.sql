@@ -21,9 +21,14 @@ create table if not exists public.workspaces (
   name text not null check (char_length(name) between 1 and 120),
   slug text not null unique,
   owner_id uuid not null,
+  is_primary boolean not null default false,
+  archived_at timestamptz,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
+
+alter table public.workspaces add column if not exists is_primary boolean not null default false;
+alter table public.workspaces add column if not exists archived_at timestamptz;
 
 create table if not exists public.profiles (
   id uuid primary key references auth.users(id) on delete cascade,
@@ -31,7 +36,9 @@ create table if not exists public.profiles (
   full_name text not null check (char_length(full_name) between 1 and 120),
   email text not null unique,
   password_hash text,
-  role text not null default 'admin' check (role in ('admin', 'operator')),
+  role text not null default 'super_admin' check (role in ('super_admin', 'admin', 'operator', 'disabled')),
+  is_super_admin boolean not null default false,
+  archived_at timestamptz,
   avatar_url text,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
@@ -39,8 +46,16 @@ create table if not exists public.profiles (
 
 alter table public.profiles add column if not exists password_hash text;
 alter table public.profiles add column if not exists avatar_url text;
+alter table public.profiles add column if not exists is_super_admin boolean not null default false;
+alter table public.profiles add column if not exists archived_at timestamptz;
 
 create index if not exists idx_profiles_workspace on public.profiles (workspace_id);
+create unique index if not exists ux_profiles_single_super_admin
+  on public.profiles ((true))
+  where (role = 'super_admin' or is_super_admin = true) and archived_at is null;
+create unique index if not exists ux_workspaces_single_primary
+  on public.workspaces ((true))
+  where is_primary = true and archived_at is null;
 
 -- ----------------------------------------------------------------------------
 -- 2. DYNAMIC INTEGRATION CONFIGS (AES-256-GCM ENCRYPTED)
@@ -556,6 +571,24 @@ alter table public.app_settings enable row level security;
 alter table public.telegram_configs enable row level security;
 alter table public.telegram_notification_logs enable row level security;
 
+create or replace function public.is_super_admin()
+returns boolean
+language sql
+stable
+security definer
+set search_path = public, auth
+as $$
+  select exists (
+    select 1
+    from public.profiles p
+    inner join public.workspaces w on w.id = p.workspace_id
+    where p.id = auth.uid()
+      and p.archived_at is null
+      and w.archived_at is null
+      and (p.role = 'super_admin' or p.is_super_admin = true)
+  );
+$$;
+
 create or replace function public.current_workspace_id()
 returns uuid
 language sql
@@ -563,7 +596,14 @@ stable
 security definer
 set search_path = public, auth
 as $$
-  select workspace_id from public.profiles where id = auth.uid() limit 1;
+  select p.workspace_id
+  from public.profiles p
+  inner join public.workspaces w on w.id = p.workspace_id
+  where p.id = auth.uid()
+    and p.archived_at is null
+    and w.archived_at is null
+    and (p.role = 'super_admin' or p.is_super_admin = true)
+  limit 1;
 $$;
 
 drop policy if exists "Workspace isolation" on public.workspaces;
@@ -575,8 +615,14 @@ create policy "Workspace isolation" on public.workspaces
 drop policy if exists "Profile self access" on public.profiles;
 create policy "Profile self access" on public.profiles
   for all to authenticated
-  using (id = auth.uid() or workspace_id = public.current_workspace_id())
-  with check (id = auth.uid() or workspace_id = public.current_workspace_id());
+  using (
+    public.is_super_admin()
+    and (id = auth.uid() or workspace_id = public.current_workspace_id())
+  )
+  with check (
+    public.is_super_admin()
+    and (id = auth.uid() or workspace_id = public.current_workspace_id())
+  );
 
 drop policy if exists "Workspace scoped integration_configs" on public.integration_configs;
 create policy "Workspace scoped integration_configs" on public.integration_configs

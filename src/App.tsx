@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { apiRequest, setAuthToken } from './api';
+import { apiRequest, setAuthToken, setUnauthorizedHandler } from './api';
 import { AuthGate } from './components/AuthGate';
 import { SidebarLayout } from './components/SidebarLayout';
 import { AccountsPage } from './pages/AccountsPage';
@@ -14,6 +14,7 @@ import type { AuthStatusResponse, PageId, UserProfile } from './types';
 export default function App() {
   const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
   const [profile, setProfile] = useState<UserProfile | null>(null);
+  const [sessionNotice, setSessionNotice] = useState<string | null>(null);
   const [activePage, setActivePage] = useState<PageId>('dashboard');
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     if (typeof window !== 'undefined') {
@@ -39,16 +40,30 @@ export default function App() {
     }
   }, [theme]);
 
+  useEffect(() => {
+    setUnauthorizedHandler((msg) => {
+      setAuthToken(null);
+      setProfile(null);
+      setSessionNotice(msg || 'Sesi Super Admin telah berakhir. Silakan masuk kembali.');
+    });
+    return () => setUnauthorizedHandler(null);
+  }, []);
+
   const loadAuthStatus = async () => {
     try {
       const status = await apiRequest<AuthStatusResponse>('/api/auth/status');
+      if (status.token) {
+        setAuthToken(status.token);
+      }
       setAuthStatus(status);
-      setProfile(status.profile);
+      setProfile(status.authenticated ? status.profile : null);
     } catch {
       setAuthStatus({
-        initialized: false,
+        initialized: true,
         authenticated: false,
         profile: null,
+        authMode: 'supabase',
+        publicRegistrationEnabled: false,
         baseUrl: window.location.origin,
         previewOrigin: window.location.origin,
         productionUrl: null,
@@ -57,7 +72,6 @@ export default function App() {
           r2Configured: false,
           encryptionKeyConfigured: false,
           cronSecretConfigured: false,
-          adminPasscodeConfigured: false,
           missingMandatoryVars: [],
         },
       });
@@ -78,6 +92,18 @@ export default function App() {
       .catch(() => undefined);
   }, [profile]);
 
+  const handleLogout = async () => {
+    try {
+      await apiRequest('/api/auth/logout', { method: 'POST' });
+    } catch {
+      // Clear local session state even if network request fails
+    }
+    setAuthToken(null);
+    setProfile(null);
+    setSessionNotice(null);
+    setAuthStatus((prev) => (prev ? { ...prev, authenticated: false, profile: null } : prev));
+  };
+
   if (!authStatus) {
     return (
       <div className="min-h-screen bg-zinc-50 dark:bg-zinc-950 text-zinc-500 flex items-center justify-center text-sm">
@@ -90,10 +116,12 @@ export default function App() {
     return (
       <AuthGate
         initialized={authStatus.initialized}
+        sessionNotice={sessionNotice}
         infra={authStatus.infra}
         theme={theme}
         onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
         onAuthenticated={(p) => {
+          setSessionNotice(null);
           setProfile(p);
           setAuthStatus((prev) => (prev ? { ...prev, initialized: true, authenticated: true, profile: p } : prev));
         }}
@@ -109,10 +137,7 @@ export default function App() {
       appName={appName}
       theme={theme}
       onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
-      onLogout={() => {
-        setAuthToken(null);
-        setProfile(null);
-      }}
+      onLogout={() => void handleLogout()}
     >
       {activePage === 'dashboard' && <DashboardPage onNavigate={setActivePage} timezone={timezone} />}
       {activePage === 'upload' && <UploadPage onNavigate={setActivePage} timezone={timezone} />}

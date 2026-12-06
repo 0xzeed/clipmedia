@@ -7,12 +7,17 @@ import { z } from 'zod';
 import { db, ensureDefaultIntegrationRows, getTrustedProductionUrl, IS_SERVERLESS, newId, nowIso, PLATFORMS } from '../db.ts';
 import type { PlatformType } from '../db.ts';
 import {
+  buildAuthCookieHeader,
+  decryptSecret,
   encryptSecret,
-  hashPassword,
   maskSecret,
+  parseCookies,
+  SB_REFRESH_COOKIE_NAME,
+  SESSION_COOKIE_NAME,
+  SESSION_TTL_SECONDS,
   sha256Hex,
   signSessionToken,
-  verifyPassword,
+  timingSafeStringMatch,
   verifySessionToken,
 } from '../crypto.ts';
 import type { SessionPayload } from '../crypto.ts';
@@ -50,8 +55,9 @@ import {
   checkSupabaseSyncParity,
   deleteRemoteRecordSafe,
   flushPendingSync,
-  registerAdminInSupabaseAuth,
+  hydrateFromSupabase,
   syncAfterWrite,
+  syncProfilesAndWorkspacesFromSupabase,
   syncWorkspaceToSupabase,
 } from '../sync.ts';
 import {
@@ -68,6 +74,19 @@ interface AuthedRequest extends Request {
   session?: SessionPayload;
 }
 
+interface ProfileRecord {
+  id: string;
+  workspace_id: string;
+  full_name: string;
+  email: string;
+  password_hash: string;
+  role: string;
+  is_super_admin: number;
+  archived_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
 function safeInlineJson(value: unknown): string {
   return JSON.stringify(value)
     .replace(/</g, '\\u003c')
@@ -77,32 +96,323 @@ function safeInlineJson(value: unknown): string {
     .replace(/\u2029/g, '\\u2029');
 }
 
-function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
-  const authHeader = req.headers.authorization || '';
-  if (!authHeader.startsWith('Bearer ')) {
-    res.status(401).json({ error: 'Sesi login diperlukan.' });
-    return;
-  }
-  const token = authHeader.slice(7).trim();
-  const session = verifySessionToken(token);
-  if (!session) {
-    res.status(401).json({ error: 'Sesi telah kedaluwarsa atau tidak valid.' });
-    return;
-  }
-  const existingProfile = db
-    .prepare(`SELECT id, workspace_id FROM profiles WHERE id = ?`)
-    .get(session.userId) as { id: string; workspace_id: string } | undefined;
-  if (!existingProfile || existingProfile.workspace_id !== session.workspaceId) {
-    res.status(401).json({ error: 'Profil sesi tidak ditemukan atau telah diperbarui.' });
-    return;
-  }
-  req.session = session;
-  next();
+function isHttpsRequest(req: Request): boolean {
+  if (IS_SERVERLESS) return true;
+  const proto = (req.headers['x-forwarded-proto'] as string | undefined)?.split(',')[0]?.trim().toLowerCase();
+  return req.secure || proto === 'https';
 }
 
-function getProfileCount(): number {
-  const row = db.prepare(`SELECT COUNT(*) AS cnt FROM profiles`).get() as { cnt: number };
+function setSessionCookies(
+  req: Request,
+  res: Response,
+  sessionToken: string,
+  supabaseRefreshToken?: string | null
+): void {
+  const isHttps = isHttpsRequest(req);
+  const cookies: string[] = [
+    buildAuthCookieHeader(SESSION_COOKIE_NAME, sessionToken, {
+      maxAgeSeconds: SESSION_TTL_SECONDS,
+      isHttps,
+    }),
+  ];
+  if (supabaseRefreshToken) {
+    try {
+      const encryptedRefresh = encryptSecret(supabaseRefreshToken);
+      cookies.push(
+        buildAuthCookieHeader(SB_REFRESH_COOKIE_NAME, encryptedRefresh, {
+          maxAgeSeconds: 60 * 60 * 24 * 30, // 30 days
+          isHttps,
+        })
+      );
+    } catch {
+      // Non-blocking if encryption fails
+    }
+  }
+  res.setHeader('Set-Cookie', cookies);
+}
+
+function clearSessionCookies(req: Request, res: Response): void {
+  const isHttps = isHttpsRequest(req);
+  res.setHeader('Set-Cookie', [
+    buildAuthCookieHeader(SESSION_COOKIE_NAME, '', { maxAgeSeconds: 0, isHttps }),
+    buildAuthCookieHeader(SB_REFRESH_COOKIE_NAME, '', { maxAgeSeconds: 0, isHttps }),
+  ]);
+}
+
+function verifyCsrfForCookieMutation(req: Request): boolean {
+  const method = req.method.toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return true;
+  if (req.headers['x-requested-with'] === 'ClipMedia') return true;
+  const origin = req.headers.origin;
+  if (!origin) return false;
+  try {
+    const originHost = new URL(origin).host.toLowerCase();
+    const expectedHost = (
+      (req.headers['x-forwarded-host'] as string | undefined)?.split(',')[0]?.trim() ||
+      req.get('host') ||
+      ''
+    ).toLowerCase();
+    return Boolean(expectedHost && originHost === expectedHost);
+  } catch {
+    return false;
+  }
+}
+
+function getCanonicalSuperAdmin(): ProfileRecord | null {
+  const explicitSuper = db
+    .prepare(
+      `SELECT p.id, p.workspace_id, p.full_name, p.email, p.password_hash, p.role, p.is_super_admin, p.archived_at, p.created_at, p.updated_at
+       FROM profiles p
+       INNER JOIN workspaces w ON w.id = p.workspace_id
+       WHERE p.archived_at IS NULL
+         AND w.archived_at IS NULL
+         AND (p.role = 'super_admin' OR p.is_super_admin = 1)
+       ORDER BY w.is_primary DESC, p.created_at ASC
+       LIMIT 1`
+    )
+    .get() as ProfileRecord | undefined;
+  return explicitSuper ?? null;
+}
+
+function isAuthorizedSuperAdminProfile(profile: ProfileRecord | null | undefined): profile is ProfileRecord {
+  if (!profile) return false;
+  if (profile.archived_at) return false;
+  if (profile.role !== 'super_admin' && !profile.is_super_admin) return false;
+  if (!profile.workspace_id) return false;
+
+  const activeWorkspace = db
+    .prepare(`SELECT id FROM workspaces WHERE id = ? AND archived_at IS NULL LIMIT 1`)
+    .get(profile.workspace_id) as { id: string } | undefined;
+  if (!activeWorkspace) return false;
+
+  const canonical = getCanonicalSuperAdmin();
+  if (!canonical) return false;
+  return canonical.id === profile.id;
+}
+
+function getActiveSuperAdminCount(): number {
+  const row = db
+    .prepare(
+      `SELECT COUNT(*) AS cnt
+       FROM profiles p
+       INNER JOIN workspaces w ON w.id = p.workspace_id
+       WHERE p.archived_at IS NULL
+         AND w.archived_at IS NULL
+         AND (p.role = 'super_admin' OR p.is_super_admin = 1)`
+    )
+    .get() as { cnt: number };
   return row.cnt;
+}
+
+function toPublicProfile(p: ProfileRecord) {
+  return {
+    id: p.id,
+    workspace_id: p.workspace_id,
+    full_name: p.full_name,
+    email: p.email,
+    role: 'super_admin',
+    created_at: p.created_at,
+  };
+}
+
+function ensureAppSettingsRow(workspaceId: string): Record<string, unknown> {
+  let settings = db
+    .prepare(`SELECT * FROM app_settings WHERE workspace_id = ?`)
+    .get(workspaceId) as Record<string, unknown> | undefined;
+  if (!settings) {
+    const ts = nowIso();
+    db.prepare(
+      `INSERT OR IGNORE INTO app_settings (workspace_id, app_name, timezone, public_registration_enabled, updated_at)
+       VALUES (?, 'ClipMedia', 'Asia/Jakarta', 0, ?)`
+    ).run(workspaceId, ts);
+    settings = db
+      .prepare(`SELECT * FROM app_settings WHERE workspace_id = ?`)
+      .get(workspaceId) as Record<string, unknown> | undefined;
+  }
+  return (
+    settings || {
+      workspace_id: workspaceId,
+      app_name: 'ClipMedia',
+      production_url: null,
+      timezone: 'Asia/Jakarta',
+      default_publish_interval_minutes: 30,
+      default_account_group_id: null,
+      default_max_retries: 3,
+      retry_backoff_seconds: 60,
+      default_retention_hours: 168,
+      failed_retention_hours: 168,
+      auto_cleanup_enabled: 1,
+      theme_mode: 'dark',
+      public_registration_enabled: 0,
+      updated_at: nowIso(),
+    }
+  );
+}
+
+async function resolveSessionFromRequest(
+  req: Request,
+  res: Response
+): Promise<{
+  session: SessionPayload | null;
+  profile: ProfileRecord | null;
+  refreshedToken: string | null;
+  usedCookie: boolean;
+  errorStatus?: number;
+  errorMessage?: string;
+}> {
+  const authHeader = req.headers.authorization || '';
+  const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const cookies = parseCookies(req.headers.cookie);
+  const cookieToken = cookies[SESSION_COOKIE_NAME] || '';
+
+  const rawToken = bearerToken || cookieToken;
+  const usedCookie = !bearerToken && Boolean(cookieToken);
+
+  let session = rawToken ? verifySessionToken(rawToken) : null;
+  let refreshedToken: string | null = null;
+
+  // Attempt seamless Supabase Auth refresh using encrypted HttpOnly refresh cookie if session cookie expired
+  if (!session && cookies[SB_REFRESH_COOKIE_NAME]) {
+    const supabaseAnon = createSupabaseAnonClient();
+    if (supabaseAnon) {
+      try {
+        const refreshToken = decryptSecret(cookies[SB_REFRESH_COOKIE_NAME]);
+        const { data, error } = await supabaseAnon.auth.refreshSession({ refresh_token: refreshToken });
+        if (!error && data.user && data.session) {
+          let profile = db
+            .prepare(
+              `SELECT id, workspace_id, full_name, email, password_hash, role, is_super_admin, archived_at, created_at, updated_at
+               FROM profiles WHERE id = ? OR LOWER(email) = ? LIMIT 1`
+            )
+            .get(data.user.id, (data.user.email || '').toLowerCase()) as ProfileRecord | undefined;
+
+          if (!profile || !profile.workspace_id) {
+            await syncProfilesAndWorkspacesFromSupabase();
+            profile = db
+              .prepare(
+                `SELECT id, workspace_id, full_name, email, password_hash, role, is_super_admin, archived_at, created_at, updated_at
+                 FROM profiles WHERE id = ? OR LOWER(email) = ? LIMIT 1`
+              )
+              .get(data.user.id, (data.user.email || '').toLowerCase()) as ProfileRecord | undefined;
+          }
+
+          if (isAuthorizedSuperAdminProfile(profile)) {
+            const newToken = signSessionToken({
+              userId: profile.id,
+              workspaceId: profile.workspace_id,
+              email: profile.email,
+              role: 'super_admin',
+              authProvider: 'supabase',
+            });
+            setSessionCookies(req, res, newToken, data.session.refresh_token);
+            session = verifySessionToken(newToken);
+            refreshedToken = newToken;
+            return { session, profile, refreshedToken, usedCookie: true };
+          }
+        }
+      } catch {
+        // Invalid or stale refresh token; caller remains unauthenticated
+      }
+    }
+  }
+
+  if (!session) {
+    return {
+      session: null,
+      profile: null,
+      refreshedToken: null,
+      usedCookie,
+      errorStatus: 401,
+      errorMessage: rawToken ? 'Sesi telah kedaluwarsa atau tidak valid. Silakan masuk kembali.' : 'Sesi login Super Admin diperlukan.',
+    };
+  }
+
+  let profile = db
+    .prepare(
+      `SELECT id, workspace_id, full_name, email, password_hash, role, is_super_admin, archived_at, created_at, updated_at
+       FROM profiles WHERE id = ?`
+    )
+    .get(session.userId) as ProfileRecord | undefined;
+
+  // On cold/multi-instance Vercel containers, refresh authoritative profiles & workspaces from Supabase on miss
+  if (!profile || profile.workspace_id !== session.workspaceId) {
+    await syncProfilesAndWorkspacesFromSupabase();
+    profile = db
+      .prepare(
+        `SELECT id, workspace_id, full_name, email, password_hash, role, is_super_admin, archived_at, created_at, updated_at
+         FROM profiles WHERE id = ?`
+      )
+      .get(session.userId) as ProfileRecord | undefined;
+
+    if (!profile && session.email) {
+      profile = db
+        .prepare(
+          `SELECT id, workspace_id, full_name, email, password_hash, role, is_super_admin, archived_at, created_at, updated_at
+           FROM profiles WHERE LOWER(email) = ? AND archived_at IS NULL LIMIT 1`
+        )
+        .get(session.email.toLowerCase()) as ProfileRecord | undefined;
+    }
+  }
+
+  if (!profile) {
+    return {
+      session: null,
+      profile: null,
+      refreshedToken: null,
+      usedCookie,
+      errorStatus: 401,
+      errorMessage: 'Sesi Super Admin tidak ditemukan. Silakan masuk kembali.',
+    };
+  }
+
+  if (!isAuthorizedSuperAdminProfile(profile)) {
+    return {
+      session: null,
+      profile: null,
+      refreshedToken: null,
+      usedCookie,
+      errorStatus: 403,
+      errorMessage: 'Akses ditolak. Dasbor ClipMedia hanya dapat diakses oleh Super Admin.',
+    };
+  }
+
+  // Smoothly reconcile workspace_id/userId if consolidated via migration without breaking active Super Admin session
+  if (session.workspaceId !== profile.workspace_id || session.userId !== profile.id) {
+    const reconciledToken = signSessionToken({
+      userId: profile.id,
+      workspaceId: profile.workspace_id,
+      email: profile.email,
+      role: 'super_admin',
+      authProvider: session.authProvider || 'supabase',
+    });
+    setSessionCookies(req, res, reconciledToken);
+    session = verifySessionToken(reconciledToken)!;
+    refreshedToken = reconciledToken;
+  }
+
+  return { session, profile, refreshedToken, usedCookie };
+}
+
+async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const resolved = await resolveSessionFromRequest(req, res);
+    if (!resolved.session || !resolved.profile) {
+      res.status(resolved.errorStatus || 401).json({
+        error: resolved.errorMessage || 'Sesi login Super Admin diperlukan.',
+      });
+      return;
+    }
+    if (resolved.usedCookie && !verifyCsrfForCookieMutation(req)) {
+      res.status(403).json({ error: 'Validasi keamanan permintaan gagal.' });
+      return;
+    }
+    req.session = resolved.session;
+    next();
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Gagal memverifikasi sesi Super Admin.',
+    });
+  }
 }
 
 function createSignedLocalPreviewQuery(mediaAssetId: string, ttlSeconds = 3600): string {
@@ -154,30 +464,33 @@ export function createAppRouter(): express.Router {
   const router = express.Router();
 
   // =========================================================================
-  // AUTH & BOOTSTRAP SETUP
+  // SINGLE-OWNER SUPER ADMIN AUTH (SUPABASE AUTH + DATABASE AUTHORIZATION)
   // =========================================================================
-  router.get('/auth/status', (req, res) => {
-    const profileCount = getProfileCount();
+  router.get('/auth/status', async (req, res) => {
     const infra = getInfraStatus();
-    const authHeader = req.headers.authorization || '';
-    const session = authHeader.startsWith('Bearer ')
-      ? verifySessionToken(authHeader.slice(7).trim())
-      : null;
 
-    let profile: unknown = null;
-    if (session) {
-      profile = db
-        .prepare(`SELECT id, workspace_id, full_name, email, role, created_at FROM profiles WHERE id = ?`)
-        .get(session.userId);
+    // Strictly read-only sync from Supabase when local mirror is empty or running serverless.
+    // NEVER creates any user, profile, or workspace on page load or refresh.
+    if (infra.supabaseConfigured && (IS_SERVERLESS || getActiveSuperAdminCount() === 0)) {
+      await syncProfilesAndWorkspacesFromSupabase();
     }
 
+    const canonical = getCanonicalSuperAdmin();
+    const initialized = Boolean(canonical);
+    const resolved = await resolveSessionFromRequest(req, res);
+    const authenticated = Boolean(resolved.session && resolved.profile);
+    const publicProfile = authenticated && resolved.profile ? toPublicProfile(resolved.profile) : null;
+
     const previewOrigin = getPreviewOrigin(req);
-    const productionUrl = getTrustedProductionUrl(session?.workspaceId);
+    const productionUrl = getTrustedProductionUrl(resolved.session?.workspaceId);
 
     res.json({
-      initialized: profileCount > 0,
-      authenticated: Boolean(session && profile),
-      profile,
+      initialized,
+      authenticated,
+      profile: publicProfile,
+      token: authenticated ? resolved.refreshedToken : null,
+      authMode: 'supabase',
+      publicRegistrationEnabled: false,
       infra,
       baseUrl: previewOrigin,
       previewOrigin,
@@ -185,194 +498,114 @@ export function createAppRouter(): express.Router {
     });
   });
 
-  const setupSchema = z.object({
-    fullName: z.string().min(2).max(100),
-    email: z.string().email().max(160),
-    password: z.string().min(8).max(128),
-    workspaceName: z.string().min(2).max(100).optional().default('ClipMedia Studio'),
-  });
-
-  router.post('/auth/setup', async (req, res) => {
-    if (getProfileCount() > 0) {
-      res.status(403).json({
-        error: 'Akun admin utama sudah dibuat. Pendaftaran publik dinonaktifkan.',
-      });
-      return;
-    }
-
-    const parsed = setupSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: 'Data pengaturan awal tidak valid.', details: parsed.error.flatten() });
-      return;
-    }
-
-    const { fullName, email, password, workspaceName } = parsed.data;
-    const normalizedEmail = email.toLowerCase();
-    const ts = nowIso();
-    const workspaceId = newId();
-    const initialUserId = newId();
-
-    const authSync = await registerAdminInSupabaseAuth(
-      { id: initialUserId, email: normalizedEmail, full_name: fullName, role: 'admin' },
-      password
-    );
-    const userId = authSync.ok ? authSync.userId : initialUserId;
-    const slug = `${workspaceName.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 30)}-${workspaceId.slice(0, 6)}`;
-
-    db.prepare(
-      `INSERT INTO workspaces (id, name, slug, owner_id, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?)`
-    ).run(workspaceId, workspaceName, slug, userId, ts, ts);
-
-    db.prepare(
-      `INSERT INTO profiles (id, workspace_id, full_name, email, password_hash, role, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, 'admin', ?, ?)`
-    ).run(userId, workspaceId, fullName, normalizedEmail, hashPassword(password), ts, ts);
-
-    db.prepare(
-      `INSERT INTO app_settings (workspace_id, app_name, timezone, updated_at)
-       VALUES (?, 'ClipMedia', 'Asia/Jakarta', ?)`
-    ).run(workspaceId, ts);
-
-    ensureDefaultIntegrationRows(workspaceId);
-    if (IS_SERVERLESS) {
-      await syncWorkspaceToSupabase(workspaceId).catch(() => undefined);
-    } else {
-      void syncWorkspaceToSupabase(workspaceId);
-    }
-
-    const token = signSessionToken({
-      userId,
-      workspaceId,
-      email: normalizedEmail,
-      role: 'admin',
-    });
-
-    res.status(201).json({
-      token,
-      profile: {
-        id: userId,
-        workspace_id: workspaceId,
-        full_name: fullName,
-        email: normalizedEmail,
-        role: 'admin',
-      },
+  // Public registration and automated setup endpoints are permanently disabled.
+  // Super Admin accounts are created manually in Supabase Auth and authorized via SQL.
+  router.post(['/auth/setup', '/auth/register'], (_req, res) => {
+    res.status(403).json({
+      error:
+        'Pendaftaran publik dan pembuatan akun otomatis dinonaktifkan secara permanen. Buat akun Super Admin melalui Supabase Authentication dan tetapkan role melalui skrip SQL.',
     });
   });
 
   const loginSchema = z.object({
-    email: z.preprocess(
-      (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v),
-      z.string().email().optional()
-    ),
-    password: z.string().min(1),
+    email: z.string().email().max(160),
+    password: z.string().min(1).max(256),
   });
 
   router.post('/auth/login', async (req, res) => {
     const parsed = loginSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Email atau kata sandi wajib diisi.' });
+      res.status(400).json({ error: 'Email dan kata sandi Super Admin wajib diisi.' });
       return;
     }
 
-    const envPasscode = process.env.ADMIN_PASSCODE?.trim();
-    const { email, password } = parsed.data;
-
-    // 1. Server-only ADMIN_PASSCODE check (isolated from Supabase Auth; never sent to Supabase)
-    if (envPasscode) {
-      const providedBuf = Buffer.from(sha256Hex(password), 'hex');
-      const expectedBuf = Buffer.from(sha256Hex(envPasscode), 'hex');
-      if (crypto.timingSafeEqual(providedBuf, expectedBuf)) {
-        const adminProfile = email
-          ? (db
-              .prepare(
-                `SELECT id, workspace_id, full_name, email, role FROM profiles WHERE LOWER(email) = ? AND role = 'admin' LIMIT 1`
-              )
-              .get(email.toLowerCase()) as
-              | { id: string; workspace_id: string; full_name: string; email: string; role: string }
-              | undefined)
-          : (db
-              .prepare(
-                `SELECT id, workspace_id, full_name, email, role FROM profiles WHERE role = 'admin' ORDER BY created_at ASC LIMIT 1`
-              )
-              .get() as
-              | { id: string; workspace_id: string; full_name: string; email: string; role: string }
-              | undefined);
-
-        if (!adminProfile) {
-          res.status(email ? 401 : 409).json({
-            error: email
-              ? 'Email admin tersebut tidak ditemukan pada workspace.'
-              : 'Akun administrator awal belum dibuat. Lengkapi pengaturan awal terlebih dahulu.',
-          });
-          return;
-        }
-
-        const token = signSessionToken({
-          userId: adminProfile.id,
-          workspaceId: adminProfile.workspace_id,
-          email: adminProfile.email,
-          role: adminProfile.role,
-        });
-        res.json({ token, profile: adminProfile });
-        return;
-      }
-    }
-
-    if (!email) {
-      res.status(401).json({ error: 'Email wajib diisi kecuali masuk menggunakan ADMIN_PASSCODE.' });
+    const infra = getInfraStatus();
+    if (!infra.supabaseConfigured) {
+      res.status(503).json({
+        error:
+          'Supabase Auth belum dikonfigurasi pada server. Pastikan NEXT_PUBLIC_SUPABASE_URL, NEXT_PUBLIC_SUPABASE_ANON_KEY, dan SUPABASE_SERVICE_ROLE_KEY sudah terpasang.',
+      });
       return;
     }
 
-    const normalizedEmail = email.toLowerCase();
-    const user = db
-      .prepare(`SELECT * FROM profiles WHERE LOWER(email) = ?`)
-      .get(normalizedEmail) as
-      | { id: string; workspace_id: string; full_name: string; email: string; password_hash: string; role: string }
-      | undefined;
-
-    let authenticated = Boolean(user && user.password_hash && verifyPassword(password, user.password_hash));
-
-    // 2. Fallback verification via Supabase Auth when configured & user exists in Supabase Auth
-    if (!authenticated) {
-      try {
-        const supabaseAnon = createSupabaseAnonClient();
-        if (supabaseAnon) {
-          const { data: sbAuth, error: sbErr } = await supabaseAnon.auth.signInWithPassword({
-            email: normalizedEmail,
-            password,
-          });
-          if (!sbErr && sbAuth.user && user) {
-            authenticated = true;
-          }
-        }
-      } catch {
-        // Ignore remote Supabase Auth fallback errors when local auth already failed
-      }
-    }
-
-    if (!authenticated || !user) {
-      res.status(401).json({ error: 'Email atau kata sandi salah.' });
+    const supabaseAnon = createSupabaseAnonClient();
+    if (!supabaseAnon) {
+      res.status(503).json({ error: 'Layanan Supabase Auth belum siap.' });
       return;
     }
+
+    const normalizedEmail = parsed.data.email.trim().toLowerCase();
+    const { password } = parsed.data;
+
+    // 1. Authenticate credentials directly against Supabase Auth
+    const { data: sbAuth, error: sbErr } = await supabaseAnon.auth.signInWithPassword({
+      email: normalizedEmail,
+      password,
+    });
+
+    if (sbErr || !sbAuth.user || !sbAuth.session) {
+      res.status(401).json({ error: 'Email atau kata sandi Super Admin salah.' });
+      return;
+    }
+
+    // 2. Refresh authoritative profiles & workspaces from Supabase (strictly read-only; never creates accounts)
+    const syncCheck = await syncProfilesAndWorkspacesFromSupabase();
+    if (syncCheck.checked && !syncCheck.ok) {
+      res.status(503).json({
+        error: 'Gagal memverifikasi otorisasi Super Admin di database Supabase. Coba lagi sebentar lagi.',
+      });
+      return;
+    }
+
+    // 3. Enforce database-based Super Admin authorization tied to the authenticated Supabase Auth user ID
+    const profile = db
+      .prepare(
+        `SELECT id, workspace_id, full_name, email, password_hash, role, is_super_admin, archived_at, created_at, updated_at
+         FROM profiles WHERE id = ? LIMIT 1`
+      )
+      .get(sbAuth.user.id) as ProfileRecord | undefined;
+
+    if (!isAuthorizedSuperAdminProfile(profile)) {
+      res.status(403).json({
+        error:
+          'Akses ditolak. Akun Supabase Auth ini belum ditetapkan sebagai Super Admin aktif di database.',
+      });
+      return;
+    }
+
+    // 4. Hydrate full workspace mirror on this serverless container if needed
+    const localIntegrations = db
+      .prepare(`SELECT COUNT(*) AS cnt FROM integration_configs WHERE workspace_id = ?`)
+      .get(profile.workspace_id) as { cnt: number };
+    if (localIntegrations.cnt === 0) {
+      await hydrateFromSupabase().catch(() => undefined);
+    }
+
+    ensureAppSettingsRow(profile.workspace_id);
 
     const token = signSessionToken({
-      userId: user.id,
-      workspaceId: user.workspace_id,
-      email: user.email,
-      role: user.role,
+      userId: profile.id,
+      workspaceId: profile.workspace_id,
+      email: profile.email,
+      role: 'super_admin',
+      authProvider: 'supabase',
     });
+
+    setSessionCookies(req, res, token, sbAuth.session.refresh_token);
 
     res.json({
       token,
-      profile: {
-        id: user.id,
-        workspace_id: user.workspace_id,
-        full_name: user.full_name,
-        email: user.email,
-        role: user.role,
-      },
+      profile: toPublicProfile(profile),
     });
+  });
+
+  router.post('/auth/logout', (req, res) => {
+    if (req.headers.cookie && !verifyCsrfForCookieMutation(req)) {
+      res.status(403).json({ error: 'Validasi keamanan permintaan gagal.' });
+      return;
+    }
+    clearSessionCookies(req, res);
+    res.json({ ok: true });
   });
 
   // =========================================================================
@@ -426,6 +659,7 @@ export function createAppRouter(): express.Router {
 
   // =========================================================================
   // CRON WORKER ENDPOINT (SUPPORTS GET FOR VERCEL CRON & POST FOR MANUAL/PG_CRON)
+  // Runs completely independently of browser sessions
   // =========================================================================
   router.all('/cron/process-queue', async (req, res) => {
     if (req.method !== 'GET' && req.method !== 'POST') {
@@ -437,17 +671,25 @@ export function createAppRouter(): express.Router {
     const authHeader = req.headers.authorization || '';
     const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
 
-    const isCronValid =
-      Boolean(cronSecret && bearer) &&
-      crypto.timingSafeEqual(
-        Buffer.from(sha256Hex(bearer), 'hex'),
-        Buffer.from(sha256Hex(cronSecret!), 'hex')
+    const isCronValid = Boolean(cronSecret && bearer && timingSafeStringMatch(bearer, cronSecret));
+    let isSuperAdminSession = false;
+    if (!isCronValid) {
+      const resolved = await resolveSessionFromRequest(req, res);
+      isSuperAdminSession = Boolean(
+        resolved.session &&
+          resolved.profile &&
+          (!resolved.usedCookie || verifyCsrfForCookieMutation(req))
       );
-    const isAdminSession = Boolean(bearer && verifySessionToken(bearer));
+    }
 
-    if (!isCronValid && !isAdminSession) {
-      res.status(401).json({ error: 'Token cron atau sesi admin tidak valid.' });
+    if (!isCronValid && !isSuperAdminSession) {
+      res.status(401).json({ error: 'Token cron atau sesi Super Admin tidak valid.' });
       return;
+    }
+
+    // Always pull latest scheduled jobs, OAuth tokens, and Telegram configs on serverless workers
+    if (IS_SERVERLESS) {
+      await hydrateFromSupabase().catch(() => undefined);
     }
 
     const summary = await processPendingQueue('cron-worker', IS_SERVERLESS ? 5 : 10);
@@ -2391,13 +2633,17 @@ export function createAppRouter(): express.Router {
   // =========================================================================
   router.get('/settings', (req: AuthedRequest, res) => {
     const wsId = req.session!.workspaceId;
-    const settings = db.prepare(`SELECT * FROM app_settings WHERE workspace_id = ?`).get(wsId);
+    const settings = ensureAppSettingsRow(wsId);
     const templates = db
       .prepare(`SELECT * FROM caption_templates WHERE workspace_id = ? ORDER BY created_at DESC`)
       .all(wsId);
-    const profile = db
-      .prepare(`SELECT id, full_name, email, role, created_at FROM profiles WHERE id = ?`)
-      .get(req.session!.userId);
+    const profileRow = db
+      .prepare(
+        `SELECT id, workspace_id, full_name, email, password_hash, role, is_super_admin, archived_at, created_at, updated_at
+         FROM profiles WHERE id = ?`
+      )
+      .get(req.session!.userId) as ProfileRecord | undefined;
+    const profile = profileRow ? toPublicProfile(profileRow) : null;
 
     const previewOrigin = getPreviewOrigin(req);
     const effectiveProductionUrl = getTrustedProductionUrl(wsId);
@@ -2450,9 +2696,12 @@ export function createAppRouter(): express.Router {
     const infra = getInfraStatus();
 
     const adminCount = (
-      db.prepare(`SELECT COUNT(*) AS cnt FROM profiles WHERE workspace_id = ? AND role = 'admin'`).get(wsId) as {
-        cnt: number;
-      }
+      db
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM profiles
+           WHERE workspace_id = ? AND archived_at IS NULL AND role IN ('super_admin', 'admin')`
+        )
+        .get(wsId) as { cnt: number }
     ).cnt;
 
     const supabaseAuthUserCount = supabase.authService.adminApiReady
@@ -2510,12 +2759,12 @@ export function createAppRouter(): express.Router {
       },
       apiKeyReadiness,
       auth: {
-        adminPasscodeConfigured: infra.adminPasscodeConfigured,
+        superAdminConfigured: Boolean(getCanonicalSuperAdmin()),
         localAdminProfiles: adminCount,
         supabaseAuthReady: supabase.authService.ok,
         supabaseAuthUsers: supabaseAuthUserCount,
         conflictFree: true,
-        note: 'ADMIN_PASSCODE diverifikasi terpisah di server untuk sesi admin; secret key Supabase hanya dipakai di server lewat header apikey.',
+        note: 'Autentikasi menggunakan Supabase Auth dengan otorisasi Super Admin berbasis database (tabel profiles & RLS). Secret key Supabase hanya dipakai di server.',
       },
       r2CorsPolicy: buildR2CorsPolicy(corsOrigins),
     });

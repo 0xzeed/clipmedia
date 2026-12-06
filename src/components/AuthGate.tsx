@@ -1,10 +1,11 @@
 import { useState } from 'react';
-import { Lock, Moon, Play, ShieldCheck, Sun, AlertTriangle } from 'lucide-react';
+import { Lock, Moon, Play, Sun, AlertTriangle, Info } from 'lucide-react';
 import { apiRequest, setAuthToken } from '../api';
 import type { InfraStatus, UserProfile } from '../types';
 
 interface AuthGateProps {
   initialized: boolean;
+  sessionNotice?: string | null;
   infra: InfraStatus;
   theme: 'light' | 'dark';
   onToggleTheme: () => void;
@@ -13,13 +14,12 @@ interface AuthGateProps {
 
 export function AuthGate({
   initialized,
+  sessionNotice,
   infra,
   theme,
   onToggleTheme,
   onAuthenticated,
 }: AuthGateProps) {
-  const [fullName, setFullName] = useState('');
-  const [workspaceName, setWorkspaceName] = useState('ClipMedia Studio');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
@@ -31,21 +31,12 @@ export function AuthGate({
     setError(null);
     setLoading(true);
     try {
-      if (!initialized) {
-        const res = await apiRequest<{ token: string; profile: UserProfile }>('/api/auth/setup', {
-          method: 'POST',
-          body: JSON.stringify({ fullName, email, password, workspaceName }),
-        });
-        setAuthToken(res.token);
-        onAuthenticated(res.profile);
-      } else {
-        const res = await apiRequest<{ token: string; profile: UserProfile }>('/api/auth/login', {
-          method: 'POST',
-          body: JSON.stringify({ email, password }),
-        });
-        setAuthToken(res.token);
-        onAuthenticated(res.profile);
-      }
+      const res = await apiRequest<{ token: string; profile: UserProfile }>('/api/auth/login', {
+        method: 'POST',
+        body: JSON.stringify({ email, password }),
+      });
+      setAuthToken(res.token);
+      onAuthenticated(res.profile);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Autentikasi gagal.');
     } finally {
@@ -84,100 +75,79 @@ export function AuthGate({
           <div className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl p-6 space-y-5">
             <div className="space-y-1.5">
               <div className="flex items-center gap-2 text-xs font-medium text-amber-700 dark:text-yellow-400">
-                {initialized ? <Lock className="w-3.5 h-3.5" /> : <ShieldCheck className="w-3.5 h-3.5" />}
-                <span>{initialized ? 'Akses Pribadi Terlindungi' : 'Pengaturan Awal Administrator'}</span>
+                <Lock className="w-3.5 h-3.5" />
+                <span>Akses Pribadi Super Admin</span>
               </div>
-              <h1 className="text-xl font-bold tracking-tight text-balance">
-                {initialized ? 'Masuk ke ClipMedia' : 'Klaim Ruang Kerja ClipMedia'}
-              </h1>
+              <h1 className="text-xl font-bold tracking-tight text-balance">Masuk ke ClipMedia</h1>
               <p className="text-sm text-zinc-600 dark:text-zinc-400">
-                {initialized
-                  ? 'Masukkan kredensial administrator Anda. Pendaftaran publik dinonaktifkan.'
-                  : 'Buat akun administrator pertama untuk mengunci workspace pribadi Anda. Kredensial sosial media dapat dikonfigurasi nanti.'}
+                Masuk menggunakan akun Super Admin Supabase Auth yang telah diberi akses di database. Pendaftaran publik dan pembuatan akun otomatis dinonaktifkan secara permanen.
               </p>
             </div>
 
-            {error && (
+            {infra.supabaseConfigured && !initialized && (
+              <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900 text-xs text-amber-800 dark:text-amber-200 flex items-start gap-2">
+                <Info className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>
+                  Belum ada profil Super Admin aktif yang terdeteksi di database. Buat akun di Supabase Authentication lalu jalankan skrip SQL penetapan Super Admin terlebih dahulu.
+                </span>
+              </div>
+            )}
+
+            {!infra.supabaseConfigured && (
+              <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900 text-xs text-amber-800 dark:text-amber-200 flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>
+                  Supabase belum dikonfigurasi pada environment server. Pasang{' '}
+                  <code className="font-mono">NEXT_PUBLIC_SUPABASE_URL</code>,{' '}
+                  <code className="font-mono">NEXT_PUBLIC_SUPABASE_ANON_KEY</code>, dan{' '}
+                  <code className="font-mono">SUPABASE_SERVICE_ROLE_KEY</code> untuk mengaktifkan login Super Admin.
+                </span>
+              </div>
+            )}
+
+            {(error || sessionNotice) && (
               <div className="p-3 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-xs text-red-700 dark:text-red-300">
-                {error}
+                {error || sessionNotice}
               </div>
             )}
 
             <form onSubmit={handleSubmit} className="space-y-4">
-              {!initialized && (
-                <>
-                  <div>
-                    <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1.5">
-                      Nama Lengkap
-                    </label>
-                    <input
-                      type="text"
-                      required
-                      value={fullName}
-                      onChange={(e) => setFullName(e.target.value)}
-                      placeholder="Contoh: Ardi Pratama"
-                      className="w-full px-3 py-2 text-sm rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 focus:outline-none focus:ring-2 focus:ring-yellow-400"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1.5">
-                      Nama Workspace
-                    </label>
-                    <input
-                      type="text"
-                      required
-                      value={workspaceName}
-                      onChange={(e) => setWorkspaceName(e.target.value)}
-                      placeholder="ClipMedia Studio"
-                      className="w-full px-3 py-2 text-sm rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 focus:outline-none focus:ring-2 focus:ring-yellow-400"
-                    />
-                  </div>
-                </>
-              )}
-
               <div>
                 <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1.5">
-                  {initialized && infra.adminPasscodeConfigured
-                    ? 'Email Administrator (opsional jika menggunakan ADMIN_PASSCODE)'
-                    : 'Email Administrator'}
+                  Email Super Admin
                 </label>
                 <input
                   type="email"
-                  required={!initialized || !infra.adminPasscodeConfigured}
+                  required
+                  autoComplete="email"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
-                  placeholder="admin@domain.com"
+                  placeholder="owner@domain.com"
                   className="w-full px-3 py-2 text-sm rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 focus:outline-none focus:ring-2 focus:ring-yellow-400"
                 />
               </div>
 
               <div>
                 <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1.5">
-                  {initialized && infra.adminPasscodeConfigured
-                    ? 'Kata Sandi / ADMIN_PASSCODE'
-                    : 'Kata Sandi'}
+                  Kata Sandi
                 </label>
                 <input
                   type="password"
                   required
-                  minLength={initialized ? 1 : 8}
+                  autoComplete="current-password"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  placeholder={initialized ? 'Masukkan kata sandi atau ADMIN_PASSCODE' : 'Minimal 8 karakter'}
+                  placeholder="Masukkan kata sandi akun Supabase Auth"
                   className="w-full px-3 py-2 text-sm rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 focus:outline-none focus:ring-2 focus:ring-yellow-400"
                 />
               </div>
 
               <button
                 type="submit"
-                disabled={loading}
+                disabled={loading || !infra.supabaseConfigured}
                 className="w-full py-2.5 px-4 text-sm font-semibold rounded-lg bg-yellow-400 hover:bg-yellow-300 text-zinc-950 transition-colors disabled:opacity-50"
               >
-                {loading
-                  ? 'Memproses...'
-                  : initialized
-                  ? 'Masuk ke Dasbor'
-                  : 'Buat Akun Admin & Mulai'}
+                {loading ? 'Memverifikasi...' : 'Masuk sebagai Super Admin'}
               </button>
             </form>
           </div>
@@ -187,7 +157,7 @@ export function AuthGate({
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2 text-xs font-medium text-amber-700 dark:text-yellow-400">
                   <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                  <span>Mode Preview Lokal Aktif</span>
+                  <span>Konfigurasi Infrastruktur Belum Lengkap</span>
                 </div>
                 <button
                   type="button"
@@ -198,7 +168,7 @@ export function AuthGate({
                 </button>
               </div>
               <p className="text-xs text-zinc-600 dark:text-zinc-400">
-                {infra.missingMandatoryVars.length} variabel infrastruktur belum diisi di environment. Aplikasi tetap berjalan aman dengan database lokal untuk pengaturan awal.
+                {infra.missingMandatoryVars.length} variabel infrastruktur wajib belum diisi pada environment server.
               </p>
               {showInfraDetails && (
                 <div className="pt-2 border-t border-zinc-200 dark:border-zinc-800 space-y-1.5">

@@ -14,7 +14,6 @@ export interface InfraStatus {
   r2Configured: boolean;
   encryptionKeyConfigured: boolean;
   cronSecretConfigured: boolean;
-  adminPasscodeConfigured: boolean;
   missingMandatoryVars: string[];
 }
 
@@ -31,6 +30,9 @@ export interface AuthStatusResponse {
   initialized: boolean;
   authenticated: boolean;
   profile: UserProfile | null;
+  token?: string | null;
+  authMode?: 'supabase';
+  publicRegistrationEnabled?: boolean;
   infra: InfraStatus;
   baseUrl: string;
   previewOrigin?: string;
@@ -377,7 +379,7 @@ export interface InfraTestResponse {
     activeKeysCount: number;
   };
   auth: {
-    adminPasscodeConfigured: boolean;
+    superAdminConfigured: boolean;
     localAdminProfiles: number;
     supabaseAuthReady: boolean;
     supabaseAuthUsers: number | null;
