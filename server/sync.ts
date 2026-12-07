@@ -1,5 +1,30 @@
 import { db, IS_SERVERLESS } from './db.ts';
-import { createSupabaseAdminClient, sanitizeSupabaseErrorMessage } from './supabase.ts';
+import { getInfraStatus } from './config.ts';
+import {
+  classifyPostgrestError,
+  createSupabaseAdminClient,
+  getSupabasePublicConfig,
+  sanitizeSupabaseErrorMessage,
+} from './supabase.ts';
+
+export class SupabasePersistenceError extends Error {
+  httpStatus: number;
+  errorCode: string;
+  errorCategory: string;
+
+  constructor(params: {
+    httpStatus: number;
+    errorCode: string;
+    errorCategory: string;
+    message: string;
+  }) {
+    super(params.message);
+    this.name = 'SupabasePersistenceError';
+    this.httpStatus = params.httpStatus;
+    this.errorCode = params.errorCode;
+    this.errorCategory = params.errorCategory;
+  }
+}
 
 function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
   if (!raw) return fallback;
@@ -66,25 +91,6 @@ export async function syncWorkspaceToSupabase(workspaceId?: string): Promise<Sup
     } else {
       syncedCounts[table] = rows.length;
     }
-  };
-
-  const upsertOptionalBatch = async (
-    table: string,
-    rows: Record<string, unknown>[],
-    onConflict = 'id'
-  ): Promise<void> => {
-    if (!rows.length) return;
-    const { error } = await admin.from(table).upsert(rows, { onConflict });
-    if (error) {
-      const code = (error as { code?: string }).code || '';
-      const msg = error.message || '';
-      if (code === 'PGRST205' || /could not find the table/i.test(msg)) {
-        return;
-      }
-      errors.push(`${table}: ${sanitizeSupabaseErrorMessage(msg)}`);
-      return;
-    }
-    syncedCounts[table] = rows.length;
   };
 
   try {
@@ -527,11 +533,11 @@ export async function syncWorkspaceToSupabase(workspaceId?: string): Promise<Sup
       .all(...wsArgs) as Array<Record<string, unknown>>;
     await upsertBatch('caption_templates', templates, 'id');
 
-    // 12. Optional Telegram outgoing notification configs & logs
+    // 12. Telegram outgoing notification configs & logs (strictly synced)
     const tgConfigs = db
       .prepare(`SELECT * FROM telegram_configs ${wsFilter}`)
       .all(...wsArgs) as Array<Record<string, unknown>>;
-    await upsertOptionalBatch(
+    await upsertBatch(
       'telegram_configs',
       tgConfigs.map((c) => ({
         workspace_id: c.workspace_id,
@@ -556,7 +562,7 @@ export async function syncWorkspaceToSupabase(workspaceId?: string): Promise<Sup
     const tgLogs = db
       .prepare(`SELECT * FROM telegram_notification_logs ${wsFilter} ORDER BY created_at DESC LIMIT 300`)
       .all(...wsArgs) as Array<Record<string, unknown>>;
-    await upsertOptionalBatch('telegram_notification_logs', tgLogs, 'id');
+    await upsertBatch('telegram_notification_logs', tgLogs, 'id');
 
     return {
       configured: true,
@@ -654,6 +660,91 @@ export async function deleteRemoteRecordSafe(
     await deleteRemoteRecord(table, matchColumn, matchValue);
   } else {
     void deleteRemoteRecord(table, matchColumn, matchValue);
+  }
+}
+
+export function requireSupabaseAdminIfConfigured() {
+  if (!getInfraStatus().supabaseConfigured) {
+    return null;
+  }
+  const admin = createSupabaseAdminClient();
+  if (!admin) {
+    throw new SupabasePersistenceError({
+      httpStatus: 503,
+      errorCode: 'SUPABASE_CONFIG_ERROR',
+      errorCategory: 'config',
+      message: 'Konfigurasi SUPABASE_SERVICE_ROLE_KEY tidak valid atau belum siap untuk menyimpan data ke Supabase.',
+    });
+  }
+  return admin;
+}
+
+export async function upsertRemoteRecordStrict(
+  table: string,
+  rows: Record<string, unknown>[],
+  onConflict = 'id',
+  contextLabel?: string
+): Promise<void> {
+  const admin = requireSupabaseAdminIfConfigured();
+  if (!admin || rows.length === 0) return;
+  const { error } = await admin.from(table).upsert(rows, { onConflict });
+  if (error) {
+    const pub = getSupabasePublicConfig();
+    const classified = classifyPostgrestError(
+      error,
+      pub.projectHost,
+      contextLabel || `menyimpan data ke tabel public.${table}`
+    );
+    throw new SupabasePersistenceError({
+      httpStatus: classified.httpStatus,
+      errorCode: classified.errorCode,
+      errorCategory: classified.errorCategory,
+      message: classified.error,
+    });
+  }
+}
+
+export async function deleteRemoteRecordStrict(
+  table: string,
+  matchColumn: string,
+  matchValue: string,
+  extraMatch?: { column: string; value: string },
+  contextLabel?: string
+): Promise<void> {
+  const admin = requireSupabaseAdminIfConfigured();
+  if (!admin) return;
+  let query = admin.from(table).delete().eq(matchColumn, matchValue);
+  if (extraMatch) {
+    query = query.eq(extraMatch.column, extraMatch.value);
+  }
+  const { error } = await query;
+  if (error) {
+    const pub = getSupabasePublicConfig();
+    const classified = classifyPostgrestError(
+      error,
+      pub.projectHost,
+      contextLabel || `menghapus data dari tabel public.${table}`
+    );
+    throw new SupabasePersistenceError({
+      httpStatus: classified.httpStatus,
+      errorCode: classified.errorCode,
+      errorCategory: classified.errorCategory,
+      message: classified.error,
+    });
+  }
+}
+
+export async function syncAfterWriteStrict(workspaceId?: string): Promise<void> {
+  const admin = requireSupabaseAdminIfConfigured();
+  if (!admin) return;
+  const result = await syncWorkspaceToSupabase(workspaceId);
+  if (!result.ok) {
+    throw new SupabasePersistenceError({
+      httpStatus: 500,
+      errorCode: 'SUPABASE_SYNC_ERROR',
+      errorCategory: 'database',
+      message: result.message || result.errors.join('; ') || 'Gagal menyinkronkan perubahan ke Supabase.',
+    });
   }
 }
 
@@ -1273,8 +1364,11 @@ const PARITY_TABLES = [
   'publish_jobs',
   'api_keys',
   'webhook_endpoints',
+  'webhook_deliveries',
   'caption_templates',
   'app_settings',
+  'telegram_configs',
+  'telegram_notification_logs',
 ] as const;
 
 export async function checkSupabaseSyncParity(workspaceId: string): Promise<SyncParityReport> {

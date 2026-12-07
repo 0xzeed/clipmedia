@@ -73,14 +73,28 @@ export const REQUIRED_SUPABASE_TABLES = [
   'webhook_deliveries',
   'caption_templates',
   'app_settings',
+  'telegram_configs',
+  'telegram_notification_logs',
 ] as const;
 
 const CRITICAL_COLUMN_CHECKS: Array<{ table: string; column: string }> = [
+  { table: 'workspaces', column: 'is_primary' },
+  { table: 'workspaces', column: 'archived_at' },
   { table: 'profiles', column: 'password_hash' },
+  { table: 'profiles', column: 'is_super_admin' },
+  { table: 'profiles', column: 'archived_at' },
   { table: 'app_settings', column: 'production_url' },
   { table: 'webhook_endpoints', column: 'secret_masked' },
+  { table: 'webhook_deliveries', column: 'attempt_count' },
   { table: 'posts', column: 'source_type' },
+  { table: 'posts', column: 'tags' },
+  { table: 'posts', column: 'instructions' },
   { table: 'media_assets', column: 'source_type' },
+  { table: 'api_activity_logs', column: 'api_key_name' },
+  { table: 'api_activity_logs', column: 'api_key_prefix' },
+  { table: 'telegram_configs', column: 'bot_token_encrypted' },
+  { table: 'telegram_configs', column: 'notifications' },
+  { table: 'telegram_notification_logs', column: 'telegram_message_id' },
 ];
 
 const KNOWN_SUPABASE_API_PATH_RE = /^\/(?:rest|auth|storage|functions|realtime|graphql)\/v1(?:\/.*)?$/i;
@@ -1480,7 +1494,7 @@ export async function testSupabaseConnection(): Promise<SupabaseTestResult> {
   }
 
   // =========================================================================
-  // STAGE 4: SCHEMA VALIDATION (ALL 20 TABLES — ONLY RUNS IF CONNECTED & AUTHENTICATED)
+  // STAGE 4: SCHEMA VALIDATION (ALL 22 TABLES — ONLY RUNS IF CONNECTED & AUTHENTICATED)
   // =========================================================================
   let schemaValidation: SupabaseSchemaValidationResult;
   if (!dbConnectivity.ok) {
@@ -1494,7 +1508,7 @@ export async function testSupabaseConnection(): Promise<SupabaseTestResult> {
     let unexpectedSchemaError: string | null = null;
 
     try {
-      // Check all 20 required tables in small batches
+      // Check all 22 required tables in small batches
       const batchSize = 5;
       for (let i = 0; i < REQUIRED_SUPABASE_TABLES.length; i += batchSize) {
         const batch = REQUIRED_SUPABASE_TABLES.slice(i, i + batchSize);

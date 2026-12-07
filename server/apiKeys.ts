@@ -189,7 +189,7 @@ function mapSupabaseWriteError(
   const classified = classifyPostgrestError(error, pub.projectHost, `${operation} pada tabel public.${table}`);
   const hint =
     classified.errorCategory === 'rls'
-      ? ' Pastikan Anda login sebagai Super Admin aktif dan migrasi SQL 003_api_keys_management.sql (GRANT & RLS) telah dijalankan di Supabase.'
+      ? ' Pastikan Anda login sebagai Super Admin aktif dan migrasi SQL 003_complete_database_schema_and_permissions.sql (GRANT & RLS) telah dijalankan di Supabase.'
       : '';
   return {
     ok: false,
@@ -971,7 +971,7 @@ export async function bulkDeleteInactiveWorkspaceApiKeys(params: {
         ok: false,
         httpStatus: 403,
         error:
-          'Database menolak penghapusan massal API Key tidak aktif. Pastikan migrasi SQL 003_api_keys_management.sql (GRANT & RLS DELETE) telah dijalankan di Supabase.',
+          'Database menolak penghapusan massal API Key tidak aktif. Pastikan migrasi SQL 003_complete_database_schema_and_permissions.sql (GRANT & RLS DELETE) telah dijalankan di Supabase.',
         errorCode: 'SUPABASE_BULK_DELETE_NOT_APPLIED',
         errorCategory: 'rls',
         errorSource: 'supabase',
