@@ -20,7 +20,7 @@
       "destination": "/api/index"
     },
     {
-      "source": "/((?!api/).*)",
+      "source": "/((?!api/|.*\\.txt$).*)",
       "destination": "/index.html"
     }
   ]

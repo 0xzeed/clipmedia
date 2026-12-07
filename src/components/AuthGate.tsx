@@ -19,6 +19,7 @@ interface AuthGateProps {
   theme: 'light' | 'dark';
   onToggleTheme: () => void;
   onAuthenticated: (profile: UserProfile, productionUrl?: string | null) => void;
+  onNavigatePublic?: (path: '/terms' | '/privacy') => void;
 }
 
 const ERROR_CATEGORY_LABELS: Record<string, string> = {
@@ -104,6 +105,7 @@ export function AuthGate({
   theme,
   onToggleTheme,
   onAuthenticated,
+  onNavigatePublic,
 }: AuthGateProps) {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -383,6 +385,41 @@ export function AuthGate({
           )}
         </div>
       </main>
+
+      <footer className="border-t border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/40 px-6 py-4">
+        <div className="max-w-5xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-zinc-500 dark:text-zinc-400">
+          <span>ClipMedia</span>
+          <nav className="flex items-center gap-4" aria-label="Legal">
+            <a
+              href="/terms"
+              onClick={(e) => {
+                if (!onNavigatePublic || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
+                  return;
+                }
+                e.preventDefault();
+                onNavigatePublic('/terms');
+              }}
+              className="hover:text-zinc-900 dark:hover:text-zinc-100 hover:underline underline-offset-4 transition-colors"
+            >
+              Terms of Service
+            </a>
+            <span aria-hidden="true">·</span>
+            <a
+              href="/privacy"
+              onClick={(e) => {
+                if (!onNavigatePublic || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
+                  return;
+                }
+                e.preventDefault();
+                onNavigatePublic('/privacy');
+              }}
+              className="hover:text-zinc-900 dark:hover:text-zinc-100 hover:underline underline-offset-4 transition-colors"
+            >
+              Privacy Policy
+            </a>
+          </nav>
+        </div>
+      </footer>
     </div>
   );
 }

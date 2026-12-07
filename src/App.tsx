@@ -11,10 +11,20 @@ import { AccountsPage } from './pages/AccountsPage';
 import { DashboardPage } from './pages/DashboardPage';
 import { HistoryPage } from './pages/HistoryPage';
 import { IntegrationsPage } from './pages/IntegrationsPage';
+import { PrivacyPage, TermsPage } from './pages/LegalPages';
 import { QueuePage } from './pages/QueuePage';
 import { SettingsPage } from './pages/SettingsPage';
 import { UploadPage } from './pages/UploadPage';
 import type { AuthStatusResponse, PageId, UserProfile } from './types';
+
+type PublicLegalRoute = 'terms' | 'privacy' | null;
+
+function getPublicLegalRoute(pathname: string): PublicLegalRoute {
+  const normalized = pathname.replace(/\/+$/, '') || '/';
+  if (normalized === '/terms') return 'terms';
+  if (normalized === '/privacy') return 'privacy';
+  return null;
+}
 
 interface ErrorBoundaryProps {
   pageKey: string;
@@ -95,8 +105,32 @@ export default function App() {
     }
     return 'dark';
   });
+  const [publicRoute, setPublicRoute] = useState<PublicLegalRoute>(() =>
+    typeof window !== 'undefined' ? getPublicLegalRoute(window.location.pathname) : null
+  );
   const [appName, setAppName] = useState('ClipMedia');
   const [timezone, setTimezone] = useState('Asia/Jakarta');
+
+  const navigatePublic = (path: '/' | '/terms' | '/privacy') => {
+    if (typeof window !== 'undefined' && window.location.pathname !== path) {
+      window.history.pushState({}, '', path);
+    }
+    setPublicRoute(getPublicLegalRoute(path));
+  };
+
+  useEffect(() => {
+    const onPopState = () => {
+      setPublicRoute(getPublicLegalRoute(window.location.pathname));
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  useEffect(() => {
+    if (!publicRoute) {
+      document.title = 'ClipMedia — Auto Publisher Multi-Platform';
+    }
+  }, [publicRoute]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -254,6 +288,28 @@ export default function App() {
     setAuthStatus((prev) => (prev ? { ...prev, authenticated: false, profile: null } : prev));
   };
 
+  if (publicRoute === 'terms') {
+    return (
+      <TermsPage
+        theme={theme}
+        onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+        onNavigate={navigatePublic}
+        isAuthenticated={Boolean(profile)}
+      />
+    );
+  }
+
+  if (publicRoute === 'privacy') {
+    return (
+      <PrivacyPage
+        theme={theme}
+        onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+        onNavigate={navigatePublic}
+        isAuthenticated={Boolean(profile)}
+      />
+    );
+  }
+
   if (!authStatus) {
     return (
       <div className="min-h-screen bg-zinc-50 dark:bg-zinc-950 text-zinc-500 flex items-center justify-center text-sm">
@@ -274,6 +330,7 @@ export default function App() {
         infra={authStatus.infra}
         theme={theme}
         onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+        onNavigatePublic={navigatePublic}
         onAuthenticated={(p, prodUrl) => {
           setSessionNotice(null);
           setProfile(p);
