@@ -22,9 +22,9 @@ ClipFlow menyediakan skema relasional lengkap di Supabase PostgreSQL dengan Row 
    - `SUPABASE_SERVICE_ROLE_KEY` (mendukung kunci `sb_secret_*` maupun kunci `service_role` JWT)
    - `TOKEN_ENCRYPTION_KEY` (64 karakter hex untuk AES-256-GCM)
    - `CRON_SECRET`
-   - `ADMIN_PASSCODE` (dikelola lokal oleh server ClipFlow; tidak dikirim ke Supabase Auth sehingga bebas konflik)
-6. Masuk ke ClipFlow dan buka **Pengaturan → Uji Koneksi Infrastruktur** untuk memverifikasi konektivitas API Supabase, Auth, kelengkapan 20 tabel, dan enkripsi AES-256-GCM.
-7. (Opsional) Aktifkan ekstensi `pg_cron` dan `pg_net` di Supabase lalu jadwalkan pemanggilan endpoint `/api/cron/process-queue` setelah **URL Produksi** diisi di Pengaturan.
+6. Buat akun Super Admin secara manual melalui **Supabase Dashboard → Authentication → Users**, lalu jalankan skrip SQL di `supabase/migrations/002_single_owner_super_admin.sql` untuk menetapkan role `super_admin` dan akses workspace utama.
+7. Masuk ke ClipFlow dengan akun Super Admin tersebut lalu buka **Pengaturan → Uji Koneksi Infrastruktur** untuk memverifikasi konektivitas API Supabase, Auth, kelengkapan tabel, dan enkripsi AES-256-GCM.
+8. (Opsional) Aktifkan ekstensi `pg_cron` dan `pg_net` di Supabase lalu jadwalkan pemanggilan endpoint `/api/cron/process-queue` setelah **URL Produksi** diisi di Pengaturan.
 
 ## Catatan Status Persistensi Runtime
 

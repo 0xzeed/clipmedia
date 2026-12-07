@@ -1,5 +1,5 @@
 -- ============================================================================
--- ClipFlow Auto Publisher — SETUP_DATABASE.sql
+-- ClipMedia — SETUP_DATABASE.sql
 -- ============================================================================
 -- Skrip inisialisasi lengkap untuk Supabase PostgreSQL.
 -- Aman dijalankan berulang kali (idempotent) tanpa menghapus data yang ada.
@@ -21,9 +21,14 @@ create table if not exists public.workspaces (
   name text not null check (char_length(name) between 1 and 120),
   slug text not null unique,
   owner_id uuid not null,
+  is_primary boolean not null default false,
+  archived_at timestamptz,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
+
+alter table public.workspaces add column if not exists is_primary boolean not null default false;
+alter table public.workspaces add column if not exists archived_at timestamptz;
 
 create table if not exists public.profiles (
   id uuid primary key references auth.users(id) on delete cascade,
@@ -31,7 +36,9 @@ create table if not exists public.profiles (
   full_name text not null check (char_length(full_name) between 1 and 120),
   email text not null unique,
   password_hash text,
-  role text not null default 'admin' check (role in ('admin', 'operator')),
+  role text not null default 'super_admin' check (role in ('super_admin', 'admin', 'operator', 'disabled')),
+  is_super_admin boolean not null default false,
+  archived_at timestamptz,
   avatar_url text,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
@@ -39,8 +46,22 @@ create table if not exists public.profiles (
 
 alter table public.profiles add column if not exists password_hash text;
 alter table public.profiles add column if not exists avatar_url text;
+alter table public.profiles add column if not exists is_super_admin boolean not null default false;
+alter table public.profiles add column if not exists archived_at timestamptz;
 
 create index if not exists idx_profiles_workspace on public.profiles (workspace_id);
+create index if not exists idx_profiles_active_role
+  on public.profiles (role, is_super_admin)
+  where archived_at is null;
+create unique index if not exists ux_profiles_single_super_admin
+  on public.profiles ((true))
+  where (role = 'super_admin' or is_super_admin = true) and archived_at is null;
+create unique index if not exists ux_workspaces_single_primary
+  on public.workspaces ((true))
+  where is_primary = true and archived_at is null;
+create index if not exists idx_workspaces_active_primary
+  on public.workspaces (is_primary)
+  where archived_at is null;
 
 -- ----------------------------------------------------------------------------
 -- 2. DYNAMIC INTEGRATION CONFIGS (AES-256-GCM ENCRYPTED)
@@ -315,11 +336,15 @@ create table if not exists public.api_keys (
 );
 
 create index if not exists idx_api_keys_workspace on public.api_keys (workspace_id, revoked_at);
+create index if not exists idx_api_keys_ws_status on public.api_keys (workspace_id, revoked_at, expires_at);
+create index if not exists idx_api_keys_ws_created on public.api_keys (workspace_id, created_at desc);
 
 create table if not exists public.api_activity_logs (
   id uuid primary key default gen_random_uuid(),
   workspace_id uuid not null references public.workspaces(id) on delete cascade,
   api_key_id uuid references public.api_keys(id) on delete set null,
+  api_key_name text,
+  api_key_prefix text,
   method text not null,
   path text not null,
   status_code integer not null,
@@ -329,7 +354,32 @@ create table if not exists public.api_activity_logs (
   created_at timestamptz not null default now()
 );
 
+alter table public.api_activity_logs add column if not exists api_key_name text;
+alter table public.api_activity_logs add column if not exists api_key_prefix text;
+
 create index if not exists idx_api_activity_logs_ws on public.api_activity_logs (workspace_id, created_at desc);
+create index if not exists idx_api_activity_logs_key_id on public.api_activity_logs (api_key_id) where api_key_id is not null;
+
+create or replace function public.preserve_api_key_audit_snapshot()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  update public.api_activity_logs
+  set
+    api_key_name = coalesce(api_key_name, old.name),
+    api_key_prefix = coalesce(api_key_prefix, old.key_prefix)
+  where api_key_id = old.id;
+  return old;
+end;
+$$;
+
+drop trigger if exists trg_api_keys_preserve_audit_snapshot on public.api_keys;
+create trigger trg_api_keys_preserve_audit_snapshot
+  before delete on public.api_keys
+  for each row execute function public.preserve_api_key_audit_snapshot();
 
 -- ----------------------------------------------------------------------------
 -- 8. OUTBOUND SIGNED WEBHOOKS
@@ -381,7 +431,7 @@ create table if not exists public.caption_templates (
 
 create table if not exists public.app_settings (
   workspace_id uuid primary key references public.workspaces(id) on delete cascade,
-  app_name text not null default 'ClipFlow',
+  app_name text not null default 'ClipMedia',
   production_url text,
   timezone text not null default 'Asia/Jakarta',
   default_publish_interval_minutes integer not null default 30 check (default_publish_interval_minutes between 1 and 1440),
@@ -397,6 +447,18 @@ create table if not exists public.app_settings (
 );
 
 alter table public.app_settings add column if not exists production_url text;
+alter table public.app_settings alter column app_name set default 'ClipMedia';
+
+update public.app_settings
+set public_registration_enabled = false
+where public_registration_enabled is distinct from false;
+
+alter table public.app_settings
+  drop constraint if exists app_settings_public_registration_disabled;
+
+alter table public.app_settings
+  add constraint app_settings_public_registration_disabled
+  check (public_registration_enabled = false);
 
 -- ----------------------------------------------------------------------------
 -- 9B. TELEGRAM BOT OUTGOING NOTIFICATIONS & LOGS (SHARED WITH MUSE AGENT)
@@ -509,8 +571,8 @@ security definer
 set search_path = public
 as $$
 begin
-  insert into public.app_settings (workspace_id, app_name, timezone)
-  values (new.id, 'ClipFlow', 'Asia/Jakarta')
+  insert into public.app_settings (workspace_id, app_name, timezone, public_registration_enabled)
+  values (new.id, 'ClipMedia', 'Asia/Jakarta', false)
   on conflict (workspace_id) do nothing;
 
   insert into public.integration_configs (workspace_id, platform, is_enabled, status, scopes)
@@ -556,6 +618,24 @@ alter table public.app_settings enable row level security;
 alter table public.telegram_configs enable row level security;
 alter table public.telegram_notification_logs enable row level security;
 
+create or replace function public.is_super_admin()
+returns boolean
+language sql
+stable
+security definer
+set search_path = public, auth
+as $$
+  select exists (
+    select 1
+    from public.profiles p
+    inner join public.workspaces w on w.id = p.workspace_id
+    where p.id = auth.uid()
+      and p.archived_at is null
+      and w.archived_at is null
+      and (p.role = 'super_admin' or p.is_super_admin = true)
+  );
+$$;
+
 create or replace function public.current_workspace_id()
 returns uuid
 language sql
@@ -563,32 +643,116 @@ stable
 security definer
 set search_path = public, auth
 as $$
-  select workspace_id from public.profiles where id = auth.uid() limit 1;
+  select p.workspace_id
+  from public.profiles p
+  inner join public.workspaces w on w.id = p.workspace_id
+  where p.id = auth.uid()
+    and p.archived_at is null
+    and w.archived_at is null
+    and (p.role = 'super_admin' or p.is_super_admin = true)
+  limit 1;
 $$;
+
+grant usage on schema public to authenticated, service_role;
+
+revoke all on table public.workspaces from public, anon, authenticated;
+revoke all on table public.profiles from public, anon, authenticated;
+revoke all on table public.integration_configs from public, anon, authenticated;
+revoke all on table public.social_accounts from public, anon, authenticated;
+revoke all on table public.oauth_credentials from public, anon, authenticated;
+revoke all on table public.oauth_states from public, anon, authenticated;
+revoke all on table public.account_groups from public, anon, authenticated;
+revoke all on table public.account_group_members from public, anon, authenticated;
+revoke all on table public.media_assets from public, anon, authenticated;
+revoke all on table public.posts from public, anon, authenticated;
+revoke all on table public.post_targets from public, anon, authenticated;
+revoke all on table public.publish_jobs from public, anon, authenticated;
+revoke all on table public.publish_attempts from public, anon, authenticated;
+revoke all on table public.publish_logs from public, anon, authenticated;
+revoke all on table public.api_keys from public, anon, authenticated;
+revoke all on table public.api_activity_logs from public, anon, authenticated;
+revoke all on table public.webhook_endpoints from public, anon, authenticated;
+revoke all on table public.webhook_deliveries from public, anon, authenticated;
+revoke all on table public.caption_templates from public, anon, authenticated;
+revoke all on table public.app_settings from public, anon, authenticated;
+revoke all on table public.telegram_configs from public, anon, authenticated;
+revoke all on table public.telegram_notification_logs from public, anon, authenticated;
+
+grant all on table public.workspaces to service_role;
+grant all on table public.profiles to service_role;
+grant all on table public.integration_configs to service_role;
+grant all on table public.social_accounts to service_role;
+grant all on table public.oauth_credentials to service_role;
+grant all on table public.oauth_states to service_role;
+grant all on table public.account_groups to service_role;
+grant all on table public.account_group_members to service_role;
+grant all on table public.media_assets to service_role;
+grant all on table public.posts to service_role;
+grant all on table public.post_targets to service_role;
+grant all on table public.publish_jobs to service_role;
+grant all on table public.publish_attempts to service_role;
+grant all on table public.publish_logs to service_role;
+grant all on table public.api_keys to service_role;
+grant all on table public.api_activity_logs to service_role;
+grant all on table public.webhook_endpoints to service_role;
+grant all on table public.webhook_deliveries to service_role;
+grant all on table public.caption_templates to service_role;
+grant all on table public.app_settings to service_role;
+grant all on table public.telegram_configs to service_role;
+grant all on table public.telegram_notification_logs to service_role;
+
+grant select on table public.workspaces to authenticated;
+grant select on table public.profiles to authenticated;
+-- integration_configs: backend service_role only.
+grant select, insert, update, delete on table public.social_accounts to authenticated;
+grant select, insert, update, delete on table public.account_groups to authenticated;
+grant select, insert, update, delete on table public.account_group_members to authenticated;
+grant select, insert, update, delete on table public.media_assets to authenticated;
+grant select, insert, update, delete on table public.posts to authenticated;
+grant select, insert, update, delete on table public.post_targets to authenticated;
+grant select, insert, update, delete on table public.publish_jobs to authenticated;
+grant select on table public.publish_attempts to authenticated;
+grant select on table public.publish_logs to authenticated;
+grant select, insert, update, delete on table public.api_keys to authenticated;
+-- webhook_endpoints: backend service_role only.
+grant select, insert, update, delete on table public.caption_templates to authenticated;
+grant select, insert, update, delete on table public.app_settings to authenticated;
+grant select on table public.webhook_deliveries to authenticated;
+grant select on table public.api_activity_logs to authenticated;
+grant select on table public.telegram_notification_logs to authenticated;
+
+grant execute on function public.is_super_admin() to authenticated, service_role;
+grant execute on function public.current_workspace_id() to authenticated, service_role;
 
 drop policy if exists "Workspace isolation" on public.workspaces;
 create policy "Workspace isolation" on public.workspaces
   for all to authenticated
-  using (id = public.current_workspace_id())
-  with check (id = public.current_workspace_id());
+  using (public.is_super_admin() and id = public.current_workspace_id())
+  with check (public.is_super_admin() and id = public.current_workspace_id());
 
 drop policy if exists "Profile self access" on public.profiles;
 create policy "Profile self access" on public.profiles
   for all to authenticated
-  using (id = auth.uid() or workspace_id = public.current_workspace_id())
-  with check (id = auth.uid() or workspace_id = public.current_workspace_id());
+  using (
+    public.is_super_admin()
+    and (id = auth.uid() or workspace_id = public.current_workspace_id())
+  )
+  with check (
+    public.is_super_admin()
+    and (id = auth.uid() or workspace_id = public.current_workspace_id())
+  );
 
 drop policy if exists "Workspace scoped integration_configs" on public.integration_configs;
 create policy "Workspace scoped integration_configs" on public.integration_configs
   for all to authenticated
-  using (workspace_id = public.current_workspace_id())
-  with check (workspace_id = public.current_workspace_id());
+  using (public.is_super_admin() and workspace_id = public.current_workspace_id())
+  with check (public.is_super_admin() and workspace_id = public.current_workspace_id());
 
 drop policy if exists "Workspace scoped social_accounts" on public.social_accounts;
 create policy "Workspace scoped social_accounts" on public.social_accounts
   for all to authenticated
-  using (workspace_id = public.current_workspace_id())
-  with check (workspace_id = public.current_workspace_id());
+  using (public.is_super_admin() and workspace_id = public.current_workspace_id())
+  with check (public.is_super_admin() and workspace_id = public.current_workspace_id());
 
 drop policy if exists "Service role only oauth_credentials" on public.oauth_credentials;
 create policy "Service role only oauth_credentials" on public.oauth_credentials
@@ -605,20 +769,22 @@ create policy "Service role only oauth_states" on public.oauth_states
 drop policy if exists "Workspace scoped account_groups" on public.account_groups;
 create policy "Workspace scoped account_groups" on public.account_groups
   for all to authenticated
-  using (workspace_id = public.current_workspace_id())
-  with check (workspace_id = public.current_workspace_id());
+  using (public.is_super_admin() and workspace_id = public.current_workspace_id())
+  with check (public.is_super_admin() and workspace_id = public.current_workspace_id());
 
 drop policy if exists "Workspace scoped account_group_members" on public.account_group_members;
 create policy "Workspace scoped account_group_members" on public.account_group_members
   for all to authenticated
   using (
-    exists (
+    public.is_super_admin()
+    and exists (
       select 1 from public.account_groups g
       where g.id = group_id and g.workspace_id = public.current_workspace_id()
     )
   )
   with check (
-    exists (
+    public.is_super_admin()
+    and exists (
       select 1 from public.account_groups g
       where g.id = group_id and g.workspace_id = public.current_workspace_id()
     )
@@ -627,26 +793,28 @@ create policy "Workspace scoped account_group_members" on public.account_group_m
 drop policy if exists "Workspace scoped media_assets" on public.media_assets;
 create policy "Workspace scoped media_assets" on public.media_assets
   for all to authenticated
-  using (workspace_id = public.current_workspace_id())
-  with check (workspace_id = public.current_workspace_id());
+  using (public.is_super_admin() and workspace_id = public.current_workspace_id())
+  with check (public.is_super_admin() and workspace_id = public.current_workspace_id());
 
 drop policy if exists "Workspace scoped posts" on public.posts;
 create policy "Workspace scoped posts" on public.posts
   for all to authenticated
-  using (workspace_id = public.current_workspace_id())
-  with check (workspace_id = public.current_workspace_id());
+  using (public.is_super_admin() and workspace_id = public.current_workspace_id())
+  with check (public.is_super_admin() and workspace_id = public.current_workspace_id());
 
 drop policy if exists "Workspace scoped post_targets" on public.post_targets;
 create policy "Workspace scoped post_targets" on public.post_targets
   for all to authenticated
   using (
-    exists (
+    public.is_super_admin()
+    and exists (
       select 1 from public.posts p
       where p.id = post_id and p.workspace_id = public.current_workspace_id()
     )
   )
   with check (
-    exists (
+    public.is_super_admin()
+    and exists (
       select 1 from public.posts p
       where p.id = post_id and p.workspace_id = public.current_workspace_id()
     )
@@ -655,20 +823,22 @@ create policy "Workspace scoped post_targets" on public.post_targets
 drop policy if exists "Workspace scoped publish_jobs" on public.publish_jobs;
 create policy "Workspace scoped publish_jobs" on public.publish_jobs
   for all to authenticated
-  using (workspace_id = public.current_workspace_id())
-  with check (workspace_id = public.current_workspace_id());
+  using (public.is_super_admin() and workspace_id = public.current_workspace_id())
+  with check (public.is_super_admin() and workspace_id = public.current_workspace_id());
 
 drop policy if exists "Workspace scoped publish_attempts" on public.publish_attempts;
 create policy "Workspace scoped publish_attempts" on public.publish_attempts
   for all to authenticated
   using (
-    exists (
+    public.is_super_admin()
+    and exists (
       select 1 from public.publish_jobs j
       where j.id = publish_job_id and j.workspace_id = public.current_workspace_id()
     )
   )
   with check (
-    exists (
+    public.is_super_admin()
+    and exists (
       select 1 from public.publish_jobs j
       where j.id = publish_job_id and j.workspace_id = public.current_workspace_id()
     )
@@ -677,44 +847,72 @@ create policy "Workspace scoped publish_attempts" on public.publish_attempts
 drop policy if exists "Workspace scoped publish_logs" on public.publish_logs;
 create policy "Workspace scoped publish_logs" on public.publish_logs
   for all to authenticated
-  using (workspace_id = public.current_workspace_id())
-  with check (workspace_id = public.current_workspace_id());
+  using (public.is_super_admin() and workspace_id = public.current_workspace_id())
+  with check (public.is_super_admin() and workspace_id = public.current_workspace_id());
 
+drop policy if exists "Super Admin API key management" on public.api_keys;
 drop policy if exists "Workspace scoped api_keys" on public.api_keys;
-create policy "Workspace scoped api_keys" on public.api_keys
-  for all to authenticated
-  using (workspace_id = public.current_workspace_id())
-  with check (workspace_id = public.current_workspace_id());
+drop policy if exists "Super admin select api_keys" on public.api_keys;
+drop policy if exists "Super admin insert api_keys" on public.api_keys;
+drop policy if exists "Super admin update api_keys" on public.api_keys;
+drop policy if exists "Super admin delete inactive api_keys" on public.api_keys;
+
+create policy "Super admin select api_keys" on public.api_keys
+  for select to authenticated
+  using (public.is_super_admin() and workspace_id = public.current_workspace_id());
+
+create policy "Super admin insert api_keys" on public.api_keys
+  for insert to authenticated
+  with check (public.is_super_admin() and workspace_id = public.current_workspace_id());
+
+create policy "Super admin update api_keys" on public.api_keys
+  for update to authenticated
+  using (public.is_super_admin() and workspace_id = public.current_workspace_id())
+  with check (public.is_super_admin() and workspace_id = public.current_workspace_id());
+
+create policy "Super admin delete inactive api_keys" on public.api_keys
+  for delete to authenticated
+  using (
+    public.is_super_admin()
+    and workspace_id = public.current_workspace_id()
+    and (revoked_at is not null or (expires_at is not null and expires_at <= now()))
+  );
 
 drop policy if exists "Workspace scoped api_activity_logs" on public.api_activity_logs;
-create policy "Workspace scoped api_activity_logs" on public.api_activity_logs
-  for all to authenticated
-  using (workspace_id = public.current_workspace_id())
-  with check (workspace_id = public.current_workspace_id());
+drop policy if exists "Super admin select api_activity_logs" on public.api_activity_logs;
+drop policy if exists "Super admin insert api_activity_logs" on public.api_activity_logs;
+
+create policy "Super admin select api_activity_logs" on public.api_activity_logs
+  for select to authenticated
+  using (public.is_super_admin() and workspace_id = public.current_workspace_id());
+
+create policy "Super admin insert api_activity_logs" on public.api_activity_logs
+  for insert to authenticated
+  with check (public.is_super_admin() and workspace_id = public.current_workspace_id());
 
 drop policy if exists "Workspace scoped webhook_endpoints" on public.webhook_endpoints;
 create policy "Workspace scoped webhook_endpoints" on public.webhook_endpoints
   for all to authenticated
-  using (workspace_id = public.current_workspace_id())
-  with check (workspace_id = public.current_workspace_id());
+  using (public.is_super_admin() and workspace_id = public.current_workspace_id())
+  with check (public.is_super_admin() and workspace_id = public.current_workspace_id());
 
 drop policy if exists "Workspace scoped webhook_deliveries" on public.webhook_deliveries;
 create policy "Workspace scoped webhook_deliveries" on public.webhook_deliveries
   for all to authenticated
-  using (workspace_id = public.current_workspace_id())
-  with check (workspace_id = public.current_workspace_id());
+  using (public.is_super_admin() and workspace_id = public.current_workspace_id())
+  with check (public.is_super_admin() and workspace_id = public.current_workspace_id());
 
 drop policy if exists "Workspace scoped caption_templates" on public.caption_templates;
 create policy "Workspace scoped caption_templates" on public.caption_templates
   for all to authenticated
-  using (workspace_id = public.current_workspace_id())
-  with check (workspace_id = public.current_workspace_id());
+  using (public.is_super_admin() and workspace_id = public.current_workspace_id())
+  with check (public.is_super_admin() and workspace_id = public.current_workspace_id());
 
 drop policy if exists "Workspace scoped app_settings" on public.app_settings;
 create policy "Workspace scoped app_settings" on public.app_settings
   for all to authenticated
-  using (workspace_id = public.current_workspace_id())
-  with check (workspace_id = public.current_workspace_id());
+  using (public.is_super_admin() and workspace_id = public.current_workspace_id())
+  with check (public.is_super_admin() and workspace_id = public.current_workspace_id());
 
 drop policy if exists "Service role only telegram_configs" on public.telegram_configs;
 create policy "Service role only telegram_configs" on public.telegram_configs
@@ -723,10 +921,22 @@ create policy "Service role only telegram_configs" on public.telegram_configs
   with check (false);
 
 drop policy if exists "Workspace scoped telegram_notification_logs" on public.telegram_notification_logs;
-create policy "Workspace scoped telegram_notification_logs" on public.telegram_notification_logs
-  for all to authenticated
-  using (workspace_id = public.current_workspace_id())
-  with check (workspace_id = public.current_workspace_id());
+drop policy if exists "Super admin select telegram_notification_logs" on public.telegram_notification_logs;
+drop policy if exists "Super admin insert telegram_notification_logs" on public.telegram_notification_logs;
+
+create policy "Super admin select telegram_notification_logs" on public.telegram_notification_logs
+  for select to authenticated
+  using (public.is_super_admin() and workspace_id = public.current_workspace_id());
+
+create policy "Super admin insert telegram_notification_logs" on public.telegram_notification_logs
+  for insert to authenticated
+  with check (public.is_super_admin() and workspace_id = public.current_workspace_id());
+
+drop policy if exists "Guard active API keys" on public.api_keys;
+create policy "Guard active API keys" on public.api_keys
+  as restrictive
+  for delete to authenticated
+  using (revoked_at is not null or (expires_at is not null and expires_at <= now()));
 
 -- ----------------------------------------------------------------------------
 -- 12. DURABLE QUEUE FUNCTIONS, STALE RECOVERY & HOUSEKEEPING
@@ -817,15 +1027,32 @@ begin
 end;
 $$;
 
+revoke all on function public.is_super_admin() from public, anon;
+revoke all on function public.current_workspace_id() from public, anon;
+revoke all on function public.claim_next_publish_jobs(text, integer) from public, anon, authenticated;
+revoke all on function public.recover_stale_publish_jobs() from public, anon, authenticated;
+revoke all on function public.cleanup_expired_oauth_states() from public, anon, authenticated;
+revoke all on function public.preserve_api_key_audit_snapshot() from public, anon, authenticated;
+revoke all on function public.set_updated_at() from public, anon, authenticated;
+revoke all on function public.bootstrap_workspace_defaults() from public, anon, authenticated;
+
+grant execute on function public.is_super_admin() to authenticated, service_role;
+grant execute on function public.current_workspace_id() to authenticated, service_role;
+grant execute on function public.claim_next_publish_jobs(text, integer) to service_role;
+grant execute on function public.recover_stale_publish_jobs() to service_role;
+grant execute on function public.cleanup_expired_oauth_states() to service_role;
+
 -- ----------------------------------------------------------------------------
 -- 13. OPSIONAL: PENJADWALAN CRON OTOMATIS (pg_cron / pg_net)
 -- ----------------------------------------------------------------------------
 -- Jika Anda mengaktifkan ekstensi pg_cron di Supabase Dashboard:
 --   select cron.schedule(
---     'clipflow-recover-stale-jobs',
+--     'clipmedia-recover-stale-jobs',
 --     '*/5 * * * *',
 --     $$select public.recover_stale_publish_jobs(); select public.cleanup_expired_oauth_states();$$
 --   );
 -- Untuk memicu worker HTTP /api/cron/process-queue setiap menit setelah deployment,
 -- gunakan Vercel Cron atau Supabase pg_cron + pg_net dengan header:
 --   Authorization: Bearer <CRON_SECRET>
+
+notify pgrst, 'reload schema';

@@ -11,12 +11,16 @@ export function HistoryPage({ timezone }: { timezone: string }) {
   const [platformFilter, setPlatformFilter] = useState('all');
   const [sourceFilter, setSourceFilter] = useState('all');
   const [statusFilter, setStatusFilter] = useState('all');
+  const [error, setError] = useState<string | null>(null);
 
   const load = async () => {
     setLoading(true);
+    setError(null);
     try {
       const res = await apiRequest<{ history: HistoryItem[] }>('/api/history');
-      setItems(res.history);
+      setItems(Array.isArray(res?.history) ? res.history : []);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Gagal memuat riwayat publikasi.');
     } finally {
       setLoading(false);
     }
@@ -56,8 +60,11 @@ export function HistoryPage({ timezone }: { timezone: string }) {
       'Pesan Galat',
       'Tanggal Selesai',
     ];
-    const escapeCell = (val: string | number | null | undefined) =>
-      `"${String(val ?? '').replace(/"/g, '""')}"`;
+    const escapeCell = (val: string | number | null | undefined) => {
+      const raw = String(val ?? '');
+      const safe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+      return `"${safe.replace(/"/g, '""')}"`;
+    };
 
     const rows = filtered.map((r) =>
       [
@@ -115,6 +122,12 @@ export function HistoryPage({ timezone }: { timezone: string }) {
           </button>
         </div>
       </div>
+
+      {error && (
+        <div className="p-3 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-xs text-red-700 dark:text-red-300">
+          {error}
+        </div>
+      )}
 
       {/* Filters */}
       <div className="p-4 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 grid grid-cols-1 sm:grid-cols-4 gap-3">
@@ -220,11 +233,11 @@ export function HistoryPage({ timezone }: { timezone: string }) {
                       <StatusIndicator status={item.status} />
                     </td>
                     <td className="py-3 px-4 align-top text-right whitespace-nowrap">
-                      {item.published_url ? (
+                      {item.published_url && /^https:\/\//i.test(item.published_url) ? (
                         <a
                           href={item.published_url}
                           target="_blank"
-                          rel="noreferrer"
+                          rel="noopener noreferrer"
                           className="inline-flex items-center gap-1 text-amber-700 dark:text-yellow-400 hover:underline font-medium"
                         >
                           <span>Buka Post</span>

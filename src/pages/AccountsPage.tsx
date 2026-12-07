@@ -38,9 +38,9 @@ export function AccountsPage({
         groups: AccountGroup[];
         oauthReady?: boolean;
       }>('/api/accounts');
-      setAccounts(res.accounts);
-      setGroups(res.groups);
-      setOauthReady(Boolean(res.oauthReady));
+      setAccounts(Array.isArray(res?.accounts) ? res.accounts : []);
+      setGroups(Array.isArray(res?.groups) ? res.groups : []);
+      setOauthReady(Boolean(res?.oauthReady));
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal memuat daftar akun.');
     } finally {
@@ -54,8 +54,7 @@ export function AccountsPage({
 
   useEffect(() => {
     const onMessage = (event: MessageEvent) => {
-      const origin = event.origin;
-      if (!origin.endsWith('.run.app') && !origin.includes('localhost') && origin !== window.location.origin) {
+      if (event.origin !== window.location.origin) {
         return;
       }
       if (event.data?.type === 'OAUTH_AUTH_SUCCESS') {
@@ -85,13 +84,23 @@ export function AccountsPage({
   };
 
   const handleToggleDefault = async (accountId: string) => {
-    await apiRequest(`/api/accounts/${accountId}/default`, { method: 'POST' });
-    await load();
+    setError(null);
+    try {
+      await apiRequest(`/api/accounts/${accountId}/default`, { method: 'POST' });
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Gagal mengubah status akun default.');
+    }
   };
 
   const handleDisconnect = async (accountId: string) => {
-    await apiRequest(`/api/accounts/${accountId}`, { method: 'DELETE' });
-    await load();
+    setError(null);
+    try {
+      await apiRequest(`/api/accounts/${accountId}`, { method: 'DELETE' });
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Gagal memutuskan akun.');
+    }
   };
 
   const handleCreateGroup = async (e: React.FormEvent) => {
@@ -117,8 +126,13 @@ export function AccountsPage({
   };
 
   const handleDeleteGroup = async (groupId: string) => {
-    await apiRequest(`/api/account-groups/${groupId}`, { method: 'DELETE' });
-    await load();
+    setError(null);
+    try {
+      await apiRequest(`/api/account-groups/${groupId}`, { method: 'DELETE' });
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Gagal menghapus grup akun.');
+    }
   };
 
   return (

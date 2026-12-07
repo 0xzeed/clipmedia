@@ -9,16 +9,40 @@ export interface InfraStatus {
   r2Configured: boolean;
   encryptionKeyConfigured: boolean;
   cronSecretConfigured: boolean;
-  adminPasscodeConfigured: boolean;
   missingMandatoryVars: string[];
 }
 
-export function getInfraStatus(): InfraStatus {
-  const supabaseConfigured = Boolean(
-    process.env.NEXT_PUBLIC_SUPABASE_URL?.trim() &&
-      process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY?.trim() &&
-      process.env.SUPABASE_SERVICE_ROLE_KEY?.trim()
+export function getSupabaseUrlEnv(): string {
+  return (
+    process.env.NEXT_PUBLIC_SUPABASE_URL?.trim() ||
+    process.env.SUPABASE_URL?.trim() ||
+    ''
   );
+}
+
+export function getSupabaseAnonKeyEnv(): string {
+  return (
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY?.trim() ||
+    process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY?.trim() ||
+    process.env.SUPABASE_ANON_KEY?.trim() ||
+    ''
+  );
+}
+
+export function getSupabaseSecretKeyEnv(): string {
+  return (
+    process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() ||
+    process.env.SUPABASE_SECRET_KEY?.trim() ||
+    ''
+  );
+}
+
+export function getInfraStatus(): InfraStatus {
+  const supabaseUrl = getSupabaseUrlEnv();
+  const supabaseAnonKey = getSupabaseAnonKeyEnv();
+  const supabaseSecretKey = getSupabaseSecretKeyEnv();
+
+  const supabaseConfigured = Boolean(supabaseUrl && supabaseAnonKey && supabaseSecretKey);
   const r2Configured = Boolean(
     process.env.R2_ACCOUNT_ID?.trim() &&
       process.env.R2_ACCESS_KEY_ID?.trim() &&
@@ -27,12 +51,11 @@ export function getInfraStatus(): InfraStatus {
   );
   const encryptionKeyConfigured = Boolean(process.env.TOKEN_ENCRYPTION_KEY?.trim());
   const cronSecretConfigured = Boolean(process.env.CRON_SECRET?.trim());
-  const adminPasscodeConfigured = Boolean(process.env.ADMIN_PASSCODE?.trim());
 
   const missingMandatoryVars: string[] = [];
-  if (!process.env.NEXT_PUBLIC_SUPABASE_URL?.trim()) missingMandatoryVars.push('NEXT_PUBLIC_SUPABASE_URL');
-  if (!process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY?.trim()) missingMandatoryVars.push('NEXT_PUBLIC_SUPABASE_ANON_KEY');
-  if (!process.env.SUPABASE_SERVICE_ROLE_KEY?.trim()) missingMandatoryVars.push('SUPABASE_SERVICE_ROLE_KEY');
+  if (!supabaseUrl) missingMandatoryVars.push('NEXT_PUBLIC_SUPABASE_URL');
+  if (!supabaseAnonKey) missingMandatoryVars.push('NEXT_PUBLIC_SUPABASE_ANON_KEY');
+  if (!supabaseSecretKey) missingMandatoryVars.push('SUPABASE_SERVICE_ROLE_KEY');
   if (!process.env.R2_ACCOUNT_ID?.trim()) missingMandatoryVars.push('R2_ACCOUNT_ID');
   if (!process.env.R2_ACCESS_KEY_ID?.trim()) missingMandatoryVars.push('R2_ACCESS_KEY_ID');
   if (!process.env.R2_SECRET_ACCESS_KEY?.trim()) missingMandatoryVars.push('R2_SECRET_ACCESS_KEY');
@@ -45,7 +68,6 @@ export function getInfraStatus(): InfraStatus {
     r2Configured,
     encryptionKeyConfigured,
     cronSecretConfigured,
-    adminPasscodeConfigured,
     missingMandatoryVars,
   };
 }

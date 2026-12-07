@@ -1,5 +1,8 @@
-// In-memory session token holder (never stored in localStorage/sessionStorage)
+import { getActiveSupabaseAccessToken } from './lib/supabaseClient';
+
+// In-memory Supabase user access token holder (kept synced with Supabase Auth session).
 let authToken: string | null = null;
+let unauthorizedHandler: ((message: string) => void) | null = null;
 
 export function setAuthToken(token: string | null): void {
   authToken = token;
@@ -7,6 +10,64 @@ export function setAuthToken(token: string | null): void {
 
 export function getAuthToken(): string | null {
   return authToken;
+}
+
+export function setUnauthorizedHandler(handler: ((message: string) => void) | null): void {
+  unauthorizedHandler = handler;
+}
+
+export type ApiErrorSource = 'supabase' | 'backend' | 'hosting';
+
+function sanitizeClientErrorText(raw: string): string {
+  return raw
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/sb_secret_[A-Za-z0-9._-]+/gi, '[REDACTED]')
+    .replace(/sb_publishable_[A-Za-z0-9._-]+/gi, '[REDACTED]')
+    .replace(/eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{6,}/g, '[REDACTED]')
+    .replace(/\bBearer\s+\S+/gi, 'Bearer [REDACTED]')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 220);
+}
+
+export class ApiError extends Error {
+  status: number;
+  endpoint: string;
+  errorCode?: string;
+  errorCategory?: string;
+  errorSource: ApiErrorSource;
+  supabaseProjectHost?: string | null;
+
+  constructor(
+    message: string,
+    opts: {
+      status: number;
+      endpoint: string;
+      errorCode?: string;
+      errorCategory?: string;
+      errorSource: ApiErrorSource;
+      supabaseProjectHost?: string | null;
+    }
+  ) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = opts.status;
+    this.endpoint = opts.endpoint;
+    this.errorCode = opts.errorCode;
+    this.errorCategory = opts.errorCategory;
+    this.errorSource = opts.errorSource;
+    this.supabaseProjectHost = opts.supabaseProjectHost;
+  }
+}
+
+const PUBLIC_UNAUTH_PATHS = new Set(['/api/health', '/api/auth/status']);
+
+function isCloudRunProxyHost(): boolean {
+  if (typeof window === 'undefined') return false;
+  const host = window.location.hostname.toLowerCase();
+  return host.endsWith('.run.app');
 }
 
 export async function apiRequest<T>(
@@ -17,26 +78,127 @@ export async function apiRequest<T>(
   if (!headers.has('Content-Type') && options.body && typeof options.body === 'string') {
     headers.set('Content-Type', 'application/json');
   }
-  if (authToken) {
-    headers.set('Authorization', `Bearer ${authToken}`);
+  if (!headers.has('X-Requested-With')) {
+    headers.set('X-Requested-With', 'ClipMedia');
   }
 
-  const res = await fetch(path, {
-    ...options,
-    headers,
-  });
+  const normalizedPath = path.split('?')[0];
+  if (!PUBLIC_UNAUTH_PATHS.has(normalizedPath)) {
+    const liveToken = (await getActiveSupabaseAccessToken()) || authToken;
+    if (liveToken) {
+      authToken = liveToken;
+      // Always send X-ClipMedia-Auth so Google AI Studio Preview / Cloud Run proxy
+      // never intercepts non-Google JWTs on the Authorization header with HTTP 403.
+      if (!headers.has('X-ClipMedia-Auth')) {
+        headers.set('X-ClipMedia-Auth', liveToken);
+      }
+      if (!isCloudRunProxyHost() && !headers.has('Authorization')) {
+        headers.set('Authorization', `Bearer ${liveToken}`);
+      }
+    }
+  }
+
+  let res: Response;
+  try {
+    res = await fetch(path, {
+      ...options,
+      credentials: 'include',
+      headers,
+    });
+  } catch (err) {
+    throw new ApiError(
+      err instanceof Error ? `Gagal terhubung ke server API: ${err.message}` : 'Gagal terhubung ke server API.',
+      {
+        status: 0,
+        endpoint: path,
+        errorCode: 'NETWORK_ERROR',
+        errorCategory: 'network',
+        errorSource: 'hosting',
+      }
+    );
+  }
 
   const text = await res.text();
   let json: Record<string, unknown> = {};
-  try {
-    json = text ? (JSON.parse(text) as Record<string, unknown>) : {};
-  } catch {
-    // Non-JSON response
+  let invalidJsonResponse = false;
+  if (text && text.trim().length > 0) {
+    try {
+      const parsed = JSON.parse(text) as unknown;
+      if (parsed && typeof parsed === 'object') {
+        json = parsed as Record<string, unknown>;
+      } else {
+        invalidJsonResponse = true;
+      }
+    } catch {
+      invalidJsonResponse = true;
+    }
   }
 
   if (!res.ok) {
-    const errMsg = typeof json.error === 'string' ? json.error : `Permintaan gagal (${res.status})`;
-    throw new Error(errMsg);
+    const backendHeader = res.headers.get('x-clipmedia-source') === 'backend';
+    const rawSource = typeof json.errorSource === 'string' ? json.errorSource : null;
+    const errorSource: ApiErrorSource =
+      rawSource === 'supabase' || rawSource === 'backend' || rawSource === 'hosting'
+        ? rawSource
+        : backendHeader
+        ? 'backend'
+        : 'hosting';
+
+    const jsonErrMsg =
+      (typeof json.error === 'string' && json.error.trim()) ||
+      (typeof json.message === 'string' && json.message.trim()) ||
+      (typeof json.msg === 'string' && json.msg.trim()) ||
+      (typeof json.error_description === 'string' && json.error_description.trim()) ||
+      '';
+
+    const titleMatch = text.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+    const bodyFallback = titleMatch?.[1]
+      ? sanitizeClientErrorText(titleMatch[1])
+      : sanitizeClientErrorText(text);
+
+    const errMsg =
+      jsonErrMsg ||
+      (errorSource === 'hosting' && res.status === 403
+        ? `Akses ke ${path} ditolak (HTTP 403) oleh proxy/lingkungan hosting sebelum mencapai backend ClipMedia${bodyFallback ? `: ${bodyFallback}` : '.'}`
+        : bodyFallback
+        ? `HTTP ${res.status} (${path}): ${bodyFallback}`
+        : `Permintaan ke ${path} gagal dengan status HTTP ${res.status}.`);
+
+    const errorCode =
+      typeof json.errorCode === 'string'
+        ? json.errorCode
+        : typeof json.code === 'string'
+        ? json.code
+        : errorSource === 'hosting'
+        ? `HOSTING_HTTP_${res.status}`
+        : `HTTP_${res.status}`;
+
+    const endpoint = typeof json.endpoint === 'string' ? json.endpoint : path;
+
+    if (res.status === 401 && !path.startsWith('/api/auth/') && unauthorizedHandler) {
+      unauthorizedHandler(errMsg);
+    }
+    throw new ApiError(errMsg, {
+      status: res.status,
+      endpoint,
+      errorCode,
+      errorCategory: typeof json.errorCategory === 'string' ? json.errorCategory : errorSource === 'hosting' ? 'network' : undefined,
+      errorSource,
+      supabaseProjectHost: typeof json.supabaseProjectHost === 'string' ? json.supabaseProjectHost : null,
+    });
+  }
+
+  if (invalidJsonResponse) {
+    throw new ApiError(
+      `Server mengembalikan respons non-JSON yang tidak valid untuk ${path}.`,
+      {
+        status: res.status || 502,
+        endpoint: path,
+        errorCode: 'INVALID_API_RESPONSE',
+        errorCategory: 'network',
+        errorSource: 'hosting',
+      }
+    );
   }
 
   return json as T;

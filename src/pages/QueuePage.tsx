@@ -44,7 +44,7 @@ export function QueuePage({ timezone }: { timezone: string }) {
     setError(null);
     try {
       const res = await apiRequest<{ jobs: PublishJob[] }>('/api/queue');
-      setJobs(res.jobs);
+      setJobs(Array.isArray(res?.jobs) ? res.jobs : []);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal memuat antrean.');
     } finally {
@@ -342,11 +342,11 @@ export function QueuePage({ timezone }: { timezone: string }) {
                       </div>
                     </td>
                     <td className="py-3 px-4 align-top text-right whitespace-nowrap space-x-2">
-                      {job.published_url && (
+                      {job.published_url && /^https:\/\//i.test(job.published_url) && (
                         <a
                           href={job.published_url}
                           target="_blank"
-                          rel="noreferrer"
+                          rel="noopener noreferrer"
                           className="inline-flex items-center gap-1 text-amber-700 dark:text-yellow-400 hover:underline font-medium"
                         >
                           <span>Lihat</span>

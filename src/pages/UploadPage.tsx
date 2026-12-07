@@ -52,8 +52,8 @@ export function UploadPage({
     if (!silent) setLoading(true);
     try {
       const res = await apiRequest<ContentListResponse>('/api/content');
-      setItems(res.items);
-      setMuseStatus(res.museStatus);
+      setItems(Array.isArray(res?.items) ? res.items : []);
+      setMuseStatus(res?.museStatus ?? null);
     } catch (err) {
       if (!silent) {
         setError(err instanceof Error ? err.message : 'Gagal memuat daftar konten.');
