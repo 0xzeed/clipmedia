@@ -185,21 +185,35 @@ export interface HistoryItem {
   created_at: string;
 }
 
+export type ApiKeyStatus = 'active' | 'revoked' | 'expired';
+export type ApiKeyFilterStatus = 'all' | ApiKeyStatus;
+
 export interface ApiKeyItem {
   id: string;
   name: string;
   key_prefix: string;
   permissions_json: string;
+  permissions?: string[];
   allowed_group_ids_json: string;
+  allowed_group_ids?: string[];
   rate_limit_per_min: number;
   expires_at: string | null;
   last_used_at: string | null;
   revoked_at: string | null;
   created_at: string;
+  status?: ApiKeyStatus;
+}
+
+export interface ApiKeyCounts {
+  all: number;
+  active: number;
+  revoked: number;
+  expired: number;
 }
 
 export interface ApiActivityLog {
   id: string;
+  api_key_id?: string | null;
   method: string;
   path: string;
   status_code: number;
@@ -207,6 +221,15 @@ export interface ApiActivityLog {
   error_message: string | null;
   created_at: string;
   key_name: string | null;
+  key_prefix?: string | null;
+  key_deleted?: boolean;
+}
+
+export interface ApiKeysResponse {
+  apiKeys: ApiKeyItem[];
+  counts: ApiKeyCounts;
+  activityLogs: ApiActivityLog[];
+  syncedWithSupabase?: boolean;
 }
 
 export interface WebhookEndpointItem {

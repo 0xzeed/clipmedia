@@ -46,6 +46,16 @@ import {
   testSupabaseConnection,
 } from '../supabase.ts';
 import {
+  ALLOWED_API_KEY_SCOPES,
+  bulkDeleteInactiveWorkspaceApiKeys,
+  createWorkspaceApiKey,
+  deleteInactiveWorkspaceApiKey,
+  listWorkspaceApiKeys,
+  revokeWorkspaceApiKey,
+  sanitizeApiKeyError,
+} from '../apiKeys.ts';
+import type { ApiKeyFilterStatus } from '../apiKeys.ts';
+import {
   createOAuthAuthorizationUrl,
   exchangeOAuthCallback,
   PLATFORM_GUIDES,
@@ -1109,8 +1119,11 @@ export function createAppRouter(): express.Router {
 
     const apiKeyCount = (
       db
-        .prepare(`SELECT COUNT(*) AS cnt FROM api_keys WHERE workspace_id = ? AND revoked_at IS NULL`)
-        .get(wsId) as { cnt: number }
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM api_keys
+           WHERE workspace_id = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)`
+        )
+        .get(wsId, nowIso()) as { cnt: number }
     ).cnt;
 
     const lastAgentRequest = db
@@ -1731,8 +1744,11 @@ export function createAppRouter(): express.Router {
 
     const activeApiKeys = (
       db
-        .prepare(`SELECT COUNT(*) AS cnt FROM api_keys WHERE workspace_id = ? AND revoked_at IS NULL`)
-        .get(wsId) as { cnt: number }
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM api_keys
+           WHERE workspace_id = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)`
+        )
+        .get(wsId, nowIso()) as { cnt: number }
     ).cnt;
 
     const lastActivity =
@@ -2475,8 +2491,11 @@ export function createAppRouter(): express.Router {
 
     const activeApiKeys = (
       db
-        .prepare(`SELECT COUNT(*) AS cnt FROM api_keys WHERE workspace_id = ? AND revoked_at IS NULL`)
-        .get(wsId) as { cnt: number }
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM api_keys
+           WHERE workspace_id = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)`
+        )
+        .get(wsId, nowIso()) as { cnt: number }
     ).cnt;
     const totalApiKeys = (
       db.prepare(`SELECT COUNT(*) AS cnt FROM api_keys WHERE workspace_id = ?`).get(wsId) as { cnt: number }
@@ -2637,89 +2656,245 @@ export function createAppRouter(): express.Router {
   });
 
   // =========================================================================
-  // MUSE AI AGENT API KEYS & LOGS
+  // MUSE AI AGENT API KEYS & AUDIT LOGS (SUPER ADMIN ONLY)
   // =========================================================================
-  router.get('/api-keys', (req: AuthedRequest, res) => {
-    const wsId = req.session!.workspaceId;
-    const keys = db
-      .prepare(
-        `SELECT id, name, key_prefix, permissions_json, allowed_group_ids_json,
-                rate_limit_per_min, expires_at, last_used_at, revoked_at, created_at
-         FROM api_keys WHERE workspace_id = ? ORDER BY created_at DESC`
-      )
-      .all(wsId);
+  function ensureSuperAdminForApiKeys(req: AuthedRequest, res: Response): boolean {
+    if (!req.session || req.session.role !== 'super_admin') {
+      res.status(403).json({
+        error: 'Hanya Super Admin aktif yang berwenang mengelola API Key ClipMedia.',
+        errorCode: 'NOT_SUPER_ADMIN',
+        errorCategory: 'unauthorized_role',
+        errorSource: 'backend',
+      });
+      return false;
+    }
+    return true;
+  }
 
-    const logs = db
-      .prepare(
-        `SELECT l.id, l.method, l.path, l.status_code, l.duration_ms, l.error_message, l.created_at,
-                k.name AS key_name
-         FROM api_activity_logs l
-         LEFT JOIN api_keys k ON k.id = l.api_key_id
-         WHERE l.workspace_id = ?
-         ORDER BY l.created_at DESC LIMIT 50`
-      )
-      .all(wsId);
+  const uuidParamSchema = z.string().uuid('ID API Key tidak valid.');
 
-    res.json({ apiKeys: keys, activityLogs: logs });
+  router.get('/api-keys', async (req: AuthedRequest, res) => {
+    if (!ensureSuperAdminForApiKeys(req, res)) return;
+    const rawStatus = typeof req.query.status === 'string' ? req.query.status.trim().toLowerCase() : 'all';
+    const statusFilter: ApiKeyFilterStatus =
+      rawStatus === 'active' || rawStatus === 'revoked' || rawStatus === 'expired' ? rawStatus : 'all';
+
+    try {
+      const result = await listWorkspaceApiKeys({
+        workspaceId: req.session!.workspaceId,
+        userAccessToken: extractUserTokenFromRequest(req),
+        statusFilter,
+      });
+      if (!result.ok) {
+        res.status(result.httpStatus).json({
+          error: result.error,
+          errorCode: result.errorCode,
+          errorCategory: result.errorCategory,
+          errorSource: result.errorSource,
+        });
+        return;
+      }
+      res.json({
+        apiKeys: result.apiKeys,
+        counts: result.counts,
+        activityLogs: result.activityLogs,
+        syncedWithSupabase: result.syncedWithSupabase,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: sanitizeApiKeyError(err, 'Gagal memuat daftar API Key dari database.'),
+        errorCode: 'API_KEY_LIST_ERROR',
+        errorCategory: 'database',
+        errorSource: 'backend',
+      });
+    }
   });
 
   router.post('/api-keys', async (req: AuthedRequest, res) => {
+    if (!ensureSuperAdminForApiKeys(req, res)) return;
     const schema = z.object({
-      name: z.string().min(2).max(80),
-      permissions: z.array(z.string()).min(1),
+      name: z.string().trim().min(2, 'Nama API Key minimal 2 karakter.').max(80, 'Nama API Key maksimal 80 karakter.'),
+      permissions: z.array(z.enum(ALLOWED_API_KEY_SCOPES)).min(1, 'Pilih minimal satu scope izin.'),
       allowedGroupIds: z.array(z.string().uuid()).default([]),
       rateLimitPerMin: z.number().int().min(5).max(600).default(60),
       expiresInDays: z.number().int().min(1).max(3650).nullable().optional(),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Konfigurasi API key tidak valid.' });
+      res.status(400).json({
+        error: parsed.error.issues[0]?.message || 'Konfigurasi API key tidak valid.',
+        errorCode: 'INVALID_API_KEY_INPUT',
+        errorCategory: 'validation',
+        errorSource: 'backend',
+      });
       return;
     }
 
-    const rawSecret = `cf_live_${crypto.randomBytes(24).toString('hex')}`;
-    const keyHash = sha256Hex(rawSecret);
-    const keyPrefix = rawSecret.slice(0, 14);
-    const id = newId();
-    const expiresAt = parsed.data.expiresInDays
-      ? new Date(Date.now() + parsed.data.expiresInDays * 86400 * 1000).toISOString()
-      : null;
+    try {
+      const result = await createWorkspaceApiKey({
+        workspaceId: req.session!.workspaceId,
+        userAccessToken: extractUserTokenFromRequest(req),
+        name: parsed.data.name,
+        permissions: parsed.data.permissions,
+        allowedGroupIds: parsed.data.allowedGroupIds,
+        rateLimitPerMin: parsed.data.rateLimitPerMin,
+        expiresInDays: parsed.data.expiresInDays ?? null,
+      });
 
-    db.prepare(
-      `INSERT INTO api_keys (
-        id, workspace_id, name, key_prefix, key_hash, permissions_json,
-        allowed_group_ids_json, rate_limit_per_min, expires_at, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      id,
-      req.session!.workspaceId,
-      parsed.data.name,
-      keyPrefix,
-      keyHash,
-      JSON.stringify(parsed.data.permissions),
-      JSON.stringify(parsed.data.allowedGroupIds),
-      parsed.data.rateLimitPerMin,
-      expiresAt,
-      nowIso()
-    );
+      if (!result.ok) {
+        res.status(result.httpStatus).json({
+          error: result.error,
+          errorCode: result.errorCode,
+          errorCategory: result.errorCategory,
+          errorSource: result.errorSource,
+        });
+        return;
+      }
 
-    await syncAfterWrite(req.session!.workspaceId);
-    res.status(201).json({
-      id,
-      name: parsed.data.name,
-      keyPrefix,
-      plainTextKeyOnce: rawSecret,
-    });
+      res.status(201).json({
+        id: result.apiKey.id,
+        name: result.apiKey.name,
+        keyPrefix: result.apiKey.key_prefix,
+        apiKey: result.apiKey,
+        plainTextKeyOnce: result.plainTextKeyOnce,
+        persistedToSupabase: result.persistedToSupabase,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: sanitizeApiKeyError(err, 'Gagal membuat dan menyimpan API Key ke database.'),
+        errorCode: 'API_KEY_CREATE_ERROR',
+        errorCategory: 'database',
+        errorSource: 'backend',
+      });
+    }
   });
 
   router.post('/api-keys/:id/revoke', async (req: AuthedRequest, res) => {
-    db.prepare(`UPDATE api_keys SET revoked_at = ? WHERE id = ? AND workspace_id = ?`).run(
-      nowIso(),
-      req.params.id,
-      req.session!.workspaceId
-    );
-    await syncAfterWrite(req.session!.workspaceId);
-    res.json({ ok: true });
+    if (!ensureSuperAdminForApiKeys(req, res)) return;
+    const idCheck = uuidParamSchema.safeParse(req.params.id);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'ID API Key tidak valid.' });
+      return;
+    }
+
+    try {
+      const result = await revokeWorkspaceApiKey({
+        workspaceId: req.session!.workspaceId,
+        keyId: idCheck.data,
+        userAccessToken: extractUserTokenFromRequest(req),
+      });
+      if (!result.ok) {
+        res.status(result.httpStatus).json({
+          error: result.error,
+          errorCode: result.errorCode,
+          errorCategory: result.errorCategory,
+          errorSource: result.errorSource,
+        });
+        return;
+      }
+      res.json({
+        ok: true,
+        apiKey: result.apiKey,
+        alreadyRevoked: result.alreadyRevoked,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: sanitizeApiKeyError(err, 'Gagal mencabut API Key di database.'),
+        errorCode: 'API_KEY_REVOKE_ERROR',
+        errorCategory: 'database',
+        errorSource: 'backend',
+      });
+    }
+  });
+
+  const bulkDeleteApiKeysHandler = async (req: AuthedRequest, res: Response) => {
+    if (!ensureSuperAdminForApiKeys(req, res)) return;
+    const schema = z
+      .object({
+        ids: z.array(z.string().uuid()).max(200).optional(),
+        targetStatus: z.enum(['inactive', 'revoked', 'expired']).optional().default('inactive'),
+      })
+      .optional()
+      .default({ targetStatus: 'inactive' });
+
+    const parsed = schema.safeParse(req.body && Object.keys(req.body).length > 0 ? req.body : undefined);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Parameter penghapusan massal API Key tidak valid.' });
+      return;
+    }
+
+    try {
+      const result = await bulkDeleteInactiveWorkspaceApiKeys({
+        workspaceId: req.session!.workspaceId,
+        userAccessToken: extractUserTokenFromRequest(req),
+        requestedIds: parsed.data.ids,
+        targetStatus: parsed.data.targetStatus,
+      });
+      if (!result.ok) {
+        res.status(result.httpStatus).json({
+          error: result.error,
+          errorCode: result.errorCode,
+          errorCategory: result.errorCategory,
+          errorSource: result.errorSource,
+        });
+        return;
+      }
+      res.json({
+        ok: true,
+        deletedCount: result.deletedCount,
+        deletedIds: result.deletedIds,
+        skippedActiveCount: result.skippedActiveCount,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: sanitizeApiKeyError(err, 'Gagal menghapus massal API Key tidak aktif di database.'),
+        errorCode: 'API_KEY_BULK_DELETE_ERROR',
+        errorCategory: 'database',
+        errorSource: 'backend',
+      });
+    }
+  };
+
+  // Must be registered BEFORE DELETE /api-keys/:id so 'inactive' is never parsed as :id
+  router.delete('/api-keys/inactive', bulkDeleteApiKeysHandler);
+  router.post('/api-keys/bulk-delete', bulkDeleteApiKeysHandler);
+
+  router.delete('/api-keys/:id', async (req: AuthedRequest, res) => {
+    if (!ensureSuperAdminForApiKeys(req, res)) return;
+    const idCheck = uuidParamSchema.safeParse(req.params.id);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'ID API Key tidak valid.' });
+      return;
+    }
+
+    try {
+      const result = await deleteInactiveWorkspaceApiKey({
+        workspaceId: req.session!.workspaceId,
+        keyId: idCheck.data,
+        userAccessToken: extractUserTokenFromRequest(req),
+      });
+      if (!result.ok) {
+        res.status(result.httpStatus).json({
+          error: result.error,
+          errorCode: result.errorCode,
+          errorCategory: result.errorCategory,
+          errorSource: result.errorSource,
+        });
+        return;
+      }
+      res.json({
+        ok: true,
+        deletedId: result.deletedId,
+        name: result.name,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: sanitizeApiKeyError(err, 'Gagal menghapus permanen API Key di database.'),
+        errorCode: 'API_KEY_DELETE_ERROR',
+        errorCategory: 'database',
+        errorSource: 'backend',
+      });
+    }
   });
 
   // =========================================================================
@@ -2924,8 +3099,11 @@ export function createAppRouter(): express.Router {
         .prepare(`SELECT COUNT(*) AS accounts_count FROM social_accounts WHERE workspace_id = ?`)
         .get(wsId) as { accounts_count: number };
       const keys = db
-        .prepare(`SELECT COUNT(*) AS keys_count FROM api_keys WHERE workspace_id = ? AND revoked_at IS NULL`)
-        .get(wsId) as { keys_count: number };
+        .prepare(
+          `SELECT COUNT(*) AS keys_count FROM api_keys
+           WHERE workspace_id = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)`
+        )
+        .get(wsId, nowIso()) as { keys_count: number };
       dashboardProbeOk = true;
       dashboardProbeMsg = `Statistik aktif (${counts.jobs_count} job, ${accs.accounts_count} akun, ${keys.keys_count} API key aktif).`;
     } catch (err) {
@@ -2941,8 +3119,11 @@ export function createAppRouter(): express.Router {
       hashAlgorithm: 'SHA-256 (64 hex)',
       activeKeysCount: (
         db
-          .prepare(`SELECT COUNT(*) AS cnt FROM api_keys WHERE workspace_id = ? AND revoked_at IS NULL`)
-          .get(wsId) as { cnt: number }
+          .prepare(
+            `SELECT COUNT(*) AS cnt FROM api_keys
+             WHERE workspace_id = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)`
+          )
+          .get(wsId, nowIso()) as { cnt: number }
       ).cnt,
     };
 

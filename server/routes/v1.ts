@@ -10,13 +10,21 @@ import { createPresignedUpload, resolveSafeLocalPath, verifyStoredObject } from 
 import { validateExternalUrl } from '../ssrf.ts';
 import { dispatchWebhookEvent } from '../webhooks.ts';
 import { processPendingQueue } from '../queue.ts';
-import { flushPendingSync, hydrateApiKeyFromSupabase, scheduleBackgroundSync, syncAfterWrite } from '../sync.ts';
+import {
+  flushPendingSync,
+  recordApiActivityLogInSupabase,
+  scheduleBackgroundSync,
+  syncAfterWrite,
+  touchApiKeyLastUsedInSupabase,
+  verifyApiKeyFromSupabase,
+} from '../sync.ts';
 import { notifyTelegramPublishingScheduled, notifyTelegramVideoReceived } from '../telegram.ts';
 
 interface ApiKeyRow {
   id: string;
   workspace_id: string;
   name: string;
+  key_prefix: string;
   permissions_json: string;
   allowed_group_ids_json: string;
   rate_limit_per_min: number;
@@ -48,32 +56,50 @@ function checkRateLimit(keyId: string, limitPerMin: number): boolean {
 
 function logApiActivity(
   workspaceId: string,
-  apiKeyId: string | null,
+  apiKey: Pick<ApiKeyRow, 'id' | 'name' | 'key_prefix'> | null,
   req: Request,
   statusCode: number,
   startedAt: number,
   errorMessage?: string
 ): void {
+  const entry = {
+    id: newId(),
+    workspace_id: workspaceId,
+    api_key_id: apiKey?.id || null,
+    api_key_name: apiKey?.name || null,
+    api_key_prefix: apiKey?.key_prefix || null,
+    method: req.method,
+    path: req.originalUrl,
+    status_code: statusCode,
+    ip_address: req.ip || null,
+    duration_ms: Date.now() - startedAt,
+    error_message: errorMessage || null,
+    created_at: nowIso(),
+  };
   try {
     db.prepare(
       `INSERT INTO api_activity_logs (
-        id, workspace_id, api_key_id, method, path, status_code, ip_address, duration_ms, error_message, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        id, workspace_id, api_key_id, api_key_name, api_key_prefix, method, path,
+        status_code, ip_address, duration_ms, error_message, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
-      newId(),
-      workspaceId,
-      apiKeyId,
-      req.method,
-      req.originalUrl,
-      statusCode,
-      req.ip || null,
-      Date.now() - startedAt,
-      errorMessage || null,
-      nowIso()
+      entry.id,
+      entry.workspace_id,
+      entry.api_key_id,
+      entry.api_key_name,
+      entry.api_key_prefix,
+      entry.method,
+      entry.path,
+      entry.status_code,
+      entry.ip_address,
+      entry.duration_ms,
+      entry.error_message,
+      entry.created_at
     );
   } catch {
-    // Non-blocking audit log
+    // Non-blocking local audit log
   }
+  void recordApiActivityLogInSupabase(entry);
 }
 
 function requireApiKey(permission?: string) {
@@ -92,33 +118,38 @@ function requireApiKey(permission?: string) {
     }
 
     const hash = sha256Hex(token);
-    let keyRow = db
+
+    // Always verify authoritative API key state against Supabase when configured
+    // so revoked or permanently deleted keys are rejected immediately across all instances.
+    const remoteCheck = await verifyApiKeyFromSupabase(hash);
+    if (remoteCheck.checked && !remoteCheck.found) {
+      res.status(401).json({ error: 'API key tidak valid atau telah dihapus.' });
+      return;
+    }
+
+    const keyRow = db
       .prepare(`SELECT * FROM api_keys WHERE key_hash = ?`)
       .get(hash) as unknown as ApiKeyRow | undefined;
 
     if (!keyRow) {
-      // On serverless instances, hydrate newly created API keys from Supabase on demand
-      const hydrated = await hydrateApiKeyFromSupabase(hash);
-      if (hydrated) {
-        keyRow = db
-          .prepare(`SELECT * FROM api_keys WHERE key_hash = ?`)
-          .get(hash) as unknown as ApiKeyRow | undefined;
-      }
-    }
-
-    if (!keyRow || keyRow.revoked_at) {
       res.status(401).json({ error: 'API key tidak valid atau telah dicabut.' });
       return;
     }
 
-    if (keyRow.expires_at && new Date(keyRow.expires_at).getTime() < Date.now()) {
-      logApiActivity(keyRow.workspace_id, keyRow.id, req, 401, startedAt, 'API key kedaluwarsa');
+    if (keyRow.revoked_at) {
+      logApiActivity(keyRow.workspace_id, keyRow, req, 401, startedAt, 'API key telah dicabut');
+      res.status(401).json({ error: 'API key telah dicabut dan tidak dapat digunakan.' });
+      return;
+    }
+
+    if (keyRow.expires_at && new Date(keyRow.expires_at).getTime() <= Date.now()) {
+      logApiActivity(keyRow.workspace_id, keyRow, req, 401, startedAt, 'API key kedaluwarsa');
       res.status(401).json({ error: 'API key telah kedaluwarsa.' });
       return;
     }
 
     if (!checkRateLimit(keyRow.id, keyRow.rate_limit_per_min || 60)) {
-      logApiActivity(keyRow.workspace_id, keyRow.id, req, 429, startedAt, 'Rate limit terlampaui');
+      logApiActivity(keyRow.workspace_id, keyRow, req, 429, startedAt, 'Rate limit terlampaui');
       res.status(429).json({ error: 'Batas laju permintaan (rate limit) terlampaui.' });
       return;
     }
@@ -127,19 +158,25 @@ function requireApiKey(permission?: string) {
     const allowedGroups = JSON.parse(keyRow.allowed_group_ids_json || '[]') as string[];
 
     if (permission && !perms.includes(permission) && !perms.includes('*')) {
-      logApiActivity(keyRow.workspace_id, keyRow.id, req, 403, startedAt, `Izin ${permission} tidak dimiliki`);
+      logApiActivity(keyRow.workspace_id, keyRow, req, 403, startedAt, `Izin ${permission} tidak dimiliki`);
       res.status(403).json({ error: `API key tidak memiliki izin '${permission}'.` });
       return;
     }
 
-    db.prepare(`UPDATE api_keys SET last_used_at = ? WHERE id = ?`).run(nowIso(), keyRow.id);
+    const usedAt = nowIso();
+    db.prepare(`UPDATE api_keys SET last_used_at = ? WHERE id = ?`).run(usedAt, keyRow.id);
+    if (IS_SERVERLESS) {
+      await touchApiKeyLastUsedInSupabase(keyRow.id, usedAt).catch(() => undefined);
+    } else {
+      void touchApiKeyLastUsedInSupabase(keyRow.id, usedAt);
+    }
 
     req.apiKey = keyRow;
     req.apiPermissions = perms;
     req.allowedGroupIds = allowedGroups;
 
     res.on('finish', () => {
-      logApiActivity(keyRow.workspace_id, keyRow.id, req, res.statusCode, startedAt);
+      logApiActivity(keyRow.workspace_id, keyRow, req, res.statusCode, startedAt);
     });
 
     next();

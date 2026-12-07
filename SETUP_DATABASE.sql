@@ -330,11 +330,15 @@ create table if not exists public.api_keys (
 );
 
 create index if not exists idx_api_keys_workspace on public.api_keys (workspace_id, revoked_at);
+create index if not exists idx_api_keys_ws_status on public.api_keys (workspace_id, revoked_at, expires_at);
+create index if not exists idx_api_keys_ws_created on public.api_keys (workspace_id, created_at desc);
 
 create table if not exists public.api_activity_logs (
   id uuid primary key default gen_random_uuid(),
   workspace_id uuid not null references public.workspaces(id) on delete cascade,
   api_key_id uuid references public.api_keys(id) on delete set null,
+  api_key_name text,
+  api_key_prefix text,
   method text not null,
   path text not null,
   status_code integer not null,
@@ -344,7 +348,32 @@ create table if not exists public.api_activity_logs (
   created_at timestamptz not null default now()
 );
 
+alter table public.api_activity_logs add column if not exists api_key_name text;
+alter table public.api_activity_logs add column if not exists api_key_prefix text;
+
 create index if not exists idx_api_activity_logs_ws on public.api_activity_logs (workspace_id, created_at desc);
+create index if not exists idx_api_activity_logs_key_id on public.api_activity_logs (api_key_id) where api_key_id is not null;
+
+create or replace function public.preserve_api_key_audit_snapshot()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  update public.api_activity_logs
+  set
+    api_key_name = coalesce(api_key_name, old.name),
+    api_key_prefix = coalesce(api_key_prefix, old.key_prefix)
+  where api_key_id = old.id;
+  return old;
+end;
+$$;
+
+drop trigger if exists trg_api_keys_preserve_audit_snapshot on public.api_keys;
+create trigger trg_api_keys_preserve_audit_snapshot
+  before delete on public.api_keys
+  for each row execute function public.preserve_api_key_audit_snapshot();
 
 -- ----------------------------------------------------------------------------
 -- 8. OUTBOUND SIGNED WEBHOOKS
@@ -726,17 +755,53 @@ create policy "Workspace scoped publish_logs" on public.publish_logs
   using (workspace_id = public.current_workspace_id())
   with check (workspace_id = public.current_workspace_id());
 
+revoke all on table public.api_keys from public, anon;
+revoke all on table public.api_activity_logs from public, anon;
+grant select, insert, update, delete on table public.api_keys to authenticated;
+grant all on table public.api_keys to service_role;
+grant select, insert on table public.api_activity_logs to authenticated;
+grant all on table public.api_activity_logs to service_role;
+grant execute on function public.is_super_admin() to authenticated, service_role;
+grant execute on function public.current_workspace_id() to authenticated, service_role;
+
 drop policy if exists "Workspace scoped api_keys" on public.api_keys;
-create policy "Workspace scoped api_keys" on public.api_keys
-  for all to authenticated
-  using (workspace_id = public.current_workspace_id())
-  with check (workspace_id = public.current_workspace_id());
+drop policy if exists "Super admin select api_keys" on public.api_keys;
+drop policy if exists "Super admin insert api_keys" on public.api_keys;
+drop policy if exists "Super admin update api_keys" on public.api_keys;
+drop policy if exists "Super admin delete inactive api_keys" on public.api_keys;
+
+create policy "Super admin select api_keys" on public.api_keys
+  for select to authenticated
+  using (public.is_super_admin() and workspace_id = public.current_workspace_id());
+
+create policy "Super admin insert api_keys" on public.api_keys
+  for insert to authenticated
+  with check (public.is_super_admin() and workspace_id = public.current_workspace_id());
+
+create policy "Super admin update api_keys" on public.api_keys
+  for update to authenticated
+  using (public.is_super_admin() and workspace_id = public.current_workspace_id())
+  with check (public.is_super_admin() and workspace_id = public.current_workspace_id());
+
+create policy "Super admin delete inactive api_keys" on public.api_keys
+  for delete to authenticated
+  using (
+    public.is_super_admin()
+    and workspace_id = public.current_workspace_id()
+    and (revoked_at is not null or (expires_at is not null and expires_at <= now()))
+  );
 
 drop policy if exists "Workspace scoped api_activity_logs" on public.api_activity_logs;
-create policy "Workspace scoped api_activity_logs" on public.api_activity_logs
-  for all to authenticated
-  using (workspace_id = public.current_workspace_id())
-  with check (workspace_id = public.current_workspace_id());
+drop policy if exists "Super admin select api_activity_logs" on public.api_activity_logs;
+drop policy if exists "Super admin insert api_activity_logs" on public.api_activity_logs;
+
+create policy "Super admin select api_activity_logs" on public.api_activity_logs
+  for select to authenticated
+  using (public.is_super_admin() and workspace_id = public.current_workspace_id());
+
+create policy "Super admin insert api_activity_logs" on public.api_activity_logs
+  for insert to authenticated
+  with check (public.is_super_admin() and workspace_id = public.current_workspace_id());
 
 drop policy if exists "Workspace scoped webhook_endpoints" on public.webhook_endpoints;
 create policy "Workspace scoped webhook_endpoints" on public.webhook_endpoints

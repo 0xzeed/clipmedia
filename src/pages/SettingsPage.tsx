@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Activity, Check, Copy, Database, ExternalLink, HardDrive, Plus, RefreshCw, Save, Trash2 } from 'lucide-react';
 import { apiRequest, formatBytes, formatDateId } from '../api';
+import { ApiKeyManager } from '../components/ApiKeyManager';
 import type {
   AccountGroup,
   AppSettings,
@@ -458,6 +459,11 @@ export function SettingsPage({
           </button>
         </div>
       </form>
+
+      {/* API Key Management */}
+      <div className="p-5 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800">
+        <ApiKeyManager timezone={settings.timezone} groups={groups} />
+      </div>
 
       {/* Temporary Storage Management */}
       <div className="p-5 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 space-y-4">

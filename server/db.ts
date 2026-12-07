@@ -299,6 +299,8 @@ export function initDatabase(): void {
       id TEXT PRIMARY KEY,
       workspace_id TEXT NOT NULL,
       api_key_id TEXT,
+      api_key_name TEXT,
+      api_key_prefix TEXT,
       method TEXT NOT NULL,
       path TEXT NOT NULL,
       status_code INTEGER NOT NULL,
@@ -431,6 +433,14 @@ export function initDatabase(): void {
   }
   if (!workspaceCols.some((col) => col.name === 'archived_at')) {
     db.exec(`ALTER TABLE workspaces ADD COLUMN archived_at TEXT;`);
+  }
+
+  const activityLogCols = db.prepare(`PRAGMA table_info(api_activity_logs)`).all() as Array<{ name: string }>;
+  if (!activityLogCols.some((col) => col.name === 'api_key_name')) {
+    db.exec(`ALTER TABLE api_activity_logs ADD COLUMN api_key_name TEXT;`);
+  }
+  if (!activityLogCols.some((col) => col.name === 'api_key_prefix')) {
+    db.exec(`ALTER TABLE api_activity_logs ADD COLUMN api_key_prefix TEXT;`);
   }
 }
 

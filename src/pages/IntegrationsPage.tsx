@@ -9,7 +9,6 @@ import {
   Check,
   Copy,
   ExternalLink,
-  KeyRound,
   Link2,
   MessageSquare,
   PlaySquare,
@@ -21,11 +20,10 @@ import {
   Webhook,
 } from 'lucide-react';
 import { apiRequest, formatDateId } from '../api';
+import { ApiKeyManager } from '../components/ApiKeyManager';
 import { PlatformIcon, StatusIndicator } from '../components/PlatformIcons';
 import type {
   AccountGroup,
-  ApiActivityLog,
-  ApiKeyItem,
   IntegrationItem,
   MuseTestResult,
   PageId,
@@ -40,14 +38,6 @@ import type {
   WebhookDeliveryItem,
   WebhookEndpointItem,
 } from '../types';
-
-const API_PERMISSIONS = [
-  { id: 'media:write', label: 'Unggah Media (Presign & Complete)' },
-  { id: 'publish:write', label: 'Publikasi, Jadwal & Retry' },
-  { id: 'accounts:read', label: 'Baca Daftar Akun & Grup' },
-  { id: 'jobs:read', label: 'Pantau Status Antrean' },
-  { id: 'history:read', label: 'Baca Riwayat Publikasi' },
-];
 
 const WEBHOOK_EVENTS = [
   'publishing.completed',
@@ -134,8 +124,6 @@ export function IntegrationsPage({
   const [productionUrl, setProductionUrl] = useState<string | null>(null);
   const [oauthReady, setOauthReady] = useState(false);
   const [groups, setGroups] = useState<AccountGroup[]>([]);
-  const [apiKeys, setApiKeys] = useState<ApiKeyItem[]>([]);
-  const [apiLogs, setApiLogs] = useState<ApiActivityLog[]>([]);
   const [webhooks, setWebhooks] = useState<WebhookEndpointItem[]>([]);
   const [deliveries, setDeliveries] = useState<WebhookDeliveryItem[]>([]);
   const [editingPlatform, setEditingPlatform] = useState<IntegrationItem | null>(null);
@@ -145,14 +133,6 @@ export function IntegrationsPage({
   const [copiedText, setCopiedText] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-
-  // API key form
-  const [keyName, setKeyName] = useState('');
-  const [keyPerms, setKeyPerms] = useState<string[]>(API_PERMISSIONS.map((p) => p.id));
-  const [keyGroupIds, setKeyGroupIds] = useState<string[]>([]);
-  const [keyRateLimit, setKeyRateLimit] = useState(60);
-  const [keyExpiryDays, setKeyExpiryDays] = useState<string>('90');
-  const [createdKeyOnce, setCreatedKeyOnce] = useState<string | null>(null);
 
   // Webhook form
   const [whName, setWhName] = useState('');
@@ -178,14 +158,13 @@ export function IntegrationsPage({
 
   const loadAll = async () => {
     try {
-      const [intRes, accRes, keyRes, whRes, tgRes] = await Promise.all([
+      const [intRes, accRes, whRes, tgRes] = await Promise.all([
         apiRequest<{
           integrations: IntegrationItem[];
           productionUrl: string | null;
           oauthReady: boolean;
         }>('/api/integrations'),
         apiRequest<{ groups: AccountGroup[] }>('/api/accounts'),
-        apiRequest<{ apiKeys: ApiKeyItem[]; activityLogs: ApiActivityLog[] }>('/api/api-keys'),
         apiRequest<{ endpoints: WebhookEndpointItem[]; deliveries: WebhookDeliveryItem[] }>('/api/webhooks'),
         apiRequest<TelegramIntegrationResponse>('/api/integrations/telegram'),
       ]);
@@ -193,8 +172,6 @@ export function IntegrationsPage({
       setProductionUrl(intRes.productionUrl ?? null);
       setOauthReady(Boolean(intRes.oauthReady));
       setGroups(accRes.groups);
-      setApiKeys(keyRes.apiKeys);
-      setApiLogs(keyRes.activityLogs);
       setWebhooks(whRes.endpoints);
       setDeliveries(whRes.deliveries);
       setTelegramConfig(tgRes.config);
@@ -317,34 +294,6 @@ export function IntegrationsPage({
     } finally {
       setTestingMuse(false);
     }
-  };
-
-  const handleGenerateApiKey = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError(null);
-    setCreatedKeyOnce(null);
-    try {
-      const res = await apiRequest<{ plainTextKeyOnce: string }>('/api/api-keys', {
-        method: 'POST',
-        body: JSON.stringify({
-          name: keyName.trim(),
-          permissions: keyPerms,
-          allowedGroupIds: keyGroupIds,
-          rateLimitPerMin: keyRateLimit,
-          expiresInDays: keyExpiryDays ? Number(keyExpiryDays) : null,
-        }),
-      });
-      setCreatedKeyOnce(res.plainTextKeyOnce);
-      setKeyName('');
-      await loadAll();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Gagal membuat API key.');
-    }
-  };
-
-  const handleRevokeKey = async (id: string) => {
-    await apiRequest(`/api/api-keys/${id}/revoke`, { method: 'POST' });
-    await loadAll();
   };
 
   const handleCreateWebhook = async (e: React.FormEvent) => {
@@ -998,182 +947,12 @@ curl -X POST "${activeApiBaseUrl}/jobs/JOB_UUID/retry" \\
           </div>
         </div>
 
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-          <form
-            onSubmit={handleGenerateApiKey}
-            className="lg:col-span-5 p-5 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 space-y-4"
-          >
-            <h3 className="text-xs font-semibold flex items-center gap-2">
-              <KeyRound className="w-3.5 h-3.5" />
-              <span>Buat API Key Baru</span>
-            </h3>
-
-            {createdKeyOnce && (
-              <div className="p-3 rounded-lg bg-amber-50 dark:bg-yellow-950/30 border border-amber-300 dark:border-yellow-800 space-y-1.5">
-                <p className="text-[11px] font-semibold text-amber-900 dark:text-yellow-300">
-                  Salin API key ini sekarang (hanya ditampilkan satu kali):
-                </p>
-                <div className="flex items-center justify-between gap-2">
-                  <code className="text-[11px] font-mono-tabular break-all">{createdKeyOnce}</code>
-                  <button
-                    type="button"
-                    onClick={() => void copyValue(createdKeyOnce, 'new-key')}
-                    className="px-2 py-1 text-[11px] font-semibold rounded bg-yellow-400 text-zinc-950 shrink-0"
-                  >
-                    {copiedText === 'new-key' ? 'Tersalin' : 'Salin'}
-                  </button>
-                </div>
-              </div>
-            )}
-
-            <div>
-              <label className="block text-xs font-medium mb-1">Nama Kunci API</label>
-              <input
-                type="text"
-                required
-                value={keyName}
-                onChange={(e) => setKeyName(e.target.value)}
-                placeholder="Contoh: Muse Production Agent"
-                className="w-full px-3 py-2 text-xs rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs font-medium mb-1.5">Izin (Scopes)</label>
-              <div className="space-y-1.5">
-                {API_PERMISSIONS.map((p) => (
-                  <label key={p.id} className="flex items-center gap-2 text-xs cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={keyPerms.includes(p.id)}
-                      onChange={() =>
-                        setKeyPerms((prev) =>
-                          prev.includes(p.id) ? prev.filter((x) => x !== p.id) : [...prev, p.id]
-                        )
-                      }
-                    />
-                    <span>{p.label}</span>
-                  </label>
-                ))}
-              </div>
-            </div>
-
-            {groups.length > 0 && (
-              <div>
-                <label className="block text-xs font-medium mb-1">Batasi ke Grup Akun (Opsional)</label>
-                <div className="flex flex-wrap gap-1.5">
-                  {groups.map((g) => {
-                    const active = keyGroupIds.includes(g.id);
-                    return (
-                      <button
-                        key={g.id}
-                        type="button"
-                        onClick={() =>
-                          setKeyGroupIds((prev) =>
-                            prev.includes(g.id) ? prev.filter((x) => x !== g.id) : [...prev, g.id]
-                          )
-                        }
-                        className={`px-2.5 py-1 text-[11px] rounded border ${
-                          active
-                            ? 'bg-yellow-400/20 border-yellow-400'
-                            : 'border-zinc-200 dark:border-zinc-800'
-                        }`}
-                      >
-                        {g.name}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="block text-xs font-medium mb-1">Rate Limit / Menit</label>
-                <input
-                  type="number"
-                  min={5}
-                  max={600}
-                  value={keyRateLimit}
-                  onChange={(e) => setKeyRateLimit(Number(e.target.value) || 60)}
-                  className="w-full px-3 py-1.5 text-xs rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 font-mono-tabular"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium mb-1">Kedaluwarsa (Hari)</label>
-                <input
-                  type="number"
-                  min={1}
-                  max={3650}
-                  value={keyExpiryDays}
-                  onChange={(e) => setKeyExpiryDays(e.target.value)}
-                  className="w-full px-3 py-1.5 text-xs rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 font-mono-tabular"
-                />
-              </div>
-            </div>
-
-            <button
-              type="submit"
-              disabled={!keyName.trim() || keyPerms.length === 0}
-              className="w-full py-2 px-3 text-xs font-semibold rounded-lg bg-yellow-400 hover:bg-yellow-300 text-zinc-950 disabled:opacity-50"
-            >
-              Generate API Key
-            </button>
-          </form>
-
-          <div className="lg:col-span-7 p-5 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 space-y-4">
-            <h3 className="text-xs font-semibold">Daftar API Key & Log Aktivitas Agen</h3>
-
-            {apiKeys.length === 0 ? (
-              <p className="text-xs text-zinc-500 py-4">
-                Belum ada API key yang dibuat. Integrasi Muse bersifat opsional hingga Anda siap menghubungkannya.
-              </p>
-            ) : (
-              <div className="divide-y divide-zinc-200 dark:divide-zinc-800">
-                {apiKeys.map((k) => (
-                  <div key={k.id} className="py-2.5 flex items-center justify-between gap-3 text-xs">
-                    <div className="min-w-0">
-                      <p className="font-semibold truncate">{k.name}</p>
-                      <p className="text-zinc-500 font-mono-tabular">
-                        {k.key_prefix}•••• · Terakhir dipakai: {formatDateId(k.last_used_at, timezone)}
-                        {k.revoked_at ? ' · Dicabut' : ''}
-                      </p>
-                    </div>
-                    {!k.revoked_at && (
-                      <button
-                        type="button"
-                        onClick={() => void handleRevokeKey(k.id)}
-                        className="px-2.5 py-1 rounded border border-red-200 dark:border-red-900 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 shrink-0"
-                      >
-                        Cabut
-                      </button>
-                    )}
-                  </div>
-                ))}
-              </div>
-            )}
-
-            <div className="pt-3 border-t border-zinc-200 dark:border-zinc-800 space-y-2">
-              <p className="text-xs font-semibold">Log Permintaan API Terbaru</p>
-              {apiLogs.length === 0 ? (
-                <p className="text-xs text-zinc-500">Belum ada permintaan masuk dari agen eksternal.</p>
-              ) : (
-                <div className="max-h-40 overflow-y-auto divide-y divide-zinc-200 dark:divide-zinc-800 text-[11px] font-mono-tabular">
-                  {apiLogs.map((l) => (
-                    <div key={l.id} className="py-1.5 flex items-center justify-between gap-2">
-                      <span className="truncate">
-                        {l.method} {l.path}
-                      </span>
-                      <span className={l.status_code >= 400 ? 'text-red-500' : 'text-emerald-600 dark:text-emerald-400'}>
-                        {l.status_code} · {l.duration_ms ?? 0}ms
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
+        <ApiKeyManager
+          timezone={timezone}
+          groups={groups}
+          title="Manajemen API Key Muse & Log Aktivitas"
+          subtitle="Kelola API Key REST API v1 dengan filter status, pencabutan langsung, penghapusan permanen kunci nonaktif, dan riwayat audit persisten."
+        />
       </section>
 
       {/* Section 3: Telegram Bot Outgoing Notifications (Shared with Muse) */}

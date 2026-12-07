@@ -447,7 +447,37 @@ export async function syncWorkspaceToSupabase(workspaceId?: string): Promise<Sup
     const activityLogs = db
       .prepare(`SELECT * FROM api_activity_logs ${wsFilter} ORDER BY created_at DESC LIMIT 500`)
       .all(...wsArgs) as Array<Record<string, unknown>>;
-    await upsertBatch('api_activity_logs', activityLogs, 'id');
+    if (!activityLogs.length) {
+      syncedCounts.api_activity_logs = 0;
+    } else {
+      const { error: logErr } = await admin
+        .from('api_activity_logs')
+        .upsert(activityLogs, { onConflict: 'id' });
+      if (
+        logErr &&
+        ((logErr as { code?: string }).code === 'PGRST204' ||
+          /api_key_name|api_key_prefix|column.*api_activity_logs/i.test(logErr.message || ''))
+      ) {
+        const legacyLogs = activityLogs.map((l) => ({
+          id: l.id,
+          workspace_id: l.workspace_id,
+          api_key_id: l.api_key_id ?? null,
+          method: l.method,
+          path: l.path,
+          status_code: l.status_code,
+          ip_address: l.ip_address ?? null,
+          duration_ms: l.duration_ms ?? null,
+          error_message: l.error_message ?? null,
+          created_at: l.created_at,
+        }));
+        await upsertBatch('api_activity_logs', legacyLogs, 'id');
+      } else if (logErr) {
+        errors.push(`api_activity_logs: ${sanitizeSupabaseErrorMessage(logErr.message)}`);
+        syncedCounts.api_activity_logs = 0;
+      } else {
+        syncedCounts.api_activity_logs = activityLogs.length;
+      }
+    }
 
     // 10. Webhooks & deliveries
     const webhooks = db
@@ -1091,12 +1121,14 @@ export async function hydrateFromSupabase(): Promise<{
       for (const al of apiActivityLogs) {
         db.prepare(
           `INSERT OR REPLACE INTO api_activity_logs (
-            id, workspace_id, api_key_id, method, path, status_code, ip_address, duration_ms, error_message, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            id, workspace_id, api_key_id, api_key_name, api_key_prefix, method, path, status_code, ip_address, duration_ms, error_message, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         ).run(
           al.id as string,
           al.workspace_id as string,
           (al.api_key_id as string) ?? null,
+          (al.api_key_name as string) ?? null,
+          (al.api_key_prefix as string) ?? null,
           al.method as string,
           al.path as string,
           Number(al.status_code),
@@ -1506,18 +1538,42 @@ export async function syncProfilesAndWorkspacesFromSupabase(): Promise<{
  * so Muse REST API requests work immediately across Vercel serverless instances.
  */
 export async function hydrateApiKeyFromSupabase(keyHash: string): Promise<boolean> {
+  const result = await verifyApiKeyFromSupabase(keyHash);
+  return result.checked && result.found;
+}
+
+/**
+ * Verifies an API key's authoritative state directly against Supabase (when configured)
+ * so revoked or permanently deleted keys are immediately rejected even across warm
+ * serverless instances or cached local SQLite mirrors.
+ */
+export async function verifyApiKeyFromSupabase(keyHash: string): Promise<{
+  checked: boolean;
+  found: boolean;
+}> {
   const admin = createSupabaseAdminClient();
-  if (!admin) return false;
+  if (!admin) {
+    return { checked: false, found: false };
+  }
   try {
     const { data, error } = await admin
       .from('api_keys')
       .select('*')
       .eq('key_hash', keyHash)
       .maybeSingle();
-    if (error || !data) return false;
+
+    if (error) {
+      // Do not silently delete local state on transient network/DB errors
+      return { checked: false, found: false };
+    }
+
+    if (!data) {
+      // Key does not exist in Supabase (e.g. permanently deleted) -> evict stale local cache immediately
+      db.prepare(`DELETE FROM api_keys WHERE key_hash = ?`).run(keyHash);
+      return { checked: true, found: false };
+    }
 
     const ak = data as Record<string, unknown>;
-    // Ensure workspace exists in local SQLite mirror before inserting API key
     const wsExists = db.prepare(`SELECT id FROM workspaces WHERE id = ?`).get(ak.workspace_id as string);
     if (!wsExists) {
       await hydrateFromSupabase();
@@ -1547,8 +1603,59 @@ export async function hydrateApiKeyFromSupabase(keyHash: string): Promise<boolea
     } finally {
       db.exec('PRAGMA foreign_keys = ON;');
     }
-    return true;
+    return { checked: true, found: true };
   } catch {
-    return false;
+    return { checked: false, found: false };
+  }
+}
+
+export async function touchApiKeyLastUsedInSupabase(keyId: string, timestampIso: string): Promise<void> {
+  const admin = createSupabaseAdminClient();
+  if (!admin) return;
+  try {
+    await admin.from('api_keys').update({ last_used_at: timestampIso }).eq('id', keyId);
+  } catch {
+    // Non-blocking usage timestamp mirror
+  }
+}
+
+export async function recordApiActivityLogInSupabase(entry: {
+  id: string;
+  workspace_id: string;
+  api_key_id: string | null;
+  api_key_name: string | null;
+  api_key_prefix: string | null;
+  method: string;
+  path: string;
+  status_code: number;
+  ip_address: string | null;
+  duration_ms: number;
+  error_message: string | null;
+  created_at: string;
+}): Promise<void> {
+  const admin = createSupabaseAdminClient();
+  if (!admin) return;
+  try {
+    const { error } = await admin.from('api_activity_logs').insert(entry);
+    if (
+      error &&
+      ((error as { code?: string }).code === 'PGRST204' ||
+        /api_key_name|api_key_prefix/i.test(error.message || ''))
+    ) {
+      await admin.from('api_activity_logs').insert({
+        id: entry.id,
+        workspace_id: entry.workspace_id,
+        api_key_id: entry.api_key_id,
+        method: entry.method,
+        path: entry.path,
+        status_code: entry.status_code,
+        ip_address: entry.ip_address,
+        duration_ms: entry.duration_ms,
+        error_message: entry.error_message,
+        created_at: entry.created_at,
+      });
+    }
+  } catch {
+    // Non-blocking audit mirror
   }
 }
