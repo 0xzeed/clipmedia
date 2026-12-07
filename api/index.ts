@@ -1,13 +1,13 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import dotenv from 'dotenv';
-import { createClipMediaExpressApp, ensureBackendReady } from '../server/app.ts';
+import { createClipMediaExpressApp, ensureLocalDatabaseInitialized } from '../server/app.ts';
 
 dotenv.config();
 
 const app = createClipMediaExpressApp();
 
 export default async function handler(req: IncomingMessage, res: ServerResponse): Promise<void> {
-  await ensureBackendReady();
+  ensureLocalDatabaseInitialized();
   await new Promise<void>((resolve, reject) => {
     let settled = false;
     const done = () => {

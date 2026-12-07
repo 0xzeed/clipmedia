@@ -1,19 +1,104 @@
 import { useState } from 'react';
-import { Lock, Moon, Play, Sun, AlertTriangle, Info } from 'lucide-react';
-import { apiRequest, setAuthToken } from '../api';
+import { Lock, Moon, Play, Sun, AlertTriangle } from 'lucide-react';
+import { ApiError, setAuthToken } from '../api';
+import {
+  fetchVerifiedSuperAdminProfileDirect,
+  getBrowserSupabaseClient,
+  initBrowserSupabaseClient,
+} from '../lib/supabaseClient';
 import type { InfraStatus, UserProfile } from '../types';
 
 interface AuthGateProps {
-  initialized: boolean;
+  supabaseUrl?: string | null;
+  supabaseAnonKey?: string | null;
+  supabaseAuthConfigured?: boolean;
+  supabaseProjectHost?: string | null;
+  supabaseUrlError?: string | null;
   sessionNotice?: string | null;
   infra: InfraStatus;
   theme: 'light' | 'dark';
   onToggleTheme: () => void;
-  onAuthenticated: (profile: UserProfile) => void;
+  onAuthenticated: (profile: UserProfile, productionUrl?: string | null) => void;
+}
+
+const ERROR_CATEGORY_LABELS: Record<string, string> = {
+  auth: 'Autentikasi Gagal',
+  rls: 'Kebijakan RLS Supabase',
+  schema: 'Kesalahan Skema Database',
+  database: 'Kesalahan Database Supabase',
+  network: 'Kesalahan Jaringan / Proxy',
+  config: 'Konfigurasi Supabase',
+  missing_profile: 'Profil Tidak Ditemukan',
+  unauthorized_role: 'Akses Super Admin Ditolak',
+  inactive_workspace: 'Workspace Tidak Aktif',
+};
+
+const ERROR_SOURCE_LABELS: Record<string, string> = {
+  supabase: 'Supabase',
+  backend: 'Backend ClipMedia',
+  hosting: 'Lingkungan Hosting / Proxy',
+};
+
+function classifySupabaseClientAuthError(err: { message?: string; status?: number; code?: string }): {
+  message: string;
+  code: string;
+  category: string;
+  status: number;
+} {
+  const msg = (err.message || '').trim();
+  const lower = msg.toLowerCase();
+  const codeLower = (err.code || '').toLowerCase();
+
+  if (lower.includes('failed to fetch') || lower.includes('network') || lower.includes('fetch failed')) {
+    return {
+      message: `Gagal menghubungi layanan Supabase Auth: ${msg || 'Koneksi jaringan terputus.'}`,
+      code: 'SUPABASE_NETWORK_ERROR',
+      category: 'network',
+      status: err.status || 503,
+    };
+  }
+  if (codeLower === 'email_not_confirmed' || lower.includes('email not confirmed')) {
+    return {
+      message: 'Email akun Super Admin belum dikonfirmasi di Supabase Authentication.',
+      code: 'EMAIL_NOT_CONFIRMED',
+      category: 'auth',
+      status: 403,
+    };
+  }
+  if (
+    codeLower === 'invalid_credentials' ||
+    lower.includes('invalid login credentials') ||
+    lower.includes('invalid email or password')
+  ) {
+    return {
+      message: 'Email atau kata sandi Super Admin salah.',
+      code: 'INVALID_CREDENTIALS',
+      category: 'auth',
+      status: 401,
+    };
+  }
+  if (lower.includes('invalid api key') || lower.includes('no api key')) {
+    return {
+      message: `Konfigurasi kunci publik Supabase ditolak: ${msg}`,
+      code: 'SUPABASE_CONFIG_ERROR',
+      category: 'config',
+      status: err.status || 503,
+    };
+  }
+  return {
+    message: msg || 'Autentikasi Supabase gagal.',
+    code: err.code ? String(err.code).toUpperCase() : 'SUPABASE_AUTH_ERROR',
+    category: 'auth',
+    status: err.status || 401,
+  };
 }
 
 export function AuthGate({
-  initialized,
+  supabaseUrl,
+  supabaseAnonKey,
+  supabaseAuthConfigured,
+  supabaseProjectHost,
+  supabaseUrlError,
   sessionNotice,
   infra,
   theme,
@@ -23,33 +108,121 @@ export function AuthGate({
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [errorState, setErrorState] = useState<{
+    message: string;
+    status?: number;
+    errorCode?: string;
+    endpoint?: string;
+    source?: string;
+    category?: string;
+    projectHost?: string | null;
+  } | null>(null);
   const [showInfraDetails, setShowInfraDetails] = useState(false);
+
+  const authReady = Boolean(
+    (supabaseAuthConfigured ?? infra.supabaseConfigured) &&
+      supabaseUrl &&
+      supabaseAnonKey &&
+      !supabaseUrlError
+  );
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setError(null);
+    setErrorState(null);
     setLoading(true);
     try {
-      const res = await apiRequest<{ token: string; profile: UserProfile }>('/api/auth/login', {
-        method: 'POST',
-        body: JSON.stringify({ email, password }),
+      const supabase =
+        getBrowserSupabaseClient() || initBrowserSupabaseClient(supabaseUrl, supabaseAnonKey);
+      if (!supabase) {
+        setErrorState({
+          message:
+            supabaseUrlError ||
+            'Konfigurasi Supabase Auth belum lengkap (NEXT_PUBLIC_SUPABASE_URL / NEXT_PUBLIC_SUPABASE_ANON_KEY).',
+          status: 503,
+          errorCode: 'SUPABASE_CONFIG_ERROR',
+          endpoint: 'supabase.auth.signInWithPassword',
+          source: 'backend',
+          category: 'config',
+          projectHost: supabaseProjectHost,
+        });
+        return;
+      }
+
+      // 1. Authenticate directly against Supabase Auth using signInWithPassword
+      const { data: authData, error: authError } = await supabase.auth.signInWithPassword({
+        email: email.trim().toLowerCase(),
+        password,
       });
-      setAuthToken(res.token);
-      onAuthenticated(res.profile);
+
+      if (authError || !authData.session?.access_token || !authData.user) {
+        const classified = classifySupabaseClientAuthError(
+          authError || { message: 'Sesi Supabase Auth tidak dikembalikan.' }
+        );
+        setErrorState({
+          message: classified.message,
+          status: classified.status,
+          errorCode: classified.code,
+          endpoint: 'supabase.auth.signInWithPassword',
+          source: 'supabase',
+          category: classified.category,
+          projectHost: supabaseProjectHost,
+        });
+        return;
+      }
+
+      // 2. Retrieve & verify Super Admin profile and active primary workspace directly via Supabase SDK under RLS
+      const directResult = await fetchVerifiedSuperAdminProfileDirect(supabase, authData.user.id);
+      if (!directResult.ok) {
+        setAuthToken(null);
+        await supabase.auth.signOut().catch(() => undefined);
+        setErrorState({
+          message: directResult.message,
+          status: directResult.status,
+          errorCode: directResult.errorCode,
+          endpoint: directResult.endpoint,
+          source: 'supabase',
+          category: directResult.errorCategory,
+          projectHost: supabaseProjectHost,
+        });
+        return;
+      }
+
+      setAuthToken(authData.session.access_token);
+      onAuthenticated(directResult.profile, null);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Autentikasi gagal.');
+      if (err instanceof ApiError) {
+        setErrorState({
+          message: err.message,
+          status: err.status,
+          errorCode: err.errorCode,
+          endpoint: err.endpoint,
+          source: err.errorSource,
+          category: err.errorCategory,
+          projectHost: err.supabaseProjectHost,
+        });
+      } else {
+        setErrorState({
+          message: err instanceof Error ? err.message : 'Autentikasi gagal.',
+          endpoint: 'supabase.auth.signInWithPassword',
+          source: 'supabase',
+          category: 'auth',
+        });
+      }
     } finally {
       setLoading(false);
     }
   };
 
   const infraItems = [
-    { label: 'Supabase PostgreSQL & Auth', ok: infra.supabaseConfigured },
+    { label: 'Supabase PostgreSQL & Auth', ok: infra.supabaseConfigured && !supabaseUrlError },
     { label: 'Cloudflare R2 Storage', ok: infra.r2Configured },
     { label: 'Enkripsi AES-256-GCM (TOKEN_ENCRYPTION_KEY)', ok: infra.encryptionKeyConfigured },
     { label: 'Otorisasi Cron Antrean (CRON_SECRET)', ok: infra.cronSecretConfigured },
   ];
+
+  const activeCategoryLabel = errorState?.category
+    ? ERROR_CATEGORY_LABELS[errorState.category] || 'Autentikasi Gagal'
+    : null;
 
   return (
     <div className="min-h-screen bg-zinc-50 dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100 flex flex-col">
@@ -80,34 +253,43 @@ export function AuthGate({
               </div>
               <h1 className="text-xl font-bold tracking-tight text-balance">Masuk ke ClipMedia</h1>
               <p className="text-sm text-zinc-600 dark:text-zinc-400">
-                Masuk menggunakan akun Super Admin Supabase Auth yang telah diberi akses di database. Pendaftaran publik dan pembuatan akun otomatis dinonaktifkan secara permanen.
+                Masuk menggunakan akun Super Admin Supabase Auth Anda. Pendaftaran publik dan pembuatan akun otomatis dinonaktifkan secara permanen.
               </p>
             </div>
 
-            {infra.supabaseConfigured && !initialized && (
-              <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900 text-xs text-amber-800 dark:text-amber-200 flex items-start gap-2">
-                <Info className="w-4 h-4 shrink-0 mt-0.5" />
-                <span>
-                  Belum ada profil Super Admin aktif yang terdeteksi di database. Buat akun di Supabase Authentication lalu jalankan skrip SQL penetapan Super Admin terlebih dahulu.
-                </span>
-              </div>
-            )}
-
-            {!infra.supabaseConfigured && (
+            {!authReady && (
               <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900 text-xs text-amber-800 dark:text-amber-200 flex items-start gap-2">
                 <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
                 <span>
-                  Supabase belum dikonfigurasi pada environment server. Pasang{' '}
-                  <code className="font-mono">NEXT_PUBLIC_SUPABASE_URL</code>,{' '}
-                  <code className="font-mono">NEXT_PUBLIC_SUPABASE_ANON_KEY</code>, dan{' '}
-                  <code className="font-mono">SUPABASE_SERVICE_ROLE_KEY</code> untuk mengaktifkan login Super Admin.
+                  {supabaseUrlError || (
+                    <>
+                      Supabase Auth belum dikonfigurasi pada environment server. Pasang{' '}
+                      <code className="font-mono">NEXT_PUBLIC_SUPABASE_URL</code> dan{' '}
+                      <code className="font-mono">NEXT_PUBLIC_SUPABASE_ANON_KEY</code> untuk mengaktifkan login Super Admin.
+                    </>
+                  )}
                 </span>
               </div>
             )}
 
-            {(error || sessionNotice) && (
-              <div className="p-3 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-xs text-red-700 dark:text-red-300">
-                {error || sessionNotice}
+            {(errorState || sessionNotice) && (
+              <div className="p-3 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-xs text-red-700 dark:text-red-300 space-y-1.5">
+                {activeCategoryLabel && (
+                  <p className="font-semibold text-red-800 dark:text-red-200">{activeCategoryLabel}</p>
+                )}
+                <p className="break-words">{errorState?.message || sessionNotice}</p>
+                {errorState && (errorState.errorCode || errorState.endpoint || errorState.source) && (
+                  <p className="text-[11px] font-mono text-red-700/80 dark:text-red-300/80 break-all">
+                    {[
+                      errorState.source ? `Sumber: ${ERROR_SOURCE_LABELS[errorState.source] || errorState.source}` : null,
+                      errorState.status ? `HTTP ${errorState.status}` : null,
+                      errorState.errorCode || null,
+                      errorState.endpoint || null,
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </p>
+                )}
               </div>
             )}
 
@@ -144,12 +326,21 @@ export function AuthGate({
 
               <button
                 type="submit"
-                disabled={loading || !infra.supabaseConfigured}
+                disabled={loading || !authReady}
                 className="w-full py-2.5 px-4 text-sm font-semibold rounded-lg bg-yellow-400 hover:bg-yellow-300 text-zinc-950 transition-colors disabled:opacity-50"
               >
                 {loading ? 'Memverifikasi...' : 'Masuk sebagai Super Admin'}
               </button>
             </form>
+
+            {supabaseProjectHost && (
+              <div className="pt-2 border-t border-zinc-200 dark:border-zinc-800 flex items-center justify-between text-[11px] text-zinc-500">
+                <span>Project Supabase</span>
+                <span className="font-mono-tabular truncate max-w-[240px]" title={supabaseProjectHost}>
+                  {supabaseProjectHost}
+                </span>
+              </div>
+            )}
           </div>
 
           {infra.missingMandatoryVars.length > 0 && (

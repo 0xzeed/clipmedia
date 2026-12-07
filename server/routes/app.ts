@@ -39,6 +39,9 @@ import {
 } from '../storage.ts';
 import {
   createSupabaseAnonClient,
+  fetchAuthenticatedSuperAdminFromSupabase,
+  getSupabaseProjectInfo,
+  getSupabasePublicConfig,
   sanitizeSupabaseErrorMessage,
   testSupabaseConnection,
 } from '../supabase.ts';
@@ -52,6 +55,7 @@ import { cleanupExpiredMedia, deleteMediaAssetSafely, processPendingQueue } from
 import { deliverSingleWebhook, dispatchWebhookEvent } from '../webhooks.ts';
 import { validateExternalUrl } from '../ssrf.ts';
 import {
+  cacheVerifiedSuperAdminLocally,
   checkSupabaseSyncParity,
   deleteRemoteRecordSafe,
   flushPendingSync,
@@ -181,13 +185,59 @@ function isAuthorizedSuperAdminProfile(profile: ProfileRecord | null | undefined
   if (!profile.workspace_id) return false;
 
   const activeWorkspace = db
-    .prepare(`SELECT id FROM workspaces WHERE id = ? AND archived_at IS NULL LIMIT 1`)
+    .prepare(`SELECT id FROM workspaces WHERE id = ? AND archived_at IS NULL AND is_primary = 1 LIMIT 1`)
     .get(profile.workspace_id) as { id: string } | undefined;
-  if (!activeWorkspace) return false;
+  return Boolean(activeWorkspace);
+}
 
-  const canonical = getCanonicalSuperAdmin();
-  if (!canonical) return false;
-  return canonical.id === profile.id;
+interface VerifiedSupabaseTokenEntry {
+  userId: string;
+  workspaceId: string;
+  email: string;
+  expiresAtMs: number;
+}
+
+const VERIFIED_SB_TOKEN_TTL_MS = 60_000;
+const verifiedSupabaseTokenCache = new Map<string, VerifiedSupabaseTokenEntry>();
+
+function decodeJwtExpMs(jwt: string): number | null {
+  try {
+    const parts = jwt.split('.');
+    if (parts.length !== 3) return null;
+    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as { exp?: unknown };
+    return typeof payload.exp === 'number' && Number.isFinite(payload.exp) ? payload.exp * 1000 : null;
+  } catch {
+    return null;
+  }
+}
+
+function getCachedSupabaseToken(token: string): VerifiedSupabaseTokenEntry | null {
+  const key = sha256Hex(token);
+  const entry = verifiedSupabaseTokenCache.get(key);
+  if (!entry) return null;
+  if (Date.now() >= entry.expiresAtMs) {
+    verifiedSupabaseTokenCache.delete(key);
+    return null;
+  }
+  return entry;
+}
+
+function setCachedSupabaseToken(token: string, entry: Omit<VerifiedSupabaseTokenEntry, 'expiresAtMs'>): void {
+  const jwtExpMs = decodeJwtExpMs(token);
+  const now = Date.now();
+  const maxAllowedExp = now + VERIFIED_SB_TOKEN_TTL_MS;
+  const expiresAtMs = jwtExpMs ? Math.min(jwtExpMs, maxAllowedExp) : maxAllowedExp;
+  if (expiresAtMs <= now) return;
+  if (verifiedSupabaseTokenCache.size >= 16) {
+    const firstKey = verifiedSupabaseTokenCache.keys().next().value;
+    if (firstKey) verifiedSupabaseTokenCache.delete(firstKey);
+  }
+  verifiedSupabaseTokenCache.set(sha256Hex(token), { ...entry, expiresAtMs });
+}
+
+function evictCachedSupabaseToken(token: string | undefined | null): void {
+  if (!token) return;
+  verifiedSupabaseTokenCache.delete(sha256Hex(token));
 }
 
 function getActiveSuperAdminCount(): number {
@@ -249,6 +299,19 @@ function ensureAppSettingsRow(workspaceId: string): Record<string, unknown> {
   );
 }
 
+function extractUserTokenFromRequest(req: Request): string {
+  const customHeader = req.headers['x-clipmedia-auth'];
+  if (typeof customHeader === 'string' && customHeader.trim()) {
+    const val = customHeader.trim();
+    return val.startsWith('Bearer ') ? val.slice(7).trim() : val;
+  }
+  const authHeader = req.headers.authorization || '';
+  if (authHeader.startsWith('Bearer ')) {
+    return authHeader.slice(7).trim();
+  }
+  return '';
+}
+
 async function resolveSessionFromRequest(
   req: Request,
   res: Response
@@ -259,17 +322,119 @@ async function resolveSessionFromRequest(
   usedCookie: boolean;
   errorStatus?: number;
   errorMessage?: string;
+  errorCode?: string;
+  errorCategory?: string;
+  errorSource?: 'supabase' | 'backend';
 }> {
-  const authHeader = req.headers.authorization || '';
-  const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const bearerToken = extractUserTokenFromRequest(req);
   const cookies = parseCookies(req.headers.cookie);
   const cookieToken = cookies[SESSION_COOKIE_NAME] || '';
+  const hasAnyAuthCookie = Boolean(cookieToken || cookies[SB_REFRESH_COOKIE_NAME]);
 
   const rawToken = bearerToken || cookieToken;
   const usedCookie = !bearerToken && Boolean(cookieToken);
 
+  // Fast path: unauthenticated caller with neither session token nor Supabase refresh cookie.
+  // NEVER query protected profiles or workspaces before authentication.
+  if (!rawToken && !cookies[SB_REFRESH_COOKIE_NAME]) {
+    return {
+      session: null,
+      profile: null,
+      refreshedToken: null,
+      usedCookie: false,
+      errorStatus: 401,
+      errorMessage: 'Sesi login Super Admin diperlukan.',
+      errorCode: 'AUTH_REQUIRED',
+      errorCategory: 'auth',
+      errorSource: 'backend',
+    };
+  }
+
   let session = rawToken ? verifySessionToken(rawToken) : null;
   let refreshedToken: string | null = null;
+
+  // Support direct Supabase user access token (3-part JWT) in Authorization: Bearer
+  if (!session && bearerToken && bearerToken.split('.').length === 3 && !bearerToken.startsWith('sb_')) {
+    const cached = getCachedSupabaseToken(bearerToken);
+    if (cached) {
+      const cachedProfile = db
+        .prepare(
+          `SELECT id, workspace_id, full_name, email, password_hash, role, is_super_admin, archived_at, created_at, updated_at
+           FROM profiles WHERE id = ? LIMIT 1`
+        )
+        .get(cached.userId) as ProfileRecord | undefined;
+      if (cachedProfile && isAuthorizedSuperAdminProfile(cachedProfile)) {
+        const expSec = Math.floor(cached.expiresAtMs / 1000);
+        return {
+          session: {
+            userId: cachedProfile.id,
+            workspaceId: cachedProfile.workspace_id,
+            email: cachedProfile.email,
+            role: 'super_admin',
+            authProvider: 'supabase',
+            exp: expSec,
+          },
+          profile: cachedProfile,
+          refreshedToken: null,
+          usedCookie: false,
+        };
+      }
+      evictCachedSupabaseToken(bearerToken);
+    }
+
+    const verified = await fetchAuthenticatedSuperAdminFromSupabase(bearerToken, '');
+    if (verified.ok) {
+      cacheVerifiedSuperAdminLocally(verified.workspace, verified.profile);
+      const localIntegrations = db
+        .prepare(`SELECT COUNT(*) AS cnt FROM integration_configs WHERE workspace_id = ?`)
+        .get(verified.profile.workspace_id) as { cnt: number };
+      if (localIntegrations.cnt === 0) {
+        await hydrateFromSupabase().catch(() => undefined);
+      }
+      ensureAppSettingsRow(verified.profile.workspace_id);
+
+      const profileRecord = db
+        .prepare(
+          `SELECT id, workspace_id, full_name, email, password_hash, role, is_super_admin, archived_at, created_at, updated_at
+           FROM profiles WHERE id = ? LIMIT 1`
+        )
+        .get(verified.profile.id) as ProfileRecord | undefined;
+
+      if (profileRecord) {
+        setCachedSupabaseToken(bearerToken, {
+          userId: profileRecord.id,
+          workspaceId: profileRecord.workspace_id,
+          email: profileRecord.email,
+        });
+        const expSec = Math.floor((decodeJwtExpMs(bearerToken) || Date.now() + VERIFIED_SB_TOKEN_TTL_MS) / 1000);
+        return {
+          session: {
+            userId: profileRecord.id,
+            workspaceId: profileRecord.workspace_id,
+            email: profileRecord.email,
+            role: 'super_admin',
+            authProvider: 'supabase',
+            exp: expSec,
+          },
+          profile: profileRecord,
+          refreshedToken: null,
+          usedCookie: false,
+        };
+      }
+    } else {
+      return {
+        session: null,
+        profile: null,
+        refreshedToken: null,
+        usedCookie: false,
+        errorStatus: verified.httpStatus,
+        errorMessage: verified.error,
+        errorCode: verified.errorCode,
+        errorCategory: verified.errorCategory,
+        errorSource: 'supabase',
+      };
+    }
+  }
 
   // Attempt seamless Supabase Auth refresh using encrypted HttpOnly refresh cookie if session cookie expired
   if (!session && cookies[SB_REFRESH_COOKIE_NAME]) {
@@ -279,44 +444,52 @@ async function resolveSessionFromRequest(
         const refreshToken = decryptSecret(cookies[SB_REFRESH_COOKIE_NAME]);
         const { data, error } = await supabaseAnon.auth.refreshSession({ refresh_token: refreshToken });
         if (!error && data.user && data.session) {
-          let profile = db
-            .prepare(
-              `SELECT id, workspace_id, full_name, email, password_hash, role, is_super_admin, archived_at, created_at, updated_at
-               FROM profiles WHERE id = ? OR LOWER(email) = ? LIMIT 1`
-            )
-            .get(data.user.id, (data.user.email || '').toLowerCase()) as ProfileRecord | undefined;
+          const verified = await fetchAuthenticatedSuperAdminFromSupabase(
+            data.session.access_token,
+            data.user.id
+          );
+          if (verified.ok) {
+            cacheVerifiedSuperAdminLocally(verified.workspace, verified.profile);
+            const localIntegrations = db
+              .prepare(`SELECT COUNT(*) AS cnt FROM integration_configs WHERE workspace_id = ?`)
+              .get(verified.profile.workspace_id) as { cnt: number };
+            if (localIntegrations.cnt === 0) {
+              await hydrateFromSupabase().catch(() => undefined);
+            }
+            ensureAppSettingsRow(verified.profile.workspace_id);
 
-          if (!profile || !profile.workspace_id) {
-            await syncProfilesAndWorkspacesFromSupabase();
-            profile = db
+            const profileRecord = db
               .prepare(
                 `SELECT id, workspace_id, full_name, email, password_hash, role, is_super_admin, archived_at, created_at, updated_at
-                 FROM profiles WHERE id = ? OR LOWER(email) = ? LIMIT 1`
+                 FROM profiles WHERE id = ? LIMIT 1`
               )
-              .get(data.user.id, (data.user.email || '').toLowerCase()) as ProfileRecord | undefined;
-          }
+              .get(verified.profile.id) as ProfileRecord | undefined;
 
-          if (isAuthorizedSuperAdminProfile(profile)) {
-            const newToken = signSessionToken({
-              userId: profile.id,
-              workspaceId: profile.workspace_id,
-              email: profile.email,
-              role: 'super_admin',
-              authProvider: 'supabase',
-            });
-            setSessionCookies(req, res, newToken, data.session.refresh_token);
-            session = verifySessionToken(newToken);
-            refreshedToken = newToken;
-            return { session, profile, refreshedToken, usedCookie: true };
+            if (profileRecord) {
+              const newToken = signSessionToken({
+                userId: profileRecord.id,
+                workspaceId: profileRecord.workspace_id,
+                email: profileRecord.email,
+                role: 'super_admin',
+                authProvider: 'supabase',
+              });
+              setSessionCookies(req, res, newToken, data.session.refresh_token);
+              session = verifySessionToken(newToken);
+              refreshedToken = newToken;
+              return { session, profile: profileRecord, refreshedToken, usedCookie: true };
+            }
           }
         }
       } catch {
-        // Invalid or stale refresh token; caller remains unauthenticated
+        // Invalid or stale refresh token; clear cookies below so stale session never interferes
       }
     }
   }
 
   if (!session) {
+    if (hasAnyAuthCookie) {
+      clearSessionCookies(req, res);
+    }
     return {
       session: null,
       profile: null,
@@ -324,6 +497,9 @@ async function resolveSessionFromRequest(
       usedCookie,
       errorStatus: 401,
       errorMessage: rawToken ? 'Sesi telah kedaluwarsa atau tidak valid. Silakan masuk kembali.' : 'Sesi login Super Admin diperlukan.',
+      errorCode: rawToken ? 'SESSION_EXPIRED' : 'AUTH_REQUIRED',
+      errorCategory: 'auth',
+      errorSource: 'backend',
     };
   }
 
@@ -334,7 +510,8 @@ async function resolveSessionFromRequest(
     )
     .get(session.userId) as ProfileRecord | undefined;
 
-  // On cold/multi-instance Vercel containers, refresh authoritative profiles & workspaces from Supabase on miss
+  // On cold/multi-instance Vercel containers, refresh authoritative profiles & workspaces from Supabase
+  // ONLY because the caller already holds a cryptographically verified session token.
   if (!profile || profile.workspace_id !== session.workspaceId) {
     await syncProfilesAndWorkspacesFromSupabase();
     profile = db
@@ -343,18 +520,12 @@ async function resolveSessionFromRequest(
          FROM profiles WHERE id = ?`
       )
       .get(session.userId) as ProfileRecord | undefined;
-
-    if (!profile && session.email) {
-      profile = db
-        .prepare(
-          `SELECT id, workspace_id, full_name, email, password_hash, role, is_super_admin, archived_at, created_at, updated_at
-           FROM profiles WHERE LOWER(email) = ? AND archived_at IS NULL LIMIT 1`
-        )
-        .get(session.email.toLowerCase()) as ProfileRecord | undefined;
-    }
   }
 
   if (!profile) {
+    if (hasAnyAuthCookie) {
+      clearSessionCookies(req, res);
+    }
     return {
       session: null,
       profile: null,
@@ -362,21 +533,38 @@ async function resolveSessionFromRequest(
       usedCookie,
       errorStatus: 401,
       errorMessage: 'Sesi Super Admin tidak ditemukan. Silakan masuk kembali.',
+      errorCode: 'SESSION_PROFILE_MISSING',
+      errorCategory: 'auth',
+      errorSource: 'backend',
     };
   }
 
   if (!isAuthorizedSuperAdminProfile(profile)) {
+    if (hasAnyAuthCookie) {
+      clearSessionCookies(req, res);
+    }
     return {
       session: null,
       profile: null,
       refreshedToken: null,
       usedCookie,
       errorStatus: 403,
-      errorMessage: 'Akses ditolak. Dasbor ClipMedia hanya dapat diakses oleh Super Admin.',
+      errorMessage: 'Akses ditolak. Dasbor ClipMedia hanya dapat diakses oleh Super Admin aktif.',
+      errorCode: 'NOT_SUPER_ADMIN',
+      errorCategory: 'unauthorized_role',
+      errorSource: 'backend',
     };
   }
 
-  // Smoothly reconcile workspace_id/userId if consolidated via migration without breaking active Super Admin session
+  // Ensure workspace operational data is hydrated on cold serverless instances after session verification
+  const localIntegrations = db
+    .prepare(`SELECT COUNT(*) AS cnt FROM integration_configs WHERE workspace_id = ?`)
+    .get(profile.workspace_id) as { cnt: number };
+  if (localIntegrations.cnt === 0 && getInfraStatus().supabaseConfigured) {
+    await hydrateFromSupabase().catch(() => undefined);
+  }
+
+  // Smoothly reconcile workspace_id/userId if updated via SQL without breaking active Super Admin session
   if (session.workspaceId !== profile.workspace_id || session.userId !== profile.id) {
     const reconciledToken = signSessionToken({
       userId: profile.id,
@@ -390,6 +578,11 @@ async function resolveSessionFromRequest(
     refreshedToken = reconciledToken;
   }
 
+  // Always provide a valid session token so frontend requests keep their in-memory Bearer token in sync
+  if (!refreshedToken && cookieToken && !bearerToken) {
+    refreshedToken = cookieToken;
+  }
+
   return { session, profile, refreshedToken, usedCookie };
 }
 
@@ -399,11 +592,21 @@ async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction
     if (!resolved.session || !resolved.profile) {
       res.status(resolved.errorStatus || 401).json({
         error: resolved.errorMessage || 'Sesi login Super Admin diperlukan.',
+        errorCode: resolved.errorCode || 'AUTH_REQUIRED',
+        errorCategory: resolved.errorCategory || 'auth',
+        errorSource: resolved.errorSource || 'backend',
+        endpoint: req.originalUrl,
       });
       return;
     }
     if (resolved.usedCookie && !verifyCsrfForCookieMutation(req)) {
-      res.status(403).json({ error: 'Validasi keamanan permintaan gagal.' });
+      res.status(403).json({
+        error: 'Validasi keamanan permintaan gagal (header CSRF/Origin tidak cocok).',
+        errorCode: 'CSRF_VALIDATION_FAILED',
+        errorCategory: 'auth',
+        errorSource: 'backend',
+        endpoint: req.originalUrl,
+      });
       return;
     }
     req.session = resolved.session;
@@ -411,6 +614,10 @@ async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction
   } catch (err) {
     res.status(500).json({
       error: err instanceof Error ? err.message : 'Gagal memverifikasi sesi Super Admin.',
+      errorCode: 'SESSION_VERIFY_ERROR',
+      errorCategory: 'database',
+      errorSource: 'backend',
+      endpoint: req.originalUrl,
     });
   }
 }
@@ -464,33 +671,32 @@ export function createAppRouter(): express.Router {
   const router = express.Router();
 
   // =========================================================================
-  // SINGLE-OWNER SUPER ADMIN AUTH (SUPABASE AUTH + DATABASE AUTHORIZATION)
+  // SINGLE-OWNER SUPER ADMIN AUTH (DIRECT SUPABASE AUTH + SERVER VERIFICATION)
   // =========================================================================
   router.get('/auth/status', async (req, res) => {
     const infra = getInfraStatus();
+    const publicConfig = getSupabasePublicConfig();
 
-    // Strictly read-only sync from Supabase when local mirror is empty or running serverless.
-    // NEVER creates any user, profile, or workspace on page load or refresh.
-    if (infra.supabaseConfigured && (IS_SERVERLESS || getActiveSuperAdminCount() === 0)) {
-      await syncProfilesAndWorkspacesFromSupabase();
-    }
-
-    const canonical = getCanonicalSuperAdmin();
-    const initialized = Boolean(canonical);
+    // NEVER query protected public.profiles before authentication.
+    // resolveSessionFromRequest immediately returns unauthenticated if no Bearer token/cookie is present.
     const resolved = await resolveSessionFromRequest(req, res);
     const authenticated = Boolean(resolved.session && resolved.profile);
     const publicProfile = authenticated && resolved.profile ? toPublicProfile(resolved.profile) : null;
 
     const previewOrigin = getPreviewOrigin(req);
-    const productionUrl = getTrustedProductionUrl(resolved.session?.workspaceId);
+    const productionUrl = authenticated ? getTrustedProductionUrl(resolved.session?.workspaceId) : null;
 
     res.json({
-      initialized,
       authenticated,
       profile: publicProfile,
       token: authenticated ? resolved.refreshedToken : null,
       authMode: 'supabase',
       publicRegistrationEnabled: false,
+      supabaseUrl: publicConfig.supabaseUrl,
+      supabaseAnonKey: publicConfig.supabaseAnonKey,
+      supabaseAuthConfigured: publicConfig.authConfigured,
+      supabaseProjectHost: publicConfig.projectHost,
+      supabaseUrlError: publicConfig.urlError,
       infra,
       baseUrl: previewOrigin,
       previewOrigin,
@@ -498,112 +704,104 @@ export function createAppRouter(): express.Router {
     });
   });
 
-  // Public registration and automated setup endpoints are permanently disabled.
-  // Super Admin accounts are created manually in Supabase Auth and authorized via SQL.
-  router.post(['/auth/setup', '/auth/register'], (_req, res) => {
-    res.status(403).json({
-      error:
-        'Pendaftaran publik dan pembuatan akun otomatis dinonaktifkan secara permanen. Buat akun Super Admin melalui Supabase Authentication dan tetapkan role melalui skrip SQL.',
-    });
-  });
+  // Validates a Supabase user access token (X-ClipMedia-Auth or Authorization: Bearer) directly against Supabase Auth + RLS,
+  // enforces active Super Admin role & primary workspace, and returns the verified profile.
+  router.get('/auth/me', async (req, res) => {
+    const bearerToken = extractUserTokenFromRequest(req);
+    const projectInfo = getSupabaseProjectInfo();
 
-  const loginSchema = z.object({
-    email: z.string().email().max(160),
-    password: z.string().min(1).max(256),
-  });
-
-  router.post('/auth/login', async (req, res) => {
-    const parsed = loginSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: 'Email dan kata sandi Super Admin wajib diisi.' });
-      return;
-    }
-
-    const infra = getInfraStatus();
-    if (!infra.supabaseConfigured) {
-      res.status(503).json({
-        error:
-          'Supabase Auth belum dikonfigurasi pada server. Pastikan NEXT_PUBLIC_SUPABASE_URL, NEXT_PUBLIC_SUPABASE_ANON_KEY, dan SUPABASE_SERVICE_ROLE_KEY sudah terpasang.',
+    if (!bearerToken) {
+      res.status(401).json({
+        error: 'Token akses Supabase diperlukan pada header X-ClipMedia-Auth atau Authorization: Bearer.',
+        errorCode: 'AUTH_REQUIRED',
+        errorCategory: 'auth',
+        errorSource: 'backend',
+        endpoint: req.originalUrl,
+        supabaseProjectHost: projectInfo.host,
       });
       return;
     }
 
-    const supabaseAnon = createSupabaseAnonClient();
-    if (!supabaseAnon) {
-      res.status(503).json({ error: 'Layanan Supabase Auth belum siap.' });
-      return;
-    }
-
-    const normalizedEmail = parsed.data.email.trim().toLowerCase();
-    const { password } = parsed.data;
-
-    // 1. Authenticate credentials directly against Supabase Auth
-    const { data: sbAuth, error: sbErr } = await supabaseAnon.auth.signInWithPassword({
-      email: normalizedEmail,
-      password,
-    });
-
-    if (sbErr || !sbAuth.user || !sbAuth.session) {
-      res.status(401).json({ error: 'Email atau kata sandi Super Admin salah.' });
-      return;
-    }
-
-    // 2. Refresh authoritative profiles & workspaces from Supabase (strictly read-only; never creates accounts)
-    const syncCheck = await syncProfilesAndWorkspacesFromSupabase();
-    if (syncCheck.checked && !syncCheck.ok) {
-      res.status(503).json({
-        error: 'Gagal memverifikasi otorisasi Super Admin di database Supabase. Coba lagi sebentar lagi.',
+    const verified = await fetchAuthenticatedSuperAdminFromSupabase(bearerToken, '');
+    if (!verified.ok) {
+      evictCachedSupabaseToken(bearerToken);
+      res.status(verified.httpStatus).json({
+        error: verified.error,
+        errorCode: verified.errorCode,
+        errorCategory: verified.errorCategory,
+        errorSource: 'supabase',
+        endpoint: req.originalUrl,
+        supabaseProjectHost: verified.projectHost,
       });
       return;
     }
 
-    // 3. Enforce database-based Super Admin authorization tied to the authenticated Supabase Auth user ID
-    const profile = db
-      .prepare(
-        `SELECT id, workspace_id, full_name, email, password_hash, role, is_super_admin, archived_at, created_at, updated_at
-         FROM profiles WHERE id = ? LIMIT 1`
-      )
-      .get(sbAuth.user.id) as ProfileRecord | undefined;
+    cacheVerifiedSuperAdminLocally(verified.workspace, verified.profile);
 
-    if (!isAuthorizedSuperAdminProfile(profile)) {
-      res.status(403).json({
-        error:
-          'Akses ditolak. Akun Supabase Auth ini belum ditetapkan sebagai Super Admin aktif di database.',
-      });
-      return;
-    }
-
-    // 4. Hydrate full workspace mirror on this serverless container if needed
     const localIntegrations = db
       .prepare(`SELECT COUNT(*) AS cnt FROM integration_configs WHERE workspace_id = ?`)
-      .get(profile.workspace_id) as { cnt: number };
+      .get(verified.profile.workspace_id) as { cnt: number };
     if (localIntegrations.cnt === 0) {
       await hydrateFromSupabase().catch(() => undefined);
     }
 
-    ensureAppSettingsRow(profile.workspace_id);
-
-    const token = signSessionToken({
-      userId: profile.id,
-      workspaceId: profile.workspace_id,
-      email: profile.email,
-      role: 'super_admin',
-      authProvider: 'supabase',
+    ensureAppSettingsRow(verified.profile.workspace_id);
+    setCachedSupabaseToken(bearerToken, {
+      userId: verified.profile.id,
+      workspaceId: verified.profile.workspace_id,
+      email: verified.profile.email,
     });
 
-    setSessionCookies(req, res, token, sbAuth.session.refresh_token);
-
     res.json({
-      token,
-      profile: toPublicProfile(profile),
+      authenticated: true,
+      profile: {
+        id: verified.profile.id,
+        workspace_id: verified.profile.workspace_id,
+        full_name: verified.profile.full_name,
+        email: verified.profile.email,
+        role: 'super_admin',
+        created_at: verified.profile.created_at,
+      },
+      workspace: {
+        id: verified.workspace.id,
+        name: verified.workspace.name,
+        slug: verified.workspace.slug,
+        is_primary: verified.workspace.is_primary,
+      },
+      productionUrl: getTrustedProductionUrl(verified.profile.workspace_id),
+      supabaseProjectHost: verified.projectHost,
+      rlsVerified: verified.rlsVerified,
+    });
+  });
+
+  // Public registration and automated setup endpoints are permanently disabled.
+  // Super Admin accounts are created manually in Supabase Auth and authorized via SQL.
+  router.post(['/auth/setup', '/auth/register'], (req, res) => {
+    res.status(403).json({
+      error:
+        'Pendaftaran publik dan pembuatan akun otomatis dinonaktifkan secara permanen. Buat akun Super Admin melalui Supabase Authentication dan tetapkan role melalui skrip SQL.',
+      errorCode: 'REGISTRATION_DISABLED',
+      errorCategory: 'unauthorized_role',
+      errorSource: 'backend',
+      endpoint: req.originalUrl,
+    });
+  });
+
+  // Custom password login endpoint has been replaced by direct Supabase signInWithPassword on the client.
+  router.post('/auth/login', (req, res) => {
+    res.status(410).json({
+      error:
+        'Endpoint login kustom dinonaktifkan. Autentikasi ClipMedia kini menggunakan Supabase Auth (signInWithPassword) secara langsung.',
+      errorCode: 'DIRECT_SUPABASE_AUTH_REQUIRED',
+      errorCategory: 'auth',
+      errorSource: 'backend',
+      endpoint: req.originalUrl,
     });
   });
 
   router.post('/auth/logout', (req, res) => {
-    if (req.headers.cookie && !verifyCsrfForCookieMutation(req)) {
-      res.status(403).json({ error: 'Validasi keamanan permintaan gagal.' });
-      return;
-    }
+    const bearerToken = extractUserTokenFromRequest(req);
+    evictCachedSupabaseToken(bearerToken);
     clearSessionCookies(req, res);
     res.json({ ok: true });
   });
@@ -618,10 +816,18 @@ export function createAppRouter(): express.Router {
       return;
     }
 
+    const stateParam = typeof req.query.state === 'string' ? req.query.state : undefined;
+    if (stateParam && IS_SERVERLESS) {
+      const localState = db.prepare(`SELECT state FROM oauth_states WHERE state = ?`).get(stateParam);
+      if (!localState) {
+        await hydrateFromSupabase().catch(() => undefined);
+      }
+    }
+
     const result = await exchangeOAuthCallback({
       platform,
       code: typeof req.query.code === 'string' ? req.query.code : undefined,
-      state: typeof req.query.state === 'string' ? req.query.state : undefined,
+      state: stateParam,
       error: typeof req.query.error === 'string' ? req.query.error : undefined,
       errorDescription:
         typeof req.query.error_description === 'string' ? req.query.error_description : undefined,

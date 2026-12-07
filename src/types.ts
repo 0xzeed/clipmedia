@@ -26,13 +26,30 @@ export interface UserProfile {
   created_at?: string;
 }
 
+export type AuthErrorCategory =
+  | 'auth'
+  | 'rls'
+  | 'schema'
+  | 'database'
+  | 'network'
+  | 'config'
+  | 'missing_profile'
+  | 'unauthorized_role'
+  | 'inactive_workspace';
+
+export type AuthErrorSource = 'supabase' | 'backend' | 'hosting';
+
 export interface AuthStatusResponse {
-  initialized: boolean;
   authenticated: boolean;
   profile: UserProfile | null;
   token?: string | null;
   authMode?: 'supabase';
   publicRegistrationEnabled?: boolean;
+  supabaseUrl?: string | null;
+  supabaseAnonKey?: string | null;
+  supabaseAuthConfigured?: boolean;
+  supabaseProjectHost?: string | null;
+  supabaseUrlError?: string | null;
   infra: InfraStatus;
   baseUrl: string;
   previewOrigin?: string;

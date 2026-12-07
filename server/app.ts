@@ -8,11 +8,15 @@ let dbInitialized = false;
 let readyPromise: Promise<void> | null = null;
 let lastHydratedAt = 0;
 
-export function ensureBackendReady(forceHydrate = false): Promise<void> {
+export function ensureLocalDatabaseInitialized(): void {
   if (!dbInitialized) {
     initDatabase();
     dbInitialized = true;
   }
+}
+
+export function ensureBackendReady(forceHydrate = false): Promise<void> {
+  ensureLocalDatabaseInitialized();
 
   if (forceHydrate) {
     readyPromise = null;
@@ -31,7 +35,7 @@ export function ensureBackendReady(forceHydrate = false): Promise<void> {
           console.log(`[ClipMedia] ${hydrateRes.message}`);
         }
       } else {
-        // Do not cache failed hydration attempts — retry on the next request
+        // Do not cache failed hydration attempts — retry on the next authenticated request
         readyPromise = null;
       }
     })();
@@ -47,15 +51,32 @@ export function createClipMediaExpressApp(): express.Express {
   const app = express();
   app.set('trust proxy', 1);
 
-  // Ensure DB schema & cold-start Supabase hydration complete before handling API routes
+  // Initialize local SQLite schema only — NEVER query protected Supabase profiles before authentication.
+  // Tag all /api responses with X-ClipMedia-Source so the client can distinguish backend vs proxy/hosting errors.
   app.use('/api', (_req, res, next) => {
-    ensureBackendReady()
-      .then(() => next())
-      .catch((err) => {
-        res.status(500).json({
-          error: err instanceof Error ? err.message : 'Gagal menginisialisasi backend.',
-        });
+    res.setHeader('X-ClipMedia-Source', 'backend');
+    try {
+      ensureLocalDatabaseInitialized();
+      next();
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Gagal menginisialisasi penyimpanan lokal backend.',
+        errorCode: 'BACKEND_INIT_ERROR',
+        errorCategory: 'database',
+        errorSource: 'backend',
       });
+    }
+  });
+
+  // Public unauthenticated health check endpoint (no secrets, no DB profile queries)
+  app.get('/api/health', (_req, res) => {
+    res.status(200).json({
+      ok: true,
+      service: 'clipmedia',
+      status: 'healthy',
+      source: 'backend',
+      timestamp: new Date().toISOString(),
+    });
   });
 
   // Skip JSON body parser for raw binary local upload route
@@ -72,6 +93,37 @@ export function createClipMediaExpressApp(): express.Express {
 
   // Mount authenticated workspace & OAuth callback routes
   app.use('/api', createAppRouter());
+
+  // Ensure unmatched /api/* routes return structured JSON instead of Express default HTML
+  app.use('/api', (req, res) => {
+    res.status(404).json({
+      error: `Endpoint API tidak ditemukan: ${req.method} ${req.originalUrl}`,
+      errorCode: 'API_NOT_FOUND',
+      errorCategory: 'config',
+      errorSource: 'backend',
+      endpoint: req.originalUrl,
+    });
+  });
+
+  // Structured JSON error handler for /api/* (never leak raw HTML or stack traces)
+  app.use((err: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (!req.path.startsWith('/api')) {
+      next(err);
+      return;
+    }
+    const status =
+      typeof err === 'object' && err !== null && 'status' in err && typeof (err as { status?: unknown }).status === 'number'
+        ? (err as { status: number }).status
+        : 500;
+    const message = err instanceof Error ? err.message : 'Kesalahan internal server ClipMedia.';
+    res.status(status >= 400 && status < 600 ? status : 500).json({
+      error: message,
+      errorCode: status === 400 ? 'INVALID_REQUEST_BODY' : 'BACKEND_INTERNAL_ERROR',
+      errorCategory: status === 403 ? 'auth' : 'database',
+      errorSource: 'backend',
+      endpoint: req.originalUrl,
+    });
+  });
 
   return app;
 }

@@ -2,6 +2,11 @@ import { useEffect, useState } from 'react';
 import { apiRequest, setAuthToken, setUnauthorizedHandler } from './api';
 import { AuthGate } from './components/AuthGate';
 import { SidebarLayout } from './components/SidebarLayout';
+import {
+  fetchVerifiedSuperAdminProfileDirect,
+  getBrowserSupabaseClient,
+  initBrowserSupabaseClient,
+} from './lib/supabaseClient';
 import { AccountsPage } from './pages/AccountsPage';
 import { DashboardPage } from './pages/DashboardPage';
 import { HistoryPage } from './pages/HistoryPage';
@@ -44,42 +49,116 @@ export default function App() {
     setUnauthorizedHandler((msg) => {
       setAuthToken(null);
       setProfile(null);
+      const sb = getBrowserSupabaseClient();
+      if (sb) {
+        void sb.auth.signOut().catch(() => undefined);
+      }
       setSessionNotice(msg || 'Sesi Super Admin telah berakhir. Silakan masuk kembali.');
     });
     return () => setUnauthorizedHandler(null);
   }, []);
 
-  const loadAuthStatus = async () => {
-    try {
-      const status = await apiRequest<AuthStatusResponse>('/api/auth/status');
-      if (status.token) {
-        setAuthToken(status.token);
-      }
-      setAuthStatus(status);
-      setProfile(status.authenticated ? status.profile : null);
-    } catch {
-      setAuthStatus({
-        initialized: true,
-        authenticated: false,
-        profile: null,
-        authMode: 'supabase',
-        publicRegistrationEnabled: false,
-        baseUrl: window.location.origin,
-        previewOrigin: window.location.origin,
-        productionUrl: null,
-        infra: {
-          supabaseConfigured: false,
-          r2Configured: false,
-          encryptionKeyConfigured: false,
-          cronSecretConfigured: false,
-          missingMandatoryVars: [],
-        },
-      });
-    }
-  };
-
   useEffect(() => {
-    void loadAuthStatus();
+    let active = true;
+    let unsubscribe: (() => void) | null = null;
+
+    const bootstrapAuth = async () => {
+      try {
+        // 1. Load public Supabase config & infra status (never queries protected profiles before auth)
+        const status = await apiRequest<AuthStatusResponse>('/api/auth/status');
+        if (!active) return;
+
+        const supabase = initBrowserSupabaseClient(status.supabaseUrl, status.supabaseAnonKey);
+
+        if (supabase) {
+          // 2. Keep in-memory token synced with Supabase Auth session refreshes & sign-outs
+          const { data: listener } = supabase.auth.onAuthStateChange((event, session) => {
+            if (!active) return;
+            if (event === 'SIGNED_OUT' || !session?.access_token) {
+              setAuthToken(null);
+              if (event === 'SIGNED_OUT') {
+                setProfile(null);
+              }
+              return;
+            }
+            setAuthToken(session.access_token);
+          });
+          unsubscribe = () => listener.subscription.unsubscribe();
+
+          // 3. Restore persisted Supabase session across page reloads and verify profile directly via SDK under RLS
+          const { data: sessionData } = await supabase.auth.getSession();
+          const currentSession = sessionData.session;
+
+          if (currentSession?.access_token && currentSession.user?.id) {
+            const directResult = await fetchVerifiedSuperAdminProfileDirect(
+              supabase,
+              currentSession.user.id
+            );
+            if (!active) return;
+
+            if (directResult.ok) {
+              setAuthToken(currentSession.access_token);
+              setProfile(directResult.profile);
+              setAuthStatus({
+                ...status,
+                authenticated: true,
+                profile: directResult.profile,
+              });
+              return;
+            }
+
+            // Persisted session is expired, revoked, or no longer an active Super Admin — clear it cleanly
+            setAuthToken(null);
+            await supabase.auth.signOut().catch(() => undefined);
+            if (!active) return;
+            if (directResult.status === 403) {
+              setSessionNotice(directResult.message);
+            }
+          }
+        }
+
+        if (!active) return;
+        setAuthToken(null);
+        setProfile(null);
+        setAuthStatus({
+          ...status,
+          authenticated: false,
+          profile: null,
+        });
+      } catch {
+        if (!active) return;
+        setAuthToken(null);
+        setProfile(null);
+        setAuthStatus({
+          authenticated: false,
+          profile: null,
+          authMode: 'supabase',
+          publicRegistrationEnabled: false,
+          supabaseUrl: null,
+          supabaseAnonKey: null,
+          supabaseAuthConfigured: false,
+          supabaseProjectHost: null,
+          supabaseUrlError: null,
+          baseUrl: window.location.origin,
+          previewOrigin: window.location.origin,
+          productionUrl: null,
+          infra: {
+            supabaseConfigured: false,
+            r2Configured: false,
+            encryptionKeyConfigured: false,
+            cronSecretConfigured: false,
+            missingMandatoryVars: [],
+          },
+        });
+      }
+    };
+
+    void bootstrapAuth();
+
+    return () => {
+      active = false;
+      if (unsubscribe) unsubscribe();
+    };
   }, []);
 
   useEffect(() => {
@@ -93,10 +172,14 @@ export default function App() {
   }, [profile]);
 
   const handleLogout = async () => {
+    const sb = getBrowserSupabaseClient();
     try {
       await apiRequest('/api/auth/logout', { method: 'POST' });
     } catch {
-      // Clear local session state even if network request fails
+      // Best-effort server token cache eviction & legacy cookie cleanup
+    }
+    if (sb) {
+      await sb.auth.signOut().catch(() => undefined);
     }
     setAuthToken(null);
     setProfile(null);
@@ -115,15 +198,28 @@ export default function App() {
   if (!profile) {
     return (
       <AuthGate
-        initialized={authStatus.initialized}
+        supabaseUrl={authStatus.supabaseUrl}
+        supabaseAnonKey={authStatus.supabaseAnonKey}
+        supabaseAuthConfigured={authStatus.supabaseAuthConfigured}
+        supabaseProjectHost={authStatus.supabaseProjectHost}
+        supabaseUrlError={authStatus.supabaseUrlError}
         sessionNotice={sessionNotice}
         infra={authStatus.infra}
         theme={theme}
         onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
-        onAuthenticated={(p) => {
+        onAuthenticated={(p, prodUrl) => {
           setSessionNotice(null);
           setProfile(p);
-          setAuthStatus((prev) => (prev ? { ...prev, initialized: true, authenticated: true, profile: p } : prev));
+          setAuthStatus((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  authenticated: true,
+                  profile: p,
+                  productionUrl: prodUrl ?? prev.productionUrl,
+                }
+              : prev
+          );
         }}
       />
     );

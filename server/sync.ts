@@ -765,19 +765,20 @@ export async function hydrateFromSupabase(): Promise<{
 
     db.exec('PRAGMA foreign_keys = OFF;');
     try {
+      const fallbackTs = new Date().toISOString();
       for (const w of remoteWorkspaces as Record<string, unknown>[]) {
         db.prepare(
           `INSERT OR REPLACE INTO workspaces (id, name, slug, owner_id, is_primary, archived_at, created_at, updated_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
         ).run(
-          w.id as string,
-          w.name as string,
-          w.slug as string,
-          w.owner_id as string,
+          String(w.id),
+          String(w.name || 'ClipMedia Studio'),
+          String(w.slug || `ws-${String(w.id).slice(0, 8)}`),
+          String(w.owner_id || ''),
           w.is_primary ? 1 : 0,
           (w.archived_at as string) ?? null,
-          w.created_at as string,
-          w.updated_at as string
+          String(w.created_at || fallbackTs),
+          String(w.updated_at || fallbackTs)
         );
       }
 
@@ -786,16 +787,16 @@ export async function hydrateFromSupabase(): Promise<{
           `INSERT OR REPLACE INTO profiles (id, workspace_id, full_name, email, password_hash, role, is_super_admin, archived_at, created_at, updated_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         ).run(
-          p.id as string,
-          (p.workspace_id as string) || '',
-          p.full_name as string,
-          p.email as string,
-          (p.password_hash as string) || '',
-          (p.role as string) || 'admin',
+          String(p.id),
+          String(p.workspace_id || ''),
+          String(p.full_name || p.email || 'Super Admin'),
+          String(p.email || ''),
+          String(p.password_hash || ''),
+          String(p.role || 'admin'),
           p.is_super_admin || p.role === 'super_admin' ? 1 : 0,
           (p.archived_at as string) ?? null,
-          p.created_at as string,
-          p.updated_at as string
+          String(p.created_at || fallbackTs),
+          String(p.updated_at || fallbackTs)
         );
       }
 
@@ -1315,20 +1316,89 @@ export async function checkSupabaseSyncParity(workspaceId: string): Promise<Sync
 }
 
 /**
+ * Caches an already-verified Supabase Super Admin profile & active workspace into the
+ * local SQLite mirror. Strictly local cache — NEVER creates or modifies Supabase records.
+ */
+export function cacheVerifiedSuperAdminLocally(
+  workspace: {
+    id: string;
+    name: string;
+    slug: string;
+    owner_id: string;
+    is_primary: boolean;
+    archived_at: string | null;
+    created_at: string;
+    updated_at: string;
+  },
+  profile: {
+    id: string;
+    workspace_id: string;
+    full_name: string;
+    email: string;
+    role: string;
+    is_super_admin: boolean;
+    archived_at: string | null;
+    created_at: string;
+    updated_at: string;
+  }
+): void {
+  const now = new Date().toISOString();
+  db.exec('PRAGMA foreign_keys = OFF;');
+  try {
+    db.prepare(
+      `INSERT OR REPLACE INTO workspaces (id, name, slug, owner_id, is_primary, archived_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      workspace.id,
+      workspace.name || 'ClipMedia Studio',
+      workspace.slug || `ws-${workspace.id.slice(0, 8)}`,
+      workspace.owner_id || profile.id,
+      workspace.is_primary ? 1 : 0,
+      workspace.archived_at ?? null,
+      workspace.created_at || now,
+      workspace.updated_at || now
+    );
+
+    db.prepare(
+      `INSERT OR REPLACE INTO profiles (id, workspace_id, full_name, email, password_hash, role, is_super_admin, archived_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, ?)`
+    ).run(
+      profile.id,
+      profile.workspace_id,
+      profile.full_name || profile.email || 'Super Admin',
+      profile.email,
+      profile.role || 'super_admin',
+      profile.is_super_admin || profile.role === 'super_admin' ? 1 : 0,
+      profile.archived_at ?? null,
+      profile.created_at || now,
+      profile.updated_at || now
+    );
+  } finally {
+    db.exec('PRAGMA foreign_keys = ON;');
+  }
+}
+
+/**
  * Lightweight, strictly read-only pull of workspaces, profiles, and app_settings from Supabase
- * into the local SQLite mirror. NEVER creates users, profiles, or workspaces.
- * Prevents "Profil sesi tidak ditemukan atau telah diperbarui" on Vercel serverless cold starts
- * or multi-instance routing.
+ * into the local SQLite mirror. Called ONLY after session/token verification — NEVER before
+ * authentication and NEVER creates users, profiles, or workspaces.
  */
 export async function syncProfilesAndWorkspacesFromSupabase(): Promise<{
   checked: boolean;
   ok: boolean;
+  error?: string;
   profileCount: number;
   workspaceCount: number;
 }> {
   const admin = createSupabaseAdminClient();
   if (!admin) {
-    return { checked: false, ok: false, profileCount: 0, workspaceCount: 0 };
+    return {
+      checked: false,
+      ok: false,
+      error: 'SUPABASE_SERVICE_ROLE_KEY tidak tersedia atau format tidak valid.',
+      profileCount: 0,
+      workspaceCount: 0,
+    };
   }
   try {
     const [wsRes, profRes, setRes] = await Promise.all([
@@ -1337,11 +1407,15 @@ export async function syncProfilesAndWorkspacesFromSupabase(): Promise<{
       admin.from('app_settings').select('*'),
     ]);
     if (wsRes.error || profRes.error) {
-      return { checked: true, ok: false, profileCount: 0, workspaceCount: 0 };
+      const msg = sanitizeSupabaseErrorMessage(
+        wsRes.error?.message || profRes.error?.message || 'Gagal membaca tabel Supabase.'
+      );
+      return { checked: true, ok: false, error: msg, profileCount: 0, workspaceCount: 0 };
     }
     const workspaces = (wsRes.data || []) as Record<string, unknown>[];
     const profiles = (profRes.data || []) as Record<string, unknown>[];
     const appSettings = (setRes.data || []) as Record<string, unknown>[];
+    const fallbackTs = new Date().toISOString();
 
     db.exec('PRAGMA foreign_keys = OFF;');
     try {
@@ -1350,14 +1424,14 @@ export async function syncProfilesAndWorkspacesFromSupabase(): Promise<{
           `INSERT OR REPLACE INTO workspaces (id, name, slug, owner_id, is_primary, archived_at, created_at, updated_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
         ).run(
-          w.id as string,
-          w.name as string,
-          w.slug as string,
-          w.owner_id as string,
+          String(w.id),
+          String(w.name || 'ClipMedia Studio'),
+          String(w.slug || `ws-${String(w.id).slice(0, 8)}`),
+          String(w.owner_id || ''),
           w.is_primary ? 1 : 0,
           (w.archived_at as string) ?? null,
-          w.created_at as string,
-          w.updated_at as string
+          String(w.created_at || fallbackTs),
+          String(w.updated_at || fallbackTs)
         );
       }
 
@@ -1366,16 +1440,16 @@ export async function syncProfilesAndWorkspacesFromSupabase(): Promise<{
           `INSERT OR REPLACE INTO profiles (id, workspace_id, full_name, email, password_hash, role, is_super_admin, archived_at, created_at, updated_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         ).run(
-          p.id as string,
-          (p.workspace_id as string) || '',
-          p.full_name as string,
-          p.email as string,
-          (p.password_hash as string) || '',
-          (p.role as string) || 'admin',
+          String(p.id),
+          String(p.workspace_id || ''),
+          String(p.full_name || p.email || 'Super Admin'),
+          String(p.email || ''),
+          String(p.password_hash || ''),
+          String(p.role || 'admin'),
           p.is_super_admin || p.role === 'super_admin' ? 1 : 0,
           (p.archived_at as string) ?? null,
-          p.created_at as string,
-          p.updated_at as string
+          String(p.created_at || fallbackTs),
+          String(p.updated_at || fallbackTs)
         );
       }
 
@@ -1388,10 +1462,10 @@ export async function syncProfilesAndWorkspacesFromSupabase(): Promise<{
             theme_mode, public_registration_enabled, updated_at
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         ).run(
-          s.workspace_id as string,
-          (s.app_name as string) || 'ClipMedia',
+          String(s.workspace_id),
+          String(s.app_name || 'ClipMedia'),
           (s.production_url as string) ?? null,
-          (s.timezone as string) || 'Asia/Jakarta',
+          String(s.timezone || 'Asia/Jakarta'),
           Number(s.default_publish_interval_minutes ?? 30),
           (s.default_account_group_id as string) ?? null,
           Number(s.default_max_retries ?? 3),
@@ -1399,9 +1473,9 @@ export async function syncProfilesAndWorkspacesFromSupabase(): Promise<{
           Number(s.default_retention_hours ?? 168),
           Number(s.failed_retention_hours ?? 168),
           s.auto_cleanup_enabled === false ? 0 : 1,
-          (s.theme_mode as string) || 'dark',
+          String(s.theme_mode || 'dark'),
           0,
-          s.updated_at as string
+          String(s.updated_at || fallbackTs)
         );
       }
     } finally {
@@ -1414,8 +1488,16 @@ export async function syncProfilesAndWorkspacesFromSupabase(): Promise<{
       profileCount: profiles.length,
       workspaceCount: workspaces.length,
     };
-  } catch {
-    return { checked: true, ok: false, profileCount: 0, workspaceCount: 0 };
+  } catch (err) {
+    return {
+      checked: true,
+      ok: false,
+      error: sanitizeSupabaseErrorMessage(
+        err instanceof Error ? err.message : 'Gagal menyinkronkan profil dari Supabase.'
+      ),
+      profileCount: 0,
+      workspaceCount: 0,
+    };
   }
 }
 
