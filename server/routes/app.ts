@@ -62,15 +62,23 @@ import {
   testIntegrationConnection,
 } from '../oauth.ts';
 import { cleanupExpiredMedia, deleteMediaAssetSafely, processPendingQueue } from '../queue.ts';
-import { deliverSingleWebhook, dispatchWebhookEvent } from '../webhooks.ts';
-import { validateExternalUrl } from '../ssrf.ts';
+import {
+  createWebhookEndpoint,
+  deleteWebhookEndpoint,
+  dispatchWebhookEvent,
+  listWebhooks,
+  retryWebhookDelivery,
+  testWebhookEndpoint,
+  updateWebhookEndpoint,
+} from '../webhooks.ts';
 import {
   cacheVerifiedSuperAdminLocally,
   checkSupabaseSyncParity,
-  deleteRemoteRecordSafe,
+  deleteRemoteRecordStrict,
   flushPendingSync,
   hydrateFromSupabase,
-  syncAfterWrite,
+  SupabasePersistenceError,
+  syncAfterWriteStrict,
   syncProfilesAndWorkspacesFromSupabase,
   syncWorkspaceToSupabase,
 } from '../sync.ts';
@@ -108,6 +116,24 @@ function safeInlineJson(value: unknown): string {
     .replace(/&/g, '\\u0026')
     .replace(/\u2028/g, '\\u2028')
     .replace(/\u2029/g, '\\u2029');
+}
+
+function sendRouteError(res: Response, err: unknown, fallbackMessage: string): void {
+  if (err instanceof SupabasePersistenceError) {
+    res.status(err.httpStatus).json({
+      error: err.message,
+      errorCode: err.errorCode,
+      errorCategory: err.errorCategory,
+      errorSource: 'supabase',
+    });
+    return;
+  }
+  res.status(500).json({
+    error: err instanceof Error ? sanitizeSupabaseErrorMessage(err.message, fallbackMessage) : fallbackMessage,
+    errorCode: 'INTERNAL_SERVER_ERROR',
+    errorCategory: 'database',
+    errorSource: 'backend',
+  });
 }
 
 function isHttpsRequest(req: Request): boolean {
@@ -1228,14 +1254,17 @@ export function createAppRouter(): express.Router {
       ts
     );
 
-    await syncAfterWrite(wsId);
-
-    res.json({
-      mediaAssetId,
-      uploadUrl: presigned.uploadUrl,
-      storageProvider: presigned.storageProvider,
-      duplicateWarning: duplicate || null,
-    });
+    try {
+      await syncAfterWriteStrict(wsId);
+      res.json({
+        mediaAssetId,
+        uploadUrl: presigned.uploadUrl,
+        storageProvider: presigned.storageProvider,
+        duplicateWarning: duplicate || null,
+      });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal menyimpan metadata aset media ke Supabase.');
+    }
   });
 
   router.post('/media/:id/complete', async (req: AuthedRequest, res) => {
@@ -1269,7 +1298,12 @@ export function createAppRouter(): express.Router {
     }
 
     db.prepare(`UPDATE media_assets SET status = 'ready', updated_at = ? WHERE id = ?`).run(nowIso(), asset.id);
-    await syncAfterWrite(wsId);
+    try {
+      await syncAfterWriteStrict(wsId);
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal menyinkronkan status media ke Supabase.');
+      return;
+    }
     await notifyTelegramVideoReceived(wsId, {
       mediaAssetId: asset.id,
       filename: asset.original_filename,
@@ -1361,33 +1395,41 @@ export function createAppRouter(): express.Router {
        WHERE workspace_id = ? AND media_asset_id = ? AND status IN ('Draft', 'Queued', 'Scheduled')`
     ).run(ts, wsId, asset.id);
 
-    const deleted = await deleteMediaAssetSafely(asset.id);
-    await syncAfterWrite(wsId);
-    res.json({ ok: deleted || Boolean(asset.deleted_at), mediaAssetId: asset.id });
+    try {
+      const deleted = await deleteMediaAssetSafely(asset.id);
+      await syncAfterWriteStrict(wsId);
+      res.json({ ok: deleted || Boolean(asset.deleted_at), mediaAssetId: asset.id });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal menghapus aset media di database.');
+    }
   });
 
   router.post('/media/cleanup', async (req: AuthedRequest, res) => {
     const wsId = req.session!.workspaceId;
-    const expiredCleaned = await cleanupExpiredMedia();
+    try {
+      const expiredCleaned = await cleanupExpiredMedia();
 
-    const candidates = db
-      .prepare(
-        `SELECT id FROM media_assets
-         WHERE workspace_id = ? AND deleted_at IS NULL
-           AND id NOT IN (
-             SELECT DISTINCT media_asset_id FROM publish_jobs
-             WHERE status IN ('Draft', 'Queued', 'Scheduled', 'Uploading', 'Processing', 'Failed', 'Action Required')
-           )`
-      )
-      .all(wsId) as Array<{ id: string }>;
+      const candidates = db
+        .prepare(
+          `SELECT id FROM media_assets
+           WHERE workspace_id = ? AND deleted_at IS NULL
+             AND id NOT IN (
+               SELECT DISTINCT media_asset_id FROM publish_jobs
+               WHERE status IN ('Draft', 'Queued', 'Scheduled', 'Uploading', 'Processing', 'Failed', 'Action Required')
+             )`
+        )
+        .all(wsId) as Array<{ id: string }>;
 
-    let manualCleaned = 0;
-    for (const c of candidates) {
-      if (await deleteMediaAssetSafely(c.id)) manualCleaned++;
+      let manualCleaned = 0;
+      for (const c of candidates) {
+        if (await deleteMediaAssetSafely(c.id)) manualCleaned++;
+      }
+
+      await syncAfterWriteStrict(wsId);
+      res.json({ ok: true, deletedCount: expiredCleaned + manualCleaned });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal membersihkan penyimpanan media.');
     }
-
-    await syncAfterWrite(wsId);
-    res.json({ ok: true, deletedCount: expiredCleaned + manualCleaned });
   });
 
   router.get('/media', (req: AuthedRequest, res) => {
@@ -1596,8 +1638,12 @@ export function createAppRouter(): express.Router {
       }
     }
 
-    await syncAfterWrite(wsId);
-    res.status(201).json({ ok: true, createdPosts });
+    try {
+      await syncAfterWriteStrict(wsId);
+      res.status(201).json({ ok: true, createdPosts });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal menyimpan postingan ke Supabase.');
+    }
   });
 
   // =========================================================================
@@ -1832,8 +1878,12 @@ export function createAppRouter(): express.Router {
       }
     }
 
-    await syncAfterWrite(wsId);
-    res.json({ ok: true });
+    try {
+      await syncAfterWriteStrict(wsId);
+      res.json({ ok: true });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal menyinkronkan metadata konten ke Supabase.');
+    }
   });
 
   router.post('/posts/:id/publish', async (req: AuthedRequest, res) => {
@@ -1904,8 +1954,12 @@ export function createAppRouter(): express.Router {
     } else {
       void processPendingQueue('ui-content-publish-now', 5);
     }
-    await syncAfterWrite(wsId);
-    res.json({ ok: true, queuedJobs: upd.changes });
+    try {
+      await syncAfterWriteStrict(wsId);
+      res.json({ ok: true, queuedJobs: upd.changes });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal menyinkronkan antrean publikasi ke Supabase.');
+    }
   });
 
   router.post('/posts/:id/reschedule', async (req: AuthedRequest, res) => {
@@ -1972,7 +2026,12 @@ export function createAppRouter(): express.Router {
       ts,
       post.id
     );
-    await syncAfterWrite(wsId);
+    try {
+      await syncAfterWriteStrict(wsId);
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal menyinkronkan penjadwalan ulang ke Supabase.');
+      return;
+    }
     await dispatchWebhookEvent(wsId, 'scheduled.created', {
       post_id: post.id,
       title: post.title,
@@ -2020,22 +2079,26 @@ export function createAppRouter(): express.Router {
       return;
     }
 
-    db.prepare(`DELETE FROM posts WHERE id = ? AND workspace_id = ?`).run(post.id, wsId);
-    await deleteRemoteRecordSafe('posts', 'id', post.id);
+    try {
+      db.prepare(`DELETE FROM posts WHERE id = ? AND workspace_id = ?`).run(post.id, wsId);
+      await deleteRemoteRecordStrict('posts', 'id', post.id, { column: 'workspace_id', value: wsId });
 
-    const remainingRefs = (
-      db.prepare(`SELECT COUNT(*) AS cnt FROM posts WHERE media_asset_id = ?`).get(post.media_asset_id) as {
-        cnt: number;
+      const remainingRefs = (
+        db.prepare(`SELECT COUNT(*) AS cnt FROM posts WHERE media_asset_id = ?`).get(post.media_asset_id) as {
+          cnt: number;
+        }
+      ).cnt;
+
+      let mediaDeleted = false;
+      if (remainingRefs === 0) {
+        mediaDeleted = await deleteMediaAssetSafely(post.media_asset_id);
       }
-    ).cnt;
 
-    let mediaDeleted = false;
-    if (remainingRefs === 0) {
-      mediaDeleted = await deleteMediaAssetSafely(post.media_asset_id);
+      await syncAfterWriteStrict(wsId);
+      res.json({ ok: true, mediaDeleted });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal menghapus konten di Supabase.');
     }
-
-    await syncAfterWrite(wsId);
-    res.json({ ok: true, mediaDeleted });
   });
 
   // =========================================================================
@@ -2081,8 +2144,12 @@ export function createAppRouter(): express.Router {
     } else {
       void processPendingQueue('ui-retry', 5);
     }
-    await syncAfterWrite(wsId);
-    res.json({ ok: true });
+    try {
+      await syncAfterWriteStrict(wsId);
+      res.json({ ok: true });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal menyinkronkan status antrean ke Supabase.');
+    }
   });
 
   router.post('/queue/:id/cancel', async (req: AuthedRequest, res) => {
@@ -2100,8 +2167,12 @@ export function createAppRouter(): express.Router {
       res.status(404).json({ error: 'Job tidak ditemukan atau sudah diproses.' });
       return;
     }
-    await syncAfterWrite(wsId);
-    res.json({ ok: true });
+    try {
+      await syncAfterWriteStrict(wsId);
+      res.json({ ok: true });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal menyinkronkan pembatalan antrean ke Supabase.');
+    }
   });
 
   router.post('/queue/:id/reschedule', async (req: AuthedRequest, res) => {
@@ -2125,8 +2196,12 @@ export function createAppRouter(): express.Router {
       res.status(404).json({ error: 'Job tidak ditemukan atau tidak dapat dijadwalkan ulang.' });
       return;
     }
-    await syncAfterWrite(wsId);
-    res.json({ ok: true });
+    try {
+      await syncAfterWriteStrict(wsId);
+      res.json({ ok: true });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal menyinkronkan penjadwalan antrean ke Supabase.');
+    }
   });
 
   router.post('/queue/bulk', async (req: AuthedRequest, res) => {
@@ -2157,8 +2232,12 @@ export function createAppRouter(): express.Router {
       } else {
         void processPendingQueue('ui-bulk-retry', 10);
       }
-      await syncAfterWrite(wsId);
-      res.json({ ok: true, updated: r.changes });
+      try {
+        await syncAfterWriteStrict(wsId);
+        res.json({ ok: true, updated: r.changes });
+      } catch (err) {
+        sendRouteError(res, err, 'Gagal menyinkronkan aksi massal ke Supabase.');
+      }
       return;
     }
 
@@ -2169,14 +2248,22 @@ export function createAppRouter(): express.Router {
          WHERE workspace_id = ? AND id IN (${placeholders}) AND status IN ('Draft', 'Queued', 'Scheduled')`
       )
       .run(ts, wsId, ...parsed.data.jobIds);
-    await syncAfterWrite(wsId);
-    res.json({ ok: true, updated: r.changes });
+    try {
+      await syncAfterWriteStrict(wsId);
+      res.json({ ok: true, updated: r.changes });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal menyinkronkan pembatalan massal ke Supabase.');
+    }
   });
 
   router.post('/queue/run-now', async (req: AuthedRequest, res) => {
-    const summary = await processPendingQueue('manual-ui-trigger', IS_SERVERLESS ? 5 : 10);
-    await syncAfterWrite(req.session!.workspaceId);
-    res.json({ ok: true, summary });
+    try {
+      const summary = await processPendingQueue('manual-ui-trigger', IS_SERVERLESS ? 5 : 10);
+      await syncAfterWriteStrict(req.session!.workspaceId);
+      res.json({ ok: true, summary });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal memproses atau menyinkronkan antrean publikasi.');
+    }
   });
 
   router.get('/history', (req: AuthedRequest, res) => {
@@ -2245,8 +2332,12 @@ export function createAppRouter(): express.Router {
       nowIso(),
       acc.id
     );
-    await syncAfterWrite(wsId);
-    res.json({ ok: true });
+    try {
+      await syncAfterWriteStrict(wsId);
+      res.json({ ok: true });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal memperbarui status akun default di Supabase.');
+    }
   });
 
   router.delete('/accounts/:id', async (req: AuthedRequest, res) => {
@@ -2260,33 +2351,37 @@ export function createAppRouter(): express.Router {
       return;
     }
 
-    db.prepare(`DELETE FROM social_accounts WHERE id = ? AND workspace_id = ?`).run(acc.id, wsId);
+    try {
+      db.prepare(`DELETE FROM social_accounts WHERE id = ? AND workspace_id = ?`).run(acc.id, wsId);
 
-    // Update integration status if no remaining connected accounts for that platform
-    const remaining = (
-      db
-        .prepare(`SELECT COUNT(*) AS cnt FROM social_accounts WHERE workspace_id = ? AND platform = ?`)
-        .get(wsId, acc.platform) as { cnt: number }
-    ).cnt;
+      // Update integration status if no remaining connected accounts for that platform
+      const remaining = (
+        db
+          .prepare(`SELECT COUNT(*) AS cnt FROM social_accounts WHERE workspace_id = ? AND platform = ?`)
+          .get(wsId, acc.platform) as { cnt: number }
+      ).cnt;
 
-    if (remaining === 0) {
-      db.prepare(
-        `UPDATE integration_configs
-         SET status = CASE WHEN client_id_encrypted IS NOT NULL AND is_enabled = 1 THEN 'Authorization Required' ELSE status END,
-             updated_at = ?
-         WHERE workspace_id = ? AND platform = ?`
-      ).run(nowIso(), wsId, acc.platform);
+      if (remaining === 0) {
+        db.prepare(
+          `UPDATE integration_configs
+           SET status = CASE WHEN client_id_encrypted IS NOT NULL AND is_enabled = 1 THEN 'Authorization Required' ELSE status END,
+               updated_at = ?
+           WHERE workspace_id = ? AND platform = ?`
+        ).run(nowIso(), wsId, acc.platform);
+      }
+
+      await dispatchWebhookEvent(wsId, 'account.disconnected', {
+        account_id: acc.id,
+        platform: acc.platform,
+        display_name: acc.display_name,
+      });
+
+      await deleteRemoteRecordStrict('social_accounts', 'id', acc.id, { column: 'workspace_id', value: wsId });
+      await syncAfterWriteStrict(wsId);
+      res.json({ ok: true });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal menghapus akun sosial di Supabase.');
     }
-
-    await dispatchWebhookEvent(wsId, 'account.disconnected', {
-      account_id: acc.id,
-      platform: acc.platform,
-      display_name: acc.display_name,
-    });
-
-    await deleteRemoteRecordSafe('social_accounts', 'id', acc.id);
-    await syncAfterWrite(wsId);
-    res.json({ ok: true });
   });
 
   router.post('/account-groups', async (req: AuthedRequest, res) => {
@@ -2321,18 +2416,29 @@ export function createAppRouter(): express.Router {
       ).run(newId(), groupId, accId, ts);
     }
 
-    await syncAfterWrite(wsId);
-    res.status(201).json({ id: groupId });
+    try {
+      await syncAfterWriteStrict(wsId);
+      res.status(201).json({ id: groupId });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal menyimpan grup akun ke Supabase.');
+    }
   });
 
   router.delete('/account-groups/:id', async (req: AuthedRequest, res) => {
-    db.prepare(`DELETE FROM account_groups WHERE id = ? AND workspace_id = ?`).run(
-      req.params.id,
-      req.session!.workspaceId
-    );
-    await deleteRemoteRecordSafe('account_groups', 'id', req.params.id);
-    await syncAfterWrite(req.session!.workspaceId);
-    res.json({ ok: true });
+    try {
+      db.prepare(`DELETE FROM account_groups WHERE id = ? AND workspace_id = ?`).run(
+        req.params.id,
+        req.session!.workspaceId
+      );
+      await deleteRemoteRecordStrict('account_groups', 'id', req.params.id, {
+        column: 'workspace_id',
+        value: req.session!.workspaceId,
+      });
+      await syncAfterWriteStrict(req.session!.workspaceId);
+      res.json({ ok: true });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal menghapus grup akun di Supabase.');
+    }
   });
 
   // =========================================================================
@@ -2480,81 +2586,94 @@ export function createAppRouter(): express.Router {
       platform
     );
 
-    await syncAfterWrite(wsId);
-    res.json({ ok: true, status: nextStatus });
+    try {
+      await syncAfterWriteStrict(wsId);
+      res.json({ ok: true, status: nextStatus });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal menyimpan konfigurasi integrasi ke Supabase.');
+    }
   });
 
-  router.post('/integrations/muse/test', (req: AuthedRequest, res) => {
+  router.post('/integrations/muse/test', async (req: AuthedRequest, res) => {
     const wsId = req.session!.workspaceId;
     const previewOrigin = getPreviewOrigin(req);
     const productionUrl = getTrustedProductionUrl(wsId);
 
-    const activeApiKeys = (
-      db
-        .prepare(
-          `SELECT COUNT(*) AS cnt FROM api_keys
-           WHERE workspace_id = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)`
-        )
-        .get(wsId, nowIso()) as { cnt: number }
-    ).cnt;
-    const totalApiKeys = (
-      db.prepare(`SELECT COUNT(*) AS cnt FROM api_keys WHERE workspace_id = ?`).get(wsId) as { cnt: number }
-    ).cnt;
-    const connectedAccounts = (
-      db
-        .prepare(`SELECT COUNT(*) AS cnt FROM social_accounts WHERE workspace_id = ? AND connection_status = 'Connected'`)
-        .get(wsId) as { cnt: number }
-    ).cnt;
-    const enabledPlatforms = (
-      db
-        .prepare(
-          `SELECT COUNT(*) AS cnt FROM integration_configs WHERE workspace_id = ? AND is_enabled = 1 AND status != 'Not Configured'`
-        )
-        .get(wsId) as { cnt: number }
-    ).cnt;
-    const enabledWebhooks = (
-      db
-        .prepare(`SELECT COUNT(*) AS cnt FROM webhook_endpoints WHERE workspace_id = ? AND is_enabled = 1`)
-        .get(wsId) as { cnt: number }
-    ).cnt;
-    const latestActivity =
-      db
-        .prepare(
-          `SELECT id, method, path, status_code, duration_ms, error_message, created_at
-           FROM api_activity_logs WHERE workspace_id = ? ORDER BY created_at DESC LIMIT 1`
-        )
-        .get(wsId) || null;
+    try {
+      const activeApiKeys = (
+        db
+          .prepare(
+            `SELECT COUNT(*) AS cnt FROM api_keys
+             WHERE workspace_id = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)`
+          )
+          .get(wsId, nowIso()) as { cnt: number }
+      ).cnt;
+      const totalApiKeys = (
+        db.prepare(`SELECT COUNT(*) AS cnt FROM api_keys WHERE workspace_id = ?`).get(wsId) as { cnt: number }
+      ).cnt;
+      const connectedAccounts = (
+        db
+          .prepare(`SELECT COUNT(*) AS cnt FROM social_accounts WHERE workspace_id = ? AND connection_status = 'Connected'`)
+          .get(wsId) as { cnt: number }
+      ).cnt;
+      const enabledPlatforms = (
+        db
+          .prepare(
+            `SELECT COUNT(*) AS cnt FROM integration_configs WHERE workspace_id = ? AND is_enabled = 1 AND status != 'Not Configured'`
+          )
+          .get(wsId) as { cnt: number }
+      ).cnt;
+      const webhooksData = await listWebhooks(wsId);
+      const enabledWebhooks = webhooksData.endpoints.filter((e) => Boolean(e.is_enabled)).length;
+      const latestActivity =
+        db
+          .prepare(
+            `SELECT id, method, path, status_code, duration_ms, error_message, created_at
+             FROM api_activity_logs WHERE workspace_id = ? ORDER BY created_at DESC LIMIT 1`
+          )
+          .get(wsId) || null;
 
-    const telegramState = getTelegramIntegrationState(wsId).config;
+      const telegramState = (await getTelegramIntegrationState(wsId)).config;
 
-    res.json({
-      ok: activeApiKeys > 0,
-      testedAt: nowIso(),
-      restApiReady: true,
-      activeApiKeys,
-      totalApiKeys,
-      connectedAccounts,
-      enabledPlatforms,
-      enabledWebhooks,
-      telegramStatus: telegramState.connectionStatus,
-      telegramEnabled: telegramState.isEnabled,
-      latestActivity,
-      previewApiBaseUrl: `${previewOrigin}/api/v1`,
-      productionApiBaseUrl: productionUrl ? `${productionUrl}/api/v1` : null,
-      message:
-        activeApiKeys === 0
-          ? 'REST API /api/v1 aktif, namun belum ada API Key Muse aktif. Buat API Key terlebih dahulu agar Muse dapat mengirim video dan instruksi terbit.'
-          : connectedAccounts === 0
-          ? `REST API siap (${activeApiKeys} API Key aktif). Hubungkan minimal satu akun sosial agar instruksi publikasi otomatis Muse dapat dieksekusi.`
-          : `REST API Muse siap digunakan (${activeApiKeys} API Key aktif, ${connectedAccounts} akun terhubung, ${enabledWebhooks} webhook aktif).`,
-    });
+      res.json({
+        ok: activeApiKeys > 0,
+        testedAt: nowIso(),
+        restApiReady: true,
+        activeApiKeys,
+        totalApiKeys,
+        connectedAccounts,
+        enabledPlatforms,
+        enabledWebhooks,
+        telegramStatus: telegramState.connectionStatus,
+        telegramEnabled: telegramState.isEnabled,
+        latestActivity,
+        previewApiBaseUrl: `${previewOrigin}/api/v1`,
+        productionApiBaseUrl: productionUrl ? `${productionUrl}/api/v1` : null,
+        message:
+          activeApiKeys === 0
+            ? 'REST API /api/v1 aktif, namun belum ada API Key Muse aktif. Buat API Key terlebih dahulu agar Muse dapat mengirim video dan instruksi terbit.'
+            : connectedAccounts === 0
+            ? `REST API siap (${activeApiKeys} API Key aktif). Hubungkan minimal satu akun sosial agar instruksi publikasi otomatis Muse dapat dieksekusi.`
+            : `REST API Muse siap digunakan (${activeApiKeys} API Key aktif, ${connectedAccounts} akun terhubung, ${enabledWebhooks} webhook aktif).`,
+      });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal menguji kesiapan REST API Muse.');
+    }
   });
 
   // =========================================================================
   // TELEGRAM BOT OUTGOING NOTIFICATIONS (SHARED WITH MUSE AGENT)
   // =========================================================================
-  router.get('/integrations/telegram', (req: AuthedRequest, res) => {
-    res.json(getTelegramIntegrationState(req.session!.workspaceId));
+  router.get('/integrations/telegram', async (req: AuthedRequest, res) => {
+    try {
+      const state = await getTelegramIntegrationState(req.session!.workspaceId);
+      res.json({
+        config: state.config,
+        logs: Array.isArray(state.logs) ? state.logs : [],
+      });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal memuat konfigurasi Telegram.');
+    }
   });
 
   router.put('/integrations/telegram', async (req: AuthedRequest, res) => {
@@ -2581,15 +2700,18 @@ export function createAppRouter(): express.Router {
     }
 
     try {
-      const config = saveTelegramConfig(req.session!.workspaceId, {
+      const config = await saveTelegramConfig(req.session!.workspaceId, {
         botToken: parsed.data.botToken?.trim() || undefined,
         chatId: parsed.data.chatId,
         isEnabled: parsed.data.isEnabled,
         notifications: parsed.data.notifications,
       });
-      await syncAfterWrite(req.session!.workspaceId);
       res.json({ ok: true, config });
     } catch (err) {
+      if (err instanceof SupabasePersistenceError) {
+        sendRouteError(res, err, 'Gagal menyimpan konfigurasi Telegram ke Supabase.');
+        return;
+      }
       res.status(400).json({
         error: err instanceof Error ? err.message : 'Gagal menyimpan konfigurasi Telegram.',
       });
@@ -2597,24 +2719,45 @@ export function createAppRouter(): express.Router {
   });
 
   router.post('/integrations/telegram/test', async (req: AuthedRequest, res) => {
-    const result = await testTelegramConnection(req.session!.workspaceId);
-    await syncAfterWrite(req.session!.workspaceId);
-    const state = getTelegramIntegrationState(req.session!.workspaceId);
-    res.json({ ...result, config: state.config, logs: state.logs });
+    try {
+      const result = await testTelegramConnection(req.session!.workspaceId);
+      const state = await getTelegramIntegrationState(req.session!.workspaceId);
+      res.json({
+        ...result,
+        config: state.config,
+        logs: Array.isArray(state.logs) ? state.logs : [],
+      });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal menguji koneksi Bot Telegram.');
+    }
   });
 
   router.post('/integrations/telegram/test-message', async (req: AuthedRequest, res) => {
-    const result = await sendTelegramTestMessage(req.session!.workspaceId);
-    await syncAfterWrite(req.session!.workspaceId);
-    const state = getTelegramIntegrationState(req.session!.workspaceId);
-    res.json({ ...result, config: state.config, logs: state.logs });
+    try {
+      const result = await sendTelegramTestMessage(req.session!.workspaceId);
+      const state = await getTelegramIntegrationState(req.session!.workspaceId);
+      res.json({
+        ...result,
+        config: state.config,
+        logs: Array.isArray(state.logs) ? state.logs : [],
+      });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal mengirim pesan uji Bot Telegram.');
+    }
   });
 
   router.delete('/integrations/telegram', async (req: AuthedRequest, res) => {
-    deleteTelegramConfig(req.session!.workspaceId);
-    await deleteRemoteRecordSafe('telegram_configs', 'workspace_id', req.session!.workspaceId);
-    await syncAfterWrite(req.session!.workspaceId);
-    res.json({ ok: true, ...getTelegramIntegrationState(req.session!.workspaceId) });
+    try {
+      await deleteTelegramConfig(req.session!.workspaceId);
+      const state = await getTelegramIntegrationState(req.session!.workspaceId);
+      res.json({
+        ok: true,
+        config: state.config,
+        logs: Array.isArray(state.logs) ? state.logs : [],
+      });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal menghapus konfigurasi Telegram.');
+    }
   });
 
   router.post('/integrations/:platform/test', async (req: AuthedRequest, res) => {
@@ -2623,9 +2766,13 @@ export function createAppRouter(): express.Router {
       res.status(400).json({ error: 'Platform tidak valid.' });
       return;
     }
-    const result = await testIntegrationConnection(req.session!.workspaceId, platform);
-    await syncAfterWrite(req.session!.workspaceId);
-    res.json(result);
+    try {
+      const result = await testIntegrationConnection(req.session!.workspaceId, platform);
+      await syncAfterWriteStrict(req.session!.workspaceId);
+      res.json(result);
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal menguji koneksi integrasi platform.');
+    }
   });
 
   router.get('/integrations/:platform/oauth-url', async (req: AuthedRequest, res) => {
@@ -2900,27 +3047,16 @@ export function createAppRouter(): express.Router {
   // =========================================================================
   // WEBHOOKS
   // =========================================================================
-  router.get('/webhooks', (req: AuthedRequest, res) => {
-    const wsId = req.session!.workspaceId;
-    const endpoints = db
-      .prepare(
-        `SELECT id, name, url, secret_masked, events_json, is_enabled, last_delivered_at, created_at
-         FROM webhook_endpoints WHERE workspace_id = ? ORDER BY created_at DESC`
-      )
-      .all(wsId);
-
-    const deliveries = db
-      .prepare(
-        `SELECT d.id, d.event_type, d.response_status, d.success, d.response_body, d.delivered_at,
-                e.name AS endpoint_name
-         FROM webhook_deliveries d
-         JOIN webhook_endpoints e ON e.id = d.webhook_endpoint_id
-         WHERE d.workspace_id = ?
-         ORDER BY d.delivered_at DESC LIMIT 40`
-      )
-      .all(wsId);
-
-    res.json({ endpoints, deliveries });
+  router.get('/webhooks', async (req: AuthedRequest, res) => {
+    try {
+      const data = await listWebhooks(req.session!.workspaceId);
+      res.json({
+        endpoints: Array.isArray(data.endpoints) ? data.endpoints : [],
+        deliveries: Array.isArray(data.deliveries) ? data.deliveries : [],
+      });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal memuat daftar webhook dari Supabase.');
+    }
   });
 
   router.post('/webhooks', async (req: AuthedRequest, res) => {
@@ -2928,6 +3064,7 @@ export function createAppRouter(): express.Router {
       name: z.string().min(2).max(80),
       url: z.string().url(),
       events: z.array(z.string()).min(1),
+      isEnabled: z.boolean().optional(),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
@@ -2936,77 +3073,79 @@ export function createAppRouter(): express.Router {
     }
 
     try {
-      await validateExternalUrl(parsed.data.url, false);
+      const created = await createWebhookEndpoint(req.session!.workspaceId, {
+        name: parsed.data.name,
+        url: parsed.data.url,
+        events: parsed.data.events,
+        isEnabled: parsed.data.isEnabled,
+      });
+      res.status(201).json(created);
     } catch (err) {
+      if (err instanceof SupabasePersistenceError) {
+        sendRouteError(res, err, 'Gagal menyimpan endpoint webhook ke Supabase.');
+        return;
+      }
       res.status(400).json({ error: err instanceof Error ? err.message : 'URL webhook ditolak oleh keamanan.' });
+    }
+  });
+
+  router.patch('/webhooks/:id', async (req: AuthedRequest, res) => {
+    const schema = z.object({
+      name: z.string().min(2).max(80).optional(),
+      url: z.string().url().optional(),
+      events: z.array(z.string()).min(1).optional(),
+      isEnabled: z.boolean().optional(),
+      rotateSecret: z.boolean().optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Pembaruan konfigurasi webhook tidak valid.' });
       return;
     }
 
-    const rawSecret = `whsec_${crypto.randomBytes(24).toString('hex')}`;
-    const id = newId();
-    const ts = nowIso();
-
-    db.prepare(
-      `INSERT INTO webhook_endpoints (
-        id, workspace_id, name, url, secret_encrypted, secret_masked, events_json, is_enabled, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
-    ).run(
-      id,
-      req.session!.workspaceId,
-      parsed.data.name,
-      parsed.data.url,
-      encryptSecret(rawSecret),
-      maskSecret(rawSecret),
-      JSON.stringify(parsed.data.events),
-      ts,
-      ts
-    );
-
-    await syncAfterWrite(req.session!.workspaceId);
-    res.status(201).json({ id, secretOnce: rawSecret });
+    try {
+      const updated = await updateWebhookEndpoint(req.session!.workspaceId, req.params.id, {
+        name: parsed.data.name,
+        url: parsed.data.url,
+        events: parsed.data.events,
+        isEnabled: parsed.data.isEnabled,
+        rotateSecret: parsed.data.rotateSecret,
+      });
+      res.json({ ok: true, ...updated });
+    } catch (err) {
+      if (err instanceof SupabasePersistenceError) {
+        sendRouteError(res, err, 'Gagal memperbarui endpoint webhook di Supabase.');
+        return;
+      }
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Gagal memperbarui endpoint webhook.' });
+    }
   });
 
   router.post('/webhooks/:id/test', async (req: AuthedRequest, res) => {
-    const ep = db
-      .prepare(`SELECT * FROM webhook_endpoints WHERE id = ? AND workspace_id = ?`)
-      .get(req.params.id, req.session!.workspaceId) as
-      | {
-          id: string;
-          workspace_id: string;
-          name: string;
-          url: string;
-          secret_encrypted: string;
-          events_json: string;
-          is_enabled: number;
-        }
-      | undefined;
-
-    if (!ep) {
-      res.status(404).json({ error: 'Webhook tidak ditemukan.' });
-      return;
+    try {
+      const result = await testWebhookEndpoint(req.session!.workspaceId, req.params.id);
+      res.json(result);
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal mengirim webhook uji.');
     }
+  });
 
-    const body = JSON.stringify({
-      id: newId(),
-      event: 'webhook.test',
-      created_at: nowIso(),
-      workspace_id: ep.workspace_id,
-      data: { message: 'Uji koneksi webhook dari ClipMedia' },
-    });
-
-    const result = await deliverSingleWebhook(ep, 'webhook.test', body);
-    await syncAfterWrite(req.session!.workspaceId);
-    res.json(result);
+  router.post('/webhooks/deliveries/:deliveryId/retry', async (req: AuthedRequest, res) => {
+    try {
+      const result = await retryWebhookDelivery(req.session!.workspaceId, req.params.deliveryId);
+      res.json(result);
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal mengirim ulang webhook.');
+    }
   });
 
   router.delete('/webhooks/:id', async (req: AuthedRequest, res) => {
-    db.prepare(`DELETE FROM webhook_endpoints WHERE id = ? AND workspace_id = ?`).run(
-      req.params.id,
-      req.session!.workspaceId
-    );
-    await deleteRemoteRecordSafe('webhook_endpoints', 'id', req.params.id);
-    await syncAfterWrite(req.session!.workspaceId);
-    res.json({ ok: true });
+    try {
+      await deleteWebhookEndpoint(req.session!.workspaceId, req.params.id);
+      res.json({ ok: true });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal menghapus endpoint webhook di Supabase.');
+    }
   });
 
   // =========================================================================
@@ -3070,7 +3209,7 @@ export function createAppRouter(): express.Router {
               ? 'Pemeriksaan sinkronisasi belum diuji karena koneksi ke database Supabase gagal.'
               : !supabase.secretKeyValidation.ok
               ? 'Pemeriksaan sinkronisasi belum diuji karena validasi secret key Supabase gagal.'
-              : 'Pemeriksaan sinkronisasi dilewati karena skema 20 tabel Supabase belum lengkap.',
+              : 'Pemeriksaan sinkronisasi dilewati karena skema 22 tabel Supabase belum lengkap.',
           };
 
     const encryptionKey = verifyTokenEncryptionKey();
@@ -3220,8 +3359,12 @@ export function createAppRouter(): express.Router {
       nowIso(),
       wsId
     );
-    await syncAfterWrite(wsId);
-    res.json({ ok: true, productionUrl: normalizedProductionUrl });
+    try {
+      await syncAfterWriteStrict(wsId);
+      res.json({ ok: true, productionUrl: normalizedProductionUrl });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal menyimpan pengaturan ke Supabase.');
+    }
   });
 
   router.post('/templates', async (req: AuthedRequest, res) => {
@@ -3252,18 +3395,29 @@ export function createAppRouter(): express.Router {
       ts,
       ts
     );
-    await syncAfterWrite(wsId);
-    res.status(201).json({ id });
+    try {
+      await syncAfterWriteStrict(wsId);
+      res.status(201).json({ id });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal menyimpan template caption ke Supabase.');
+    }
   });
 
   router.delete('/templates/:id', async (req: AuthedRequest, res) => {
-    db.prepare(`DELETE FROM caption_templates WHERE id = ? AND workspace_id = ?`).run(
-      req.params.id,
-      req.session!.workspaceId
-    );
-    await deleteRemoteRecordSafe('caption_templates', 'id', req.params.id);
-    await syncAfterWrite(req.session!.workspaceId);
-    res.json({ ok: true });
+    try {
+      db.prepare(`DELETE FROM caption_templates WHERE id = ? AND workspace_id = ?`).run(
+        req.params.id,
+        req.session!.workspaceId
+      );
+      await deleteRemoteRecordStrict('caption_templates', 'id', req.params.id, {
+        column: 'workspace_id',
+        value: req.session!.workspaceId,
+      });
+      await syncAfterWriteStrict(req.session!.workspaceId);
+      res.json({ ok: true });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal menghapus template caption di Supabase.');
+    }
   });
 
   return router;

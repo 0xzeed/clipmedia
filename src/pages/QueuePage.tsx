@@ -44,7 +44,7 @@ export function QueuePage({ timezone }: { timezone: string }) {
     setError(null);
     try {
       const res = await apiRequest<{ jobs: PublishJob[] }>('/api/queue');
-      setJobs(res.jobs);
+      setJobs(Array.isArray(res?.jobs) ? res.jobs : []);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal memuat antrean.');
     } finally {

@@ -120,10 +120,18 @@ export async function apiRequest<T>(
 
   const text = await res.text();
   let json: Record<string, unknown> = {};
-  try {
-    json = text ? (JSON.parse(text) as Record<string, unknown>) : {};
-  } catch {
-    // Non-JSON response (for example HTML/plain-text from hosting proxy or WAF)
+  let invalidJsonResponse = false;
+  if (text && text.trim().length > 0) {
+    try {
+      const parsed = JSON.parse(text) as unknown;
+      if (parsed && typeof parsed === 'object') {
+        json = parsed as Record<string, unknown>;
+      } else {
+        invalidJsonResponse = true;
+      }
+    } catch {
+      invalidJsonResponse = true;
+    }
   }
 
   if (!res.ok) {
@@ -178,6 +186,19 @@ export async function apiRequest<T>(
       errorSource,
       supabaseProjectHost: typeof json.supabaseProjectHost === 'string' ? json.supabaseProjectHost : null,
     });
+  }
+
+  if (invalidJsonResponse) {
+    throw new ApiError(
+      `Server mengembalikan respons non-JSON yang tidak valid untuk ${path}.`,
+      {
+        status: res.status || 502,
+        endpoint: path,
+        errorCode: 'INVALID_API_RESPONSE',
+        errorCategory: 'network',
+        errorSource: 'hosting',
+      }
+    );
   }
 
   return json as T;

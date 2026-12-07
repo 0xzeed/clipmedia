@@ -88,7 +88,7 @@ left join information_schema.columns isc
   and isc.column_name = rc.column_name
 order by column_exists asc, rc.table_name, rc.column_name;
 
--- 3. AUDIT PRIVILEGE ROLE ANON & PUBLIC (HARUS ZERO ACCESS DI 22 TABEL)
+-- 3. AUDIT PRIVILEGE ROLE ANON, AUTHENTICATED & SERVICE_ROLE DI 22 TABEL
 select
   t.tablename as table_name,
   has_table_privilege('anon', format('public.%I', t.tablename), 'SELECT') as anon_select,
@@ -96,6 +96,9 @@ select
   has_table_privilege('anon', format('public.%I', t.tablename), 'UPDATE') as anon_update,
   has_table_privilege('anon', format('public.%I', t.tablename), 'DELETE') as anon_delete,
   has_table_privilege('authenticated', format('public.%I', t.tablename), 'SELECT') as auth_select,
+  has_table_privilege('authenticated', format('public.%I', t.tablename), 'INSERT') as auth_insert,
+  has_table_privilege('authenticated', format('public.%I', t.tablename), 'UPDATE') as auth_update,
+  has_table_privilege('authenticated', format('public.%I', t.tablename), 'DELETE') as auth_delete,
   has_table_privilege('service_role', format('public.%I', t.tablename), 'SELECT') as service_select
 from pg_tables t
 where t.schemaname = 'public'
@@ -147,6 +150,18 @@ where n.nspname = 'public'
     'app_settings_public_registration_disabled'
   )
 order by t.relname, c.conname;
+
+select
+  schemaname,
+  tablename,
+  policyname,
+  permissive,
+  roles,
+  cmd
+from pg_policies
+where schemaname = 'public'
+  and tablename = 'api_keys'
+order by policyname;
 
 -- 5. VERIFIKASI SUPER ADMIN AKTIF & WORKSPACE UTAMA (READ-ONLY)
 select

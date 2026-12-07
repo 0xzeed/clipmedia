@@ -57,6 +57,34 @@ const DEFAULT_TELEGRAM_PREFS: TelegramNotificationPrefs = {
   batch_summary: true,
 };
 
+const DEFAULT_TELEGRAM_CONFIG: TelegramConfig = {
+  configured: false,
+  hasBotToken: false,
+  botTokenMasked: '',
+  chatId: '',
+  botUsername: null,
+  botName: null,
+  chatTitle: null,
+  isEnabled: false,
+  connectionStatus: 'Not Configured',
+  notifications: DEFAULT_TELEGRAM_PREFS,
+  lastTestedAt: null,
+  lastNotifiedAt: null,
+  lastError: null,
+  updatedAt: null,
+};
+
+function normalizeTelegramConfig(raw?: Partial<TelegramConfig> | null): TelegramConfig {
+  return {
+    ...DEFAULT_TELEGRAM_CONFIG,
+    ...(raw && typeof raw === 'object' ? raw : {}),
+    notifications: {
+      ...DEFAULT_TELEGRAM_PREFS,
+      ...(raw?.notifications && typeof raw.notifications === 'object' ? raw.notifications : {}),
+    },
+  };
+}
+
 const TELEGRAM_NOTIFICATION_OPTIONS: Array<{
   key: TelegramNotificationKey;
   label: string;
@@ -131,6 +159,8 @@ export function IntegrationsPage({
   const [clientSecretInput, setClientSecretInput] = useState('');
   const [enabledInput, setEnabledInput] = useState(true);
   const [copiedText, setCopiedText] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -156,31 +186,64 @@ export function IntegrationsPage({
   const [testingTelegram, setTestingTelegram] = useState(false);
   const [sendingTgTestMsg, setSendingTgTestMsg] = useState(false);
 
-  const loadAll = async () => {
+  const loadAll = async (silent = false) => {
+    if (!silent) setLoading(true);
+    setLoadError(null);
+    const errors: string[] = [];
+
     try {
-      const [intRes, accRes, whRes, tgRes] = await Promise.all([
+      const [intRes, accRes, whRes, tgRes] = await Promise.allSettled([
         apiRequest<{
-          integrations: IntegrationItem[];
-          productionUrl: string | null;
-          oauthReady: boolean;
+          integrations?: IntegrationItem[];
+          productionUrl?: string | null;
+          oauthReady?: boolean;
         }>('/api/integrations'),
-        apiRequest<{ groups: AccountGroup[] }>('/api/accounts'),
-        apiRequest<{ endpoints: WebhookEndpointItem[]; deliveries: WebhookDeliveryItem[] }>('/api/webhooks'),
+        apiRequest<{ groups?: AccountGroup[] }>('/api/accounts'),
+        apiRequest<{ endpoints?: WebhookEndpointItem[]; deliveries?: WebhookDeliveryItem[] }>('/api/webhooks'),
         apiRequest<TelegramIntegrationResponse>('/api/integrations/telegram'),
       ]);
-      setIntegrations(intRes.integrations);
-      setProductionUrl(intRes.productionUrl ?? null);
-      setOauthReady(Boolean(intRes.oauthReady));
-      setGroups(accRes.groups);
-      setWebhooks(whRes.endpoints);
-      setDeliveries(whRes.deliveries);
-      setTelegramConfig(tgRes.config);
-      setTelegramLogs(tgRes.logs);
-      setTgChatIdInput(tgRes.config.chatId || '');
-      setTgEnabledInput(tgRes.config.configured ? tgRes.config.isEnabled : true);
-      setTgNotifications(tgRes.config.notifications || DEFAULT_TELEGRAM_PREFS);
+
+      if (intRes.status === 'fulfilled') {
+        setIntegrations(Array.isArray(intRes.value?.integrations) ? intRes.value.integrations : []);
+        setProductionUrl(intRes.value?.productionUrl ?? null);
+        setOauthReady(Boolean(intRes.value?.oauthReady));
+      } else {
+        errors.push(intRes.reason instanceof Error ? intRes.reason.message : 'Gagal memuat daftar integrasi.');
+      }
+
+      if (accRes.status === 'fulfilled') {
+        setGroups(Array.isArray(accRes.value?.groups) ? accRes.value.groups : []);
+      } else {
+        errors.push(accRes.reason instanceof Error ? accRes.reason.message : 'Gagal memuat grup akun.');
+      }
+
+      if (whRes.status === 'fulfilled') {
+        setWebhooks(Array.isArray(whRes.value?.endpoints) ? whRes.value.endpoints : []);
+        setDeliveries(Array.isArray(whRes.value?.deliveries) ? whRes.value.deliveries : []);
+      } else {
+        errors.push(whRes.reason instanceof Error ? whRes.reason.message : 'Gagal memuat webhook.');
+      }
+
+      if (tgRes.status === 'fulfilled') {
+        const cfg = normalizeTelegramConfig(tgRes.value?.config);
+        setTelegramConfig(cfg);
+        setTelegramLogs(Array.isArray(tgRes.value?.logs) ? tgRes.value.logs : []);
+        setTgChatIdInput(cfg.chatId || '');
+        setTgEnabledInput(cfg.configured ? cfg.isEnabled : true);
+        setTgNotifications(cfg.notifications);
+      } else {
+        setTelegramConfig((prev) => prev ?? DEFAULT_TELEGRAM_CONFIG);
+        setTelegramLogs((prev) => (Array.isArray(prev) ? prev : []));
+        errors.push(tgRes.reason instanceof Error ? tgRes.reason.message : 'Gagal memuat konfigurasi Telegram.');
+      }
+
+      if (errors.length > 0) {
+        setLoadError(errors.join(' · '));
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Gagal memuat konfigurasi integrasi.');
+      setLoadError(err instanceof Error ? err.message : 'Gagal memuat konfigurasi integrasi.');
+    } finally {
+      setLoading(false);
     }
   };
 
@@ -317,16 +380,46 @@ export function IntegrationsPage({
   const handleTestWebhook = async (id: string) => {
     setError(null);
     setNotice(null);
-    const res = await apiRequest<{ success: boolean; statusCode: number | null; responseBody: string }>(
-      `/api/webhooks/${id}/test`,
-      { method: 'POST' }
-    );
-    if (res.success) {
-      setNotice(`Uji webhook berhasil (HTTP ${res.statusCode}).`);
-    } else {
-      setError(`Uji webhook gagal (${res.statusCode ?? 'jaringan'}): ${res.responseBody}`);
+    try {
+      const res = await apiRequest<{ success: boolean; statusCode: number | null; responseBody: string }>(
+        `/api/webhooks/${id}/test`,
+        { method: 'POST' }
+      );
+      if (res.success) {
+        setNotice(`Uji webhook berhasil (HTTP ${res.statusCode}).`);
+      } else {
+        setError(`Uji webhook gagal (${res.statusCode ?? 'jaringan'}): ${res.responseBody}`);
+      }
+      await loadAll(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Gagal menguji endpoint webhook.');
     }
-    await loadAll();
+  };
+
+  const handleToggleWebhookEnabled = async (endpoint: WebhookEndpointItem) => {
+    setError(null);
+    setNotice(null);
+    try {
+      await apiRequest(`/api/webhooks/${endpoint.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ isEnabled: !Boolean(endpoint.is_enabled) }),
+      });
+      await loadAll(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Gagal memperbarui status webhook.');
+    }
+  };
+
+  const handleDeleteWebhook = async (id: string) => {
+    setError(null);
+    setNotice(null);
+    try {
+      await apiRequest(`/api/webhooks/${id}`, { method: 'DELETE' });
+      setNotice('Endpoint webhook berhasil dihapus.');
+      await loadAll(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Gagal menghapus endpoint webhook.');
+    }
   };
 
   const handleSaveTelegram = async (e: React.FormEvent) => {
@@ -335,7 +428,7 @@ export function IntegrationsPage({
     setError(null);
     setNotice(null);
     try {
-      const res = await apiRequest<{ ok: boolean; config: TelegramConfig }>('/api/integrations/telegram', {
+      const res = await apiRequest<{ ok: boolean; config?: TelegramConfig }>('/api/integrations/telegram', {
         method: 'PUT',
         body: JSON.stringify({
           botToken: tgBotTokenInput.trim() || undefined,
@@ -344,10 +437,10 @@ export function IntegrationsPage({
           notifications: tgNotifications,
         }),
       });
-      setTelegramConfig(res.config);
+      setTelegramConfig(normalizeTelegramConfig(res.config));
       setTgBotTokenInput('');
       setNotice('Konfigurasi Bot Telegram disimpan terenkripsi. Klik "Uji Koneksi Bot" untuk memverifikasi Bot Token dan Chat ID.');
-      await loadAll();
+      await loadAll(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal menyimpan konfigurasi Bot Telegram.');
     } finally {
@@ -365,11 +458,11 @@ export function IntegrationsPage({
     if (!telegramConfig?.configured) return;
     setError(null);
     try {
-      const res = await apiRequest<{ ok: boolean; config: TelegramConfig }>('/api/integrations/telegram', {
+      const res = await apiRequest<{ ok: boolean; config?: TelegramConfig }>('/api/integrations/telegram', {
         method: 'PUT',
         body: JSON.stringify({ notifications: { [key]: nextPrefs[key] } }),
       });
-      setTelegramConfig(res.config);
+      setTelegramConfig(normalizeTelegramConfig(res.config));
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal memperbarui preferensi notifikasi Telegram.');
     }
@@ -383,8 +476,8 @@ export function IntegrationsPage({
       const res = await apiRequest<TelegramTestResponse>('/api/integrations/telegram/test', {
         method: 'POST',
       });
-      setTelegramConfig(res.config);
-      setTelegramLogs(res.logs);
+      setTelegramConfig(normalizeTelegramConfig(res.config));
+      setTelegramLogs(Array.isArray(res.logs) ? res.logs : []);
       if (res.ok) setNotice(res.message);
       else setError(res.message);
     } catch (err) {
@@ -402,8 +495,8 @@ export function IntegrationsPage({
       const res = await apiRequest<TelegramSendMessageResponse>('/api/integrations/telegram/test-message', {
         method: 'POST',
       });
-      setTelegramConfig(res.config);
-      setTelegramLogs(res.logs);
+      setTelegramConfig(normalizeTelegramConfig(res.config));
+      setTelegramLogs(Array.isArray(res.logs) ? res.logs : []);
       if (res.ok) setNotice(res.message);
       else setError(res.message);
     } catch (err) {
@@ -420,8 +513,8 @@ export function IntegrationsPage({
       const res = await apiRequest<TelegramIntegrationResponse & { ok: boolean }>('/api/integrations/telegram', {
         method: 'DELETE',
       });
-      setTelegramConfig(res.config);
-      setTelegramLogs(res.logs);
+      setTelegramConfig(normalizeTelegramConfig(res.config));
+      setTelegramLogs(Array.isArray(res.logs) ? res.logs : []);
       setTgBotTokenInput('');
       setTgChatIdInput('');
       setTgNotifications(DEFAULT_TELEGRAM_PREFS);
@@ -571,13 +664,36 @@ curl -X POST "${activeApiBaseUrl}/jobs/JOB_UUID/retry" \\
 
   return (
     <div className="space-y-8">
-      <div>
-        <h1 className="text-xl font-bold tracking-tight">Integrasi Platform & Agen AI Muse</h1>
-        <p className="text-sm text-zinc-600 dark:text-zinc-400">
-          Konfigurasikan kredensial OAuth resmi secara dinamis tanpa redeploy, kelola API key Muse, dan atur webhook bertanda tangan.
-        </p>
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-bold tracking-tight">Integrasi Platform & Agen AI Muse</h1>
+          <p className="text-sm text-zinc-600 dark:text-zinc-400">
+            Konfigurasikan kredensial OAuth resmi secara dinamis tanpa redeploy, kelola API key Muse, dan atur webhook bertanda tangan.
+          </p>
+        </div>
+        <button
+          type="button"
+          disabled={loading}
+          onClick={() => void loadAll()}
+          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-50 shrink-0 self-start sm:self-auto"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+          <span>Muat Ulang</span>
+        </button>
       </div>
 
+      {loadError && (
+        <div className="p-3.5 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-red-700 dark:text-red-300">
+          <span>{loadError}</span>
+          <button
+            type="button"
+            onClick={() => void loadAll()}
+            className="px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-500 text-white font-semibold shrink-0 self-start sm:self-auto"
+          >
+            Coba Lagi
+          </button>
+        </div>
+      )}
       {error && (
         <div className="p-3.5 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-xs text-red-700 dark:text-red-300">
           {error}
@@ -599,7 +715,7 @@ curl -X POST "${activeApiBaseUrl}/jobs/JOB_UUID/retry" \\
           </span>
         </div>
 
-        {!oauthReady && (
+        {!oauthReady && !loading && (
           <div className="p-4 rounded-xl bg-amber-50 dark:bg-yellow-950/30 border border-amber-300 dark:border-yellow-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="flex items-start gap-2.5 text-xs">
               <AlertTriangle className="w-4 h-4 text-amber-700 dark:text-yellow-400 shrink-0 mt-0.5" />
@@ -622,8 +738,25 @@ curl -X POST "${activeApiBaseUrl}/jobs/JOB_UUID/retry" \\
           </div>
         )}
 
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          {integrations.map((item) => (
+        {loading && integrations.length === 0 ? (
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 animate-pulse">
+            {Array.from({ length: 4 }).map((_, idx) => (
+              <div
+                key={idx}
+                className="h-56 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800"
+              />
+            ))}
+          </div>
+        ) : integrations.length === 0 ? (
+          <div className="p-6 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-center space-y-2">
+            <p className="text-sm font-medium">Konfigurasi platform belum tersedia</p>
+            <p className="text-xs text-zinc-500">
+              Muat ulang halaman atau periksa koneksi backend untuk menampilkan daftar integrasi platform.
+            </p>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            {integrations.map((item) => (
             <div
               key={item.platform}
               className="p-5 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 space-y-4"
@@ -732,7 +865,8 @@ curl -X POST "${activeApiBaseUrl}/jobs/JOB_UUID/retry" \\
               </div>
             </div>
           ))}
-        </div>
+          </div>
+        )}
       </section>
 
       {/* Section 2: Muse AI Agent REST API & Workflow */}
@@ -1280,6 +1414,13 @@ curl -X POST "${activeApiBaseUrl}/jobs/JOB_UUID/retry" \\
                     <div className="flex items-center gap-2 shrink-0">
                       <button
                         type="button"
+                        onClick={() => void handleToggleWebhookEnabled(w)}
+                        className="px-2.5 py-1 rounded border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                      >
+                        {w.is_enabled ? 'Nonaktifkan' : 'Aktifkan'}
+                      </button>
+                      <button
+                        type="button"
                         onClick={() => void handleTestWebhook(w.id)}
                         className="px-2.5 py-1 rounded border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-100 dark:hover:bg-zinc-800"
                       >
@@ -1287,10 +1428,7 @@ curl -X POST "${activeApiBaseUrl}/jobs/JOB_UUID/retry" \\
                       </button>
                       <button
                         type="button"
-                        onClick={async () => {
-                          await apiRequest(`/api/webhooks/${w.id}`, { method: 'DELETE' });
-                          await loadAll();
-                        }}
+                        onClick={() => void handleDeleteWebhook(w.id)}
                         className="p-1 text-zinc-500 hover:text-red-500"
                         aria-label="Hapus Webhook"
                       >
@@ -1349,13 +1487,13 @@ curl -X POST "${activeApiBaseUrl}/jobs/JOB_UUID/retry" \\
             <div className="p-3 rounded-lg bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 text-xs space-y-1.5">
               <p className="font-semibold">Langkah Pengaturan:</p>
               <ol className="list-decimal list-inside space-y-1 text-zinc-600 dark:text-zinc-400">
-                {editingPlatform.setupSteps.map((s) => (
+                {(Array.isArray(editingPlatform.setupSteps) ? editingPlatform.setupSteps : []).map((s) => (
                   <li key={s}>{s}</li>
                 ))}
               </ol>
               <p className="pt-1 font-semibold">Izin Wajib (Scopes):</p>
               <p className="font-mono-tabular text-[11px] text-zinc-500">
-                {editingPlatform.requiredScopes.join(', ')}
+                {(Array.isArray(editingPlatform.requiredScopes) ? editingPlatform.requiredScopes : []).join(', ')}
               </p>
             </div>
 

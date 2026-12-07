@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { Component, type ErrorInfo, type ReactNode, useEffect, useState } from 'react';
 import { apiRequest, setAuthToken, setUnauthorizedHandler } from './api';
 import { AuthGate } from './components/AuthGate';
 import { SidebarLayout } from './components/SidebarLayout';
@@ -15,6 +15,73 @@ import { QueuePage } from './pages/QueuePage';
 import { SettingsPage } from './pages/SettingsPage';
 import { UploadPage } from './pages/UploadPage';
 import type { AuthStatusResponse, PageId, UserProfile } from './types';
+
+interface ErrorBoundaryProps {
+  pageKey: string;
+  onResetToDashboard: () => void;
+  children: ReactNode;
+}
+
+interface ErrorBoundaryState {
+  hasError: boolean;
+  message: string;
+}
+
+class PageErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
+  constructor(props: ErrorBoundaryProps) {
+    super(props);
+    this.state = { hasError: false, message: '' };
+  }
+
+  static getDerivedStateFromError(error: Error): ErrorBoundaryState {
+    return {
+      hasError: true,
+      message: error?.message || 'Terjadi kesalahan rendering pada halaman ini.',
+    };
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo): void {
+    console.error('[ClipMedia UI ErrorBoundary]', error, info.componentStack);
+  }
+
+  componentDidUpdate(prevProps: ErrorBoundaryProps): void {
+    if (prevProps.pageKey !== this.props.pageKey && this.state.hasError) {
+      this.setState({ hasError: false, message: '' });
+    }
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="p-6 rounded-xl bg-white dark:bg-zinc-900 border border-red-200 dark:border-red-900 space-y-3 max-w-xl">
+          <h2 className="text-sm font-bold text-red-700 dark:text-red-400">
+            Halaman Gagal Ditampilkan
+          </h2>
+          <p className="text-xs text-zinc-600 dark:text-zinc-400 leading-relaxed">
+            {this.state.message}
+          </p>
+          <div className="flex flex-wrap items-center gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() => this.setState({ hasError: false, message: '' })}
+              className="px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-yellow-400 hover:bg-yellow-300 text-zinc-950"
+            >
+              Coba Lagi
+            </button>
+            <button
+              type="button"
+              onClick={this.props.onResetToDashboard}
+              className="px-3.5 py-1.5 text-xs font-medium rounded-lg border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+            >
+              Kembali ke Dasbor
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 export default function App() {
   const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
@@ -235,29 +302,31 @@ export default function App() {
       onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
       onLogout={() => void handleLogout()}
     >
-      {activePage === 'dashboard' && <DashboardPage onNavigate={setActivePage} timezone={timezone} />}
-      {activePage === 'upload' && <UploadPage onNavigate={setActivePage} timezone={timezone} />}
-      {activePage === 'queue' && <QueuePage timezone={timezone} />}
-      {activePage === 'accounts' && <AccountsPage onNavigate={setActivePage} timezone={timezone} />}
-      {activePage === 'history' && <HistoryPage timezone={timezone} />}
-      {activePage === 'integrations' && (
-        <IntegrationsPage
-          baseUrl={authStatus.previewOrigin || authStatus.baseUrl}
-          timezone={timezone}
-          onNavigate={setActivePage}
-        />
-      )}
-      {activePage === 'settings' && (
-        <SettingsPage
-          theme={theme}
-          onChangeTheme={setTheme}
-          onSettingsUpdated={(name, tz, prodUrl) => {
-            setAppName(name);
-            setTimezone(tz);
-            setAuthStatus((prev) => (prev ? { ...prev, productionUrl: prodUrl } : prev));
-          }}
-        />
-      )}
+      <PageErrorBoundary pageKey={activePage} onResetToDashboard={() => setActivePage('dashboard')}>
+        {activePage === 'dashboard' && <DashboardPage onNavigate={setActivePage} timezone={timezone} />}
+        {activePage === 'upload' && <UploadPage onNavigate={setActivePage} timezone={timezone} />}
+        {activePage === 'queue' && <QueuePage timezone={timezone} />}
+        {activePage === 'accounts' && <AccountsPage onNavigate={setActivePage} timezone={timezone} />}
+        {activePage === 'history' && <HistoryPage timezone={timezone} />}
+        {activePage === 'integrations' && (
+          <IntegrationsPage
+            baseUrl={authStatus.previewOrigin || authStatus.baseUrl}
+            timezone={timezone}
+            onNavigate={setActivePage}
+          />
+        )}
+        {activePage === 'settings' && (
+          <SettingsPage
+            theme={theme}
+            onChangeTheme={setTheme}
+            onSettingsUpdated={(name, tz, prodUrl) => {
+              setAppName(name);
+              setTimezone(tz);
+              setAuthStatus((prev) => (prev ? { ...prev, productionUrl: prodUrl } : prev));
+            }}
+          />
+        )}
+      </PageErrorBoundary>
     </SidebarLayout>
   );
 }

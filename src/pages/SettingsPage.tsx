@@ -67,11 +67,11 @@ export function SettingsPage({
 
       if (setRes.status === 'fulfilled' && setRes.value.settings) {
         setSettings(setRes.value.settings);
-        setTemplates(setRes.value.templates || []);
+        setTemplates(Array.isArray(setRes.value.templates) ? setRes.value.templates : []);
         setProfile(setRes.value.profile || null);
         setInfra(setRes.value.infra || null);
         setEncryptionKeyCheck(setRes.value.encryptionKeyCheck ?? null);
-        setR2CorsPolicy(setRes.value.r2CorsPolicy ?? []);
+        setR2CorsPolicy(Array.isArray(setRes.value.r2CorsPolicy) ? setRes.value.r2CorsPolicy : []);
         setPreviewOrigin(setRes.value.previewOrigin || window.location.origin);
       } else {
         const reason =
@@ -84,10 +84,10 @@ export function SettingsPage({
       }
 
       if (accRes.status === 'fulfilled') {
-        setGroups(accRes.value.groups || []);
+        setGroups(Array.isArray(accRes.value?.groups) ? accRes.value.groups : []);
       }
       if (medRes.status === 'fulfilled') {
-        setMedia(medRes.value.media || []);
+        setMedia(Array.isArray(medRes.value?.media) ? medRes.value.media : []);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal memuat pengaturan.');
@@ -134,21 +134,33 @@ export function SettingsPage({
   const handleCreateTemplate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!tplName.trim()) return;
-    await apiRequest('/api/templates', {
-      method: 'POST',
-      body: JSON.stringify({ name: tplName.trim(), captionBody: tplCaption, hashtags: tplTags }),
-    });
-    setTplName('');
-    setTplCaption('');
-    setTplTags('');
-    await loadAll();
+    setError(null);
+    setNotice(null);
+    try {
+      await apiRequest('/api/templates', {
+        method: 'POST',
+        body: JSON.stringify({ name: tplName.trim(), captionBody: tplCaption, hashtags: tplTags }),
+      });
+      setTplName('');
+      setTplCaption('');
+      setTplTags('');
+      setNotice('Template caption berhasil disimpan.');
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Gagal menyimpan template caption.');
+    }
   };
 
   const handleCleanupStorage = async () => {
+    setError(null);
     setNotice(null);
-    const res = await apiRequest<{ deletedCount: number }>('/api/media/cleanup', { method: 'POST' });
-    setNotice(`${res.deletedCount} file video sementara yang tidak lagi terpakai telah dibersihkan.`);
-    await loadAll();
+    try {
+      const res = await apiRequest<{ deletedCount: number }>('/api/media/cleanup', { method: 'POST' });
+      setNotice(`${res.deletedCount} file video sementara yang tidak lagi terpakai telah dibersihkan.`);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Gagal membersihkan penyimpanan media.');
+    }
   };
 
   const handleTestInfra = async () => {

@@ -17,6 +17,8 @@
 --      hanya dapat diakses oleh backend menggunakan service_role.
 -- ============================================================================
 
+begin;
+
 create extension if not exists "pgcrypto";
 create extension if not exists "uuid-ossp";
 
@@ -458,36 +460,36 @@ $$;
 -- ----------------------------------------------------------------------------
 -- 4. GRANT & REVOKE PERMISSIONS DI SELURUH 22 TABEL & FUNGSI
 -- ----------------------------------------------------------------------------
-revoke usage on schema public from public, anon;
+-- Keep schema usage unchanged; restrict ClipMedia tables individually.
 grant usage on schema public to authenticated, service_role;
 
 -- Cabut semua akses anon & PUBLIC dari seluruh tabel yang ada
-revoke all on all tables in schema public from public, anon;
-revoke all on all sequences in schema public from public, anon;
+
+
 
 -- Cabut eksplisit per tabel agar konsisten di seluruh 22 tabel
-revoke all on table public.workspaces from public, anon;
-revoke all on table public.profiles from public, anon;
-revoke all on table public.integration_configs from public, anon;
-revoke all on table public.social_accounts from public, anon;
+revoke all on table public.workspaces from public, anon, authenticated;
+revoke all on table public.profiles from public, anon, authenticated;
+revoke all on table public.integration_configs from public, anon, authenticated;
+revoke all on table public.social_accounts from public, anon, authenticated;
 revoke all on table public.oauth_credentials from public, anon, authenticated;
 revoke all on table public.oauth_states from public, anon, authenticated;
-revoke all on table public.account_groups from public, anon;
-revoke all on table public.account_group_members from public, anon;
-revoke all on table public.media_assets from public, anon;
-revoke all on table public.posts from public, anon;
-revoke all on table public.post_targets from public, anon;
-revoke all on table public.publish_jobs from public, anon;
-revoke all on table public.publish_attempts from public, anon;
-revoke all on table public.publish_logs from public, anon;
-revoke all on table public.api_keys from public, anon;
-revoke all on table public.api_activity_logs from public, anon;
-revoke all on table public.webhook_endpoints from public, anon;
-revoke all on table public.webhook_deliveries from public, anon;
-revoke all on table public.caption_templates from public, anon;
-revoke all on table public.app_settings from public, anon;
+revoke all on table public.account_groups from public, anon, authenticated;
+revoke all on table public.account_group_members from public, anon, authenticated;
+revoke all on table public.media_assets from public, anon, authenticated;
+revoke all on table public.posts from public, anon, authenticated;
+revoke all on table public.post_targets from public, anon, authenticated;
+revoke all on table public.publish_jobs from public, anon, authenticated;
+revoke all on table public.publish_attempts from public, anon, authenticated;
+revoke all on table public.publish_logs from public, anon, authenticated;
+revoke all on table public.api_keys from public, anon, authenticated;
+revoke all on table public.api_activity_logs from public, anon, authenticated;
+revoke all on table public.webhook_endpoints from public, anon, authenticated;
+revoke all on table public.webhook_deliveries from public, anon, authenticated;
+revoke all on table public.caption_templates from public, anon, authenticated;
+revoke all on table public.app_settings from public, anon, authenticated;
 revoke all on table public.telegram_configs from public, anon, authenticated;
-revoke all on table public.telegram_notification_logs from public, anon;
+revoke all on table public.telegram_notification_logs from public, anon, authenticated;
 
 -- Hak akses penuh untuk backend service_role pada seluruh 22 tabel
 grant all on table public.workspaces to service_role;
@@ -514,9 +516,9 @@ grant all on table public.telegram_configs to service_role;
 grant all on table public.telegram_notification_logs to service_role;
 
 -- Hak akses authenticated (tetap dibatasi oleh RLS Super Admin)
-grant select, insert, update, delete on table public.workspaces to authenticated;
-grant select, insert, update, delete on table public.profiles to authenticated;
-grant select, insert, update, delete on table public.integration_configs to authenticated;
+grant select on table public.workspaces to authenticated;
+grant select on table public.profiles to authenticated;
+-- integration_configs: backend service_role only.
 grant select, insert, update, delete on table public.social_accounts to authenticated;
 grant select, insert, update, delete on table public.account_groups to authenticated;
 grant select, insert, update, delete on table public.account_group_members to authenticated;
@@ -524,15 +526,15 @@ grant select, insert, update, delete on table public.media_assets to authenticat
 grant select, insert, update, delete on table public.posts to authenticated;
 grant select, insert, update, delete on table public.post_targets to authenticated;
 grant select, insert, update, delete on table public.publish_jobs to authenticated;
-grant select, insert, update, delete on table public.publish_attempts to authenticated;
-grant select, insert, update, delete on table public.publish_logs to authenticated;
+grant select on table public.publish_attempts to authenticated;
+grant select on table public.publish_logs to authenticated;
 grant select, insert, update, delete on table public.api_keys to authenticated;
-grant select, insert, update, delete on table public.webhook_endpoints to authenticated;
+-- webhook_endpoints: backend service_role only.
 grant select, insert, update, delete on table public.caption_templates to authenticated;
 grant select, insert, update, delete on table public.app_settings to authenticated;
-grant select, insert, update on table public.webhook_deliveries to authenticated;
-grant select, insert on table public.api_activity_logs to authenticated;
-grant select, insert on table public.telegram_notification_logs to authenticated;
+grant select on table public.webhook_deliveries to authenticated;
+grant select on table public.api_activity_logs to authenticated;
+grant select on table public.telegram_notification_logs to authenticated;
 
 -- Hak eksekusi fungsi database
 revoke all on function public.is_super_admin() from public, anon;
@@ -713,6 +715,7 @@ create policy "Workspace scoped publish_logs" on public.publish_logs
   with check (public.is_super_admin() and workspace_id = public.current_workspace_id());
 
 -- 5E. API Keys & Audit Logs (granular: hanya API Key revoked/expired boleh dihapus)
+drop policy if exists "Super Admin API key management" on public.api_keys;
 drop policy if exists "Workspace scoped api_keys" on public.api_keys;
 drop policy if exists "Super admin select api_keys" on public.api_keys;
 drop policy if exists "Super admin insert api_keys" on public.api_keys;
@@ -791,3 +794,10 @@ create policy "Super admin select telegram_notification_logs" on public.telegram
 create policy "Super admin insert telegram_notification_logs" on public.telegram_notification_logs
   for insert to authenticated
   with check (public.is_super_admin() and workspace_id = public.current_workspace_id());
+
+-- Restrictive guard also applies if another permissive DELETE policy exists.
+drop policy if exists "Guard active API keys" on public.api_keys;
+create policy "Guard active API keys" on public.api_keys as restrictive for delete to authenticated using (revoked_at is not null or (expires_at is not null and expires_at <= now()));
+alter table public.app_settings alter column app_name set default 'ClipMedia';
+notify pgrst, 'reload schema';
+commit;

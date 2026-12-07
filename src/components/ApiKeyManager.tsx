@@ -133,14 +133,21 @@ export function ApiKeyManager({
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const safeGroups = useMemo(() => (Array.isArray(groups) ? groups : []), [groups]);
+
   const loadApiKeys = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
     try {
       const res = await apiRequest<ApiKeysResponse>('/api/api-keys');
-      const keys = res.apiKeys || [];
+      const keys = Array.isArray(res?.apiKeys) ? res.apiKeys : [];
       setAllKeys(keys);
-      if (res.counts) {
-        setCounts(res.counts);
+      if (res?.counts && typeof res.counts === 'object') {
+        setCounts({
+          all: Number(res.counts.all) || keys.length,
+          active: Number(res.counts.active) || 0,
+          revoked: Number(res.counts.revoked) || 0,
+          expired: Number(res.counts.expired) || 0,
+        });
       } else {
         let active = 0;
         let revoked = 0;
@@ -153,7 +160,7 @@ export function ApiKeyManager({
         }
         setCounts({ all: keys.length, active, revoked, expired });
       }
-      setActivityLogs(res.activityLogs || []);
+      setActivityLogs(Array.isArray(res?.activityLogs) ? res.activityLogs : []);
 
       // Drop stale selections for keys that no longer exist or are not inactive
       const validInactiveSet = new Set(
@@ -192,9 +199,9 @@ export function ApiKeyManager({
 
   const groupNameMap = useMemo(() => {
     const map = new Map<string, string>();
-    for (const g of groups) map.set(g.id, g.name);
+    for (const g of safeGroups) map.set(g.id, g.name);
     return map;
-  }, [groups]);
+  }, [safeGroups]);
 
   const toggleSelectInactive = (id: string) => {
     setSelectedInactiveIds((prev) =>
@@ -528,11 +535,11 @@ export function ApiKeyManager({
             </div>
           </div>
 
-          {groups.length > 0 && (
+          {safeGroups.length > 0 && (
             <div>
               <label className="block text-xs font-medium mb-1">Batasi ke Grup Akun (Opsional)</label>
               <div className="flex flex-wrap gap-1.5">
-                {groups.map((g) => {
+                {safeGroups.map((g) => {
                   const active = keyGroupIds.includes(g.id);
                   return (
                     <button

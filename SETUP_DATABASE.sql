@@ -1,5 +1,5 @@
 -- ============================================================================
--- ClipFlow Auto Publisher — SETUP_DATABASE.sql
+-- ClipMedia — SETUP_DATABASE.sql
 -- ============================================================================
 -- Skrip inisialisasi lengkap untuk Supabase PostgreSQL.
 -- Aman dijalankan berulang kali (idempotent) tanpa menghapus data yang ada.
@@ -50,12 +50,18 @@ alter table public.profiles add column if not exists is_super_admin boolean not 
 alter table public.profiles add column if not exists archived_at timestamptz;
 
 create index if not exists idx_profiles_workspace on public.profiles (workspace_id);
+create index if not exists idx_profiles_active_role
+  on public.profiles (role, is_super_admin)
+  where archived_at is null;
 create unique index if not exists ux_profiles_single_super_admin
   on public.profiles ((true))
   where (role = 'super_admin' or is_super_admin = true) and archived_at is null;
 create unique index if not exists ux_workspaces_single_primary
   on public.workspaces ((true))
   where is_primary = true and archived_at is null;
+create index if not exists idx_workspaces_active_primary
+  on public.workspaces (is_primary)
+  where archived_at is null;
 
 -- ----------------------------------------------------------------------------
 -- 2. DYNAMIC INTEGRATION CONFIGS (AES-256-GCM ENCRYPTED)
@@ -425,7 +431,7 @@ create table if not exists public.caption_templates (
 
 create table if not exists public.app_settings (
   workspace_id uuid primary key references public.workspaces(id) on delete cascade,
-  app_name text not null default 'ClipFlow',
+  app_name text not null default 'ClipMedia',
   production_url text,
   timezone text not null default 'Asia/Jakarta',
   default_publish_interval_minutes integer not null default 30 check (default_publish_interval_minutes between 1 and 1440),
@@ -441,6 +447,7 @@ create table if not exists public.app_settings (
 );
 
 alter table public.app_settings add column if not exists production_url text;
+alter table public.app_settings alter column app_name set default 'ClipMedia';
 
 update public.app_settings
 set public_registration_enabled = false
@@ -564,8 +571,8 @@ security definer
 set search_path = public
 as $$
 begin
-  insert into public.app_settings (workspace_id, app_name, timezone)
-  values (new.id, 'ClipFlow', 'Asia/Jakarta')
+  insert into public.app_settings (workspace_id, app_name, timezone, public_registration_enabled)
+  values (new.id, 'ClipMedia', 'Asia/Jakarta', false)
   on conflict (workspace_id) do nothing;
 
   insert into public.integration_configs (workspace_id, platform, is_enabled, status, scopes)
@@ -646,34 +653,30 @@ as $$
   limit 1;
 $$;
 
-revoke usage on schema public from public, anon;
 grant usage on schema public to authenticated, service_role;
 
-revoke all on all tables in schema public from public, anon;
-revoke all on all sequences in schema public from public, anon;
-
-revoke all on table public.workspaces from public, anon;
-revoke all on table public.profiles from public, anon;
-revoke all on table public.integration_configs from public, anon;
-revoke all on table public.social_accounts from public, anon;
+revoke all on table public.workspaces from public, anon, authenticated;
+revoke all on table public.profiles from public, anon, authenticated;
+revoke all on table public.integration_configs from public, anon, authenticated;
+revoke all on table public.social_accounts from public, anon, authenticated;
 revoke all on table public.oauth_credentials from public, anon, authenticated;
 revoke all on table public.oauth_states from public, anon, authenticated;
-revoke all on table public.account_groups from public, anon;
-revoke all on table public.account_group_members from public, anon;
-revoke all on table public.media_assets from public, anon;
-revoke all on table public.posts from public, anon;
-revoke all on table public.post_targets from public, anon;
-revoke all on table public.publish_jobs from public, anon;
-revoke all on table public.publish_attempts from public, anon;
-revoke all on table public.publish_logs from public, anon;
-revoke all on table public.api_keys from public, anon;
-revoke all on table public.api_activity_logs from public, anon;
-revoke all on table public.webhook_endpoints from public, anon;
-revoke all on table public.webhook_deliveries from public, anon;
-revoke all on table public.caption_templates from public, anon;
-revoke all on table public.app_settings from public, anon;
+revoke all on table public.account_groups from public, anon, authenticated;
+revoke all on table public.account_group_members from public, anon, authenticated;
+revoke all on table public.media_assets from public, anon, authenticated;
+revoke all on table public.posts from public, anon, authenticated;
+revoke all on table public.post_targets from public, anon, authenticated;
+revoke all on table public.publish_jobs from public, anon, authenticated;
+revoke all on table public.publish_attempts from public, anon, authenticated;
+revoke all on table public.publish_logs from public, anon, authenticated;
+revoke all on table public.api_keys from public, anon, authenticated;
+revoke all on table public.api_activity_logs from public, anon, authenticated;
+revoke all on table public.webhook_endpoints from public, anon, authenticated;
+revoke all on table public.webhook_deliveries from public, anon, authenticated;
+revoke all on table public.caption_templates from public, anon, authenticated;
+revoke all on table public.app_settings from public, anon, authenticated;
 revoke all on table public.telegram_configs from public, anon, authenticated;
-revoke all on table public.telegram_notification_logs from public, anon;
+revoke all on table public.telegram_notification_logs from public, anon, authenticated;
 
 grant all on table public.workspaces to service_role;
 grant all on table public.profiles to service_role;
@@ -698,9 +701,9 @@ grant all on table public.app_settings to service_role;
 grant all on table public.telegram_configs to service_role;
 grant all on table public.telegram_notification_logs to service_role;
 
-grant select, insert, update, delete on table public.workspaces to authenticated;
-grant select, insert, update, delete on table public.profiles to authenticated;
-grant select, insert, update, delete on table public.integration_configs to authenticated;
+grant select on table public.workspaces to authenticated;
+grant select on table public.profiles to authenticated;
+-- integration_configs: backend service_role only.
 grant select, insert, update, delete on table public.social_accounts to authenticated;
 grant select, insert, update, delete on table public.account_groups to authenticated;
 grant select, insert, update, delete on table public.account_group_members to authenticated;
@@ -708,15 +711,15 @@ grant select, insert, update, delete on table public.media_assets to authenticat
 grant select, insert, update, delete on table public.posts to authenticated;
 grant select, insert, update, delete on table public.post_targets to authenticated;
 grant select, insert, update, delete on table public.publish_jobs to authenticated;
-grant select, insert, update, delete on table public.publish_attempts to authenticated;
-grant select, insert, update, delete on table public.publish_logs to authenticated;
+grant select on table public.publish_attempts to authenticated;
+grant select on table public.publish_logs to authenticated;
 grant select, insert, update, delete on table public.api_keys to authenticated;
-grant select, insert, update, delete on table public.webhook_endpoints to authenticated;
+-- webhook_endpoints: backend service_role only.
 grant select, insert, update, delete on table public.caption_templates to authenticated;
 grant select, insert, update, delete on table public.app_settings to authenticated;
-grant select, insert, update on table public.webhook_deliveries to authenticated;
-grant select, insert on table public.api_activity_logs to authenticated;
-grant select, insert on table public.telegram_notification_logs to authenticated;
+grant select on table public.webhook_deliveries to authenticated;
+grant select on table public.api_activity_logs to authenticated;
+grant select on table public.telegram_notification_logs to authenticated;
 
 grant execute on function public.is_super_admin() to authenticated, service_role;
 grant execute on function public.current_workspace_id() to authenticated, service_role;
@@ -847,6 +850,7 @@ create policy "Workspace scoped publish_logs" on public.publish_logs
   using (public.is_super_admin() and workspace_id = public.current_workspace_id())
   with check (public.is_super_admin() and workspace_id = public.current_workspace_id());
 
+drop policy if exists "Super Admin API key management" on public.api_keys;
 drop policy if exists "Workspace scoped api_keys" on public.api_keys;
 drop policy if exists "Super admin select api_keys" on public.api_keys;
 drop policy if exists "Super admin insert api_keys" on public.api_keys;
@@ -927,6 +931,12 @@ create policy "Super admin select telegram_notification_logs" on public.telegram
 create policy "Super admin insert telegram_notification_logs" on public.telegram_notification_logs
   for insert to authenticated
   with check (public.is_super_admin() and workspace_id = public.current_workspace_id());
+
+drop policy if exists "Guard active API keys" on public.api_keys;
+create policy "Guard active API keys" on public.api_keys
+  as restrictive
+  for delete to authenticated
+  using (revoked_at is not null or (expires_at is not null and expires_at <= now()));
 
 -- ----------------------------------------------------------------------------
 -- 12. DURABLE QUEUE FUNCTIONS, STALE RECOVERY & HOUSEKEEPING
@@ -1037,10 +1047,12 @@ grant execute on function public.cleanup_expired_oauth_states() to service_role;
 -- ----------------------------------------------------------------------------
 -- Jika Anda mengaktifkan ekstensi pg_cron di Supabase Dashboard:
 --   select cron.schedule(
---     'clipflow-recover-stale-jobs',
+--     'clipmedia-recover-stale-jobs',
 --     '*/5 * * * *',
 --     $$select public.recover_stale_publish_jobs(); select public.cleanup_expired_oauth_states();$$
 --   );
 -- Untuk memicu worker HTTP /api/cron/process-queue setiap menit setelah deployment,
 -- gunakan Vercel Cron atau Supabase pg_cron + pg_net dengan header:
 --   Authorization: Bearer <CRON_SECRET>
+
+notify pgrst, 'reload schema';
