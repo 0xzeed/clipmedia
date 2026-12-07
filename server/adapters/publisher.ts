@@ -3,7 +3,6 @@ import type { PlatformType } from '../db.ts';
 import { decryptSecret, encryptSecret } from '../crypto.ts';
 import { getDecryptedIntegrationCredentials } from '../oauth.ts';
 import { getReadableMediaStream, getTemporaryDownloadUrl } from '../storage.ts';
-import { scheduleBackgroundSync } from '../sync.ts';
 
 export interface PublishJobRow {
   id: string;
@@ -144,7 +143,6 @@ async function getValidAccessToken(
         nowIso(),
         socialAccountId
       );
-      scheduleBackgroundSync(workspaceId);
     } else if (platform === 'tiktok') {
       const r = await fetch('https://open.tiktokapis.com/v2/oauth/token/', {
         method: 'POST',
@@ -186,12 +184,6 @@ async function getValidAccessToken(
         nowIso(),
         cred.id
       );
-      db.prepare(`UPDATE social_accounts SET token_expires_at = ?, updated_at = ? WHERE id = ?`).run(
-        newExpiry,
-        nowIso(),
-        socialAccountId
-      );
-      scheduleBackgroundSync(workspaceId);
     }
   } else if (isExpiring && !cred.refresh_token_encrypted) {
     db.prepare(`UPDATE social_accounts SET connection_status = 'Token Expired', updated_at = ? WHERE id = ?`).run(
@@ -317,14 +309,8 @@ export async function publishToOfficialPlatform(job: PublishJobRow): Promise<Ada
     }
 
     const uploadLocation = initResp.headers.get('location');
-    let parsedUploadLoc: URL | null = null;
-    try {
-      if (uploadLocation) parsedUploadLoc = new URL(uploadLocation);
-    } catch {
-      parsedUploadLoc = null;
-    }
-    if (!parsedUploadLoc || parsedUploadLoc.protocol !== 'https:' || !parsedUploadLoc.hostname.endsWith('.googleapis.com')) {
-      throw new PublishAdapterError('YouTube tidak mengembalikan header lokasi unggahan HTTPS googleapis.com yang valid.', {
+    if (!uploadLocation || !uploadLocation.startsWith('https://')) {
+      throw new PublishAdapterError('YouTube tidak mengembalikan header lokasi unggahan HTTPS yang valid.', {
         code: 'YOUTUBE_MISSING_LOCATION',
         transient: true,
       });
@@ -335,7 +321,7 @@ export async function publishToOfficialPlatform(job: PublishJobRow): Promise<Ada
       job.id
     );
 
-    const uploadResp = await fetch(parsedUploadLoc.toString(), {
+    const uploadResp = await fetch(uploadLocation, {
       method: 'PUT',
       headers: {
         'Content-Length': String(sizeBytes),
@@ -374,10 +360,6 @@ export async function publishToOfficialPlatform(job: PublishJobRow): Promise<Ada
       private: 'SELF_ONLY',
     };
 
-    const maxSingleChunkBytes = 64 * 1024 * 1024;
-    const chunkSize = sizeBytes <= maxSingleChunkBytes ? sizeBytes : 10 * 1024 * 1024;
-    const totalChunkCount = sizeBytes <= maxSingleChunkBytes ? 1 : Math.floor(sizeBytes / chunkSize);
-
     const initResp = await fetch('https://open.tiktokapis.com/v2/post/publish/video/init/', {
       method: 'POST',
       headers: {
@@ -395,8 +377,8 @@ export async function publishToOfficialPlatform(job: PublishJobRow): Promise<Ada
         source_info: {
           source: 'FILE_UPLOAD',
           video_size: sizeBytes,
-          chunk_size: chunkSize,
-          total_chunk_count: totalChunkCount,
+          chunk_size: sizeBytes,
+          total_chunk_count: 1,
         },
       }),
       signal: AbortSignal.timeout(20_000),
@@ -406,7 +388,7 @@ export async function publishToOfficialPlatform(job: PublishJobRow): Promise<Ada
       data?: { publish_id?: string; upload_url?: string };
       error?: { code?: string; message?: string };
     };
-    if (!initResp.ok || !initJson.data?.upload_url || !initJson.data?.publish_id || !initJson.data.upload_url.startsWith('https://')) {
+    if (!initResp.ok || !initJson.data?.upload_url || !initJson.data?.publish_id) {
       const code = initJson.error?.code || 'TIKTOK_INIT_ERROR';
       throw new PublishAdapterError(initJson.error?.message || `TikTok init gagal (${initResp.status}).`, {
         code,
@@ -421,27 +403,21 @@ export async function publishToOfficialPlatform(job: PublishJobRow): Promise<Ada
       job.id
     );
 
-    for (let i = 0; i < totalChunkCount; i++) {
-      const start = i * chunkSize;
-      const end = i === totalChunkCount - 1 ? sizeBytes - 1 : start + chunkSize - 1;
-      const chunkSlice = buffer.subarray(start, end + 1);
-      const putResp = await fetch(initJson.data.upload_url, {
-        method: 'PUT',
-        headers: {
-          'Content-Type': media.mime_type || 'video/mp4',
-          'Content-Length': String(chunkSlice.byteLength),
-          'Content-Range': `bytes ${start}-${end}/${sizeBytes}`,
-        },
-        body: new Uint8Array(chunkSlice),
-        signal: AbortSignal.timeout(45_000),
+    const putResp = await fetch(initJson.data.upload_url, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': media.mime_type || 'video/mp4',
+        'Content-Range': `bytes 0-${sizeBytes - 1}/${sizeBytes}`,
+      },
+      body: new Uint8Array(buffer),
+      signal: AbortSignal.timeout(45_000),
+    });
+    if (!putResp.ok) {
+      throw new PublishAdapterError(`TikTok file upload gagal (${putResp.status}).`, {
+        code: 'TIKTOK_UPLOAD_ERROR',
+        transient: putResp.status >= 500,
+        httpStatus: putResp.status,
       });
-      if (!putResp.ok) {
-        throw new PublishAdapterError(`TikTok file upload gagal (${putResp.status}).`, {
-          code: 'TIKTOK_UPLOAD_ERROR',
-          transient: putResp.status >= 500,
-          httpStatus: putResp.status,
-        });
-      }
     }
 
     // Poll status briefly
@@ -497,7 +473,7 @@ export async function publishToOfficialPlatform(job: PublishJobRow): Promise<Ada
       upload_url?: string;
       error?: { message?: string };
     };
-    if (!startResp.ok || !startJson.video_id || !startJson.upload_url || !startJson.upload_url.startsWith('https://')) {
+    if (!startResp.ok || !startJson.video_id || !startJson.upload_url) {
       throw new PublishAdapterError(startJson.error?.message || 'Facebook Reels start gagal.', {
         code: 'FB_REELS_START_ERROR',
         actionRequired: startResp.status === 401 || startResp.status === 403,

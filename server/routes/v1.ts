@@ -10,21 +10,13 @@ import { createPresignedUpload, resolveSafeLocalPath, verifyStoredObject } from 
 import { validateExternalUrl } from '../ssrf.ts';
 import { dispatchWebhookEvent } from '../webhooks.ts';
 import { processPendingQueue } from '../queue.ts';
-import {
-  flushPendingSync,
-  recordApiActivityLogInSupabase,
-  scheduleBackgroundSync,
-  syncAfterWrite,
-  touchApiKeyLastUsedInSupabase,
-  verifyApiKeyFromSupabase,
-} from '../sync.ts';
+import { flushPendingSync, scheduleBackgroundSync } from '../sync.ts';
 import { notifyTelegramPublishingScheduled, notifyTelegramVideoReceived } from '../telegram.ts';
 
 interface ApiKeyRow {
   id: string;
   workspace_id: string;
   name: string;
-  key_prefix: string;
   permissions_json: string;
   allowed_group_ids_json: string;
   rate_limit_per_min: number;
@@ -56,54 +48,36 @@ function checkRateLimit(keyId: string, limitPerMin: number): boolean {
 
 function logApiActivity(
   workspaceId: string,
-  apiKey: Pick<ApiKeyRow, 'id' | 'name' | 'key_prefix'> | null,
+  apiKeyId: string | null,
   req: Request,
   statusCode: number,
   startedAt: number,
   errorMessage?: string
 ): void {
-  const entry = {
-    id: newId(),
-    workspace_id: workspaceId,
-    api_key_id: apiKey?.id || null,
-    api_key_name: apiKey?.name || null,
-    api_key_prefix: apiKey?.key_prefix || null,
-    method: req.method,
-    path: req.originalUrl,
-    status_code: statusCode,
-    ip_address: req.ip || null,
-    duration_ms: Date.now() - startedAt,
-    error_message: errorMessage || null,
-    created_at: nowIso(),
-  };
   try {
     db.prepare(
       `INSERT INTO api_activity_logs (
-        id, workspace_id, api_key_id, api_key_name, api_key_prefix, method, path,
-        status_code, ip_address, duration_ms, error_message, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        id, workspace_id, api_key_id, method, path, status_code, ip_address, duration_ms, error_message, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
-      entry.id,
-      entry.workspace_id,
-      entry.api_key_id,
-      entry.api_key_name,
-      entry.api_key_prefix,
-      entry.method,
-      entry.path,
-      entry.status_code,
-      entry.ip_address,
-      entry.duration_ms,
-      entry.error_message,
-      entry.created_at
+      newId(),
+      workspaceId,
+      apiKeyId,
+      req.method,
+      req.originalUrl,
+      statusCode,
+      req.ip || null,
+      Date.now() - startedAt,
+      errorMessage || null,
+      nowIso()
     );
   } catch {
-    // Non-blocking local audit log
+    // Non-blocking audit log
   }
-  void recordApiActivityLogInSupabase(entry);
 }
 
 function requireApiKey(permission?: string) {
-  return async (req: AuthedApiRequest, res: Response, next: NextFunction): Promise<void> => {
+  return (req: AuthedApiRequest, res: Response, next: NextFunction): void => {
     const startedAt = Date.now();
     const authHeader = req.headers.authorization || '';
     if (!authHeader.startsWith('Bearer ')) {
@@ -118,38 +92,23 @@ function requireApiKey(permission?: string) {
     }
 
     const hash = sha256Hex(token);
-
-    // Always verify authoritative API key state against Supabase when configured
-    // so revoked or permanently deleted keys are rejected immediately across all instances.
-    const remoteCheck = await verifyApiKeyFromSupabase(hash);
-    if (remoteCheck.checked && !remoteCheck.found) {
-      res.status(401).json({ error: 'API key tidak valid atau telah dihapus.' });
-      return;
-    }
-
     const keyRow = db
       .prepare(`SELECT * FROM api_keys WHERE key_hash = ?`)
       .get(hash) as unknown as ApiKeyRow | undefined;
 
-    if (!keyRow) {
+    if (!keyRow || keyRow.revoked_at) {
       res.status(401).json({ error: 'API key tidak valid atau telah dicabut.' });
       return;
     }
 
-    if (keyRow.revoked_at) {
-      logApiActivity(keyRow.workspace_id, keyRow, req, 401, startedAt, 'API key telah dicabut');
-      res.status(401).json({ error: 'API key telah dicabut dan tidak dapat digunakan.' });
-      return;
-    }
-
-    if (keyRow.expires_at && new Date(keyRow.expires_at).getTime() <= Date.now()) {
-      logApiActivity(keyRow.workspace_id, keyRow, req, 401, startedAt, 'API key kedaluwarsa');
+    if (keyRow.expires_at && new Date(keyRow.expires_at).getTime() < Date.now()) {
+      logApiActivity(keyRow.workspace_id, keyRow.id, req, 401, startedAt, 'API key kedaluwarsa');
       res.status(401).json({ error: 'API key telah kedaluwarsa.' });
       return;
     }
 
     if (!checkRateLimit(keyRow.id, keyRow.rate_limit_per_min || 60)) {
-      logApiActivity(keyRow.workspace_id, keyRow, req, 429, startedAt, 'Rate limit terlampaui');
+      logApiActivity(keyRow.workspace_id, keyRow.id, req, 429, startedAt, 'Rate limit terlampaui');
       res.status(429).json({ error: 'Batas laju permintaan (rate limit) terlampaui.' });
       return;
     }
@@ -158,25 +117,19 @@ function requireApiKey(permission?: string) {
     const allowedGroups = JSON.parse(keyRow.allowed_group_ids_json || '[]') as string[];
 
     if (permission && !perms.includes(permission) && !perms.includes('*')) {
-      logApiActivity(keyRow.workspace_id, keyRow, req, 403, startedAt, `Izin ${permission} tidak dimiliki`);
+      logApiActivity(keyRow.workspace_id, keyRow.id, req, 403, startedAt, `Izin ${permission} tidak dimiliki`);
       res.status(403).json({ error: `API key tidak memiliki izin '${permission}'.` });
       return;
     }
 
-    const usedAt = nowIso();
-    db.prepare(`UPDATE api_keys SET last_used_at = ? WHERE id = ?`).run(usedAt, keyRow.id);
-    if (IS_SERVERLESS) {
-      await touchApiKeyLastUsedInSupabase(keyRow.id, usedAt).catch(() => undefined);
-    } else {
-      void touchApiKeyLastUsedInSupabase(keyRow.id, usedAt);
-    }
+    db.prepare(`UPDATE api_keys SET last_used_at = ? WHERE id = ?`).run(nowIso(), keyRow.id);
 
     req.apiKey = keyRow;
     req.apiPermissions = perms;
     req.allowedGroupIds = allowedGroups;
 
     res.on('finish', () => {
-      logApiActivity(keyRow.workspace_id, keyRow, req, res.statusCode, startedAt);
+      logApiActivity(keyRow.workspace_id, keyRow.id, req, res.statusCode, startedAt);
     });
 
     next();
@@ -354,7 +307,7 @@ export function createV1Router(): express.Router {
       ts,
       ts
     );
-    await syncAfterWrite(workspaceId);
+    scheduleBackgroundSync(workspaceId);
 
     res.json({
       mediaAssetId,
@@ -427,18 +380,11 @@ export function createV1Router(): express.Router {
             baseUrl: getPreviewOrigin(req),
             mediaAssetId,
           });
-          const putResp = await fetch(presign.uploadUrl, {
+          await fetch(presign.uploadUrl, {
             method: 'PUT',
-            headers: {
-              'Content-Type': mimeType,
-              'Content-Length': String(buf.byteLength),
-            },
+            headers: { 'Content-Type': mimeType },
             body: new Uint8Array(buf),
-            signal: AbortSignal.timeout(45_000),
           });
-          if (!putResp.ok) {
-            throw new Error(`Gagal menyimpan video remote ke Cloudflare R2 (HTTP ${putResp.status}).`);
-          }
         } else {
           const localPath = resolveSafeLocalPath(objectKey);
           fs.writeFileSync(localPath, buf);
@@ -468,7 +414,7 @@ export function createV1Router(): express.Router {
           ts,
           ts
         );
-        await syncAfterWrite(workspaceId);
+        scheduleBackgroundSync(workspaceId);
         await notifyTelegramVideoReceived(workspaceId, {
           mediaAssetId,
           filename: fname,
@@ -583,7 +529,7 @@ export function createV1Router(): express.Router {
       return;
     }
 
-    // Resolve target accounts from accountIds + accountGroupIds (with strict allowedGroupIds enforcement)
+    // Resolve target accounts from accountIds + accountGroupIds (with allowedGroupIds enforcement)
     const allowedGroups = req.allowedGroupIds || [];
     if (allowedGroups.length > 0 && payload.accountGroupIds.some((gid) => !allowedGroups.includes(gid))) {
       res.status(403).json({ error: 'API key tidak diizinkan mengakses salah satu grup akun yang dipilih.' });
@@ -605,27 +551,6 @@ export function createV1Router(): express.Router {
     if (accountIdSet.size === 0) {
       res.status(400).json({ error: 'Pilih minimal satu akun atau grup akun target.' });
       return;
-    }
-
-    // Enforce allowedGroupIds against all resolved target accounts (prevents bypassing group scope via accountIds/targetAccounts)
-    if (allowedGroups.length > 0) {
-      const groupPlaceholders = allowedGroups.map(() => '?').join(',');
-      const allowedMembers = db
-        .prepare(
-          `SELECT DISTINCT m.social_account_id FROM account_group_members m
-           JOIN account_groups g ON g.id = m.group_id
-           WHERE g.workspace_id = ? AND g.id IN (${groupPlaceholders})`
-        )
-        .all(workspaceId, ...allowedGroups) as Array<{ social_account_id: string }>;
-      const allowedAccountSet = new Set(allowedMembers.map((m) => m.social_account_id));
-      for (const targetAccId of accountIdSet) {
-        if (!allowedAccountSet.has(targetAccId)) {
-          res.status(403).json({
-            error: 'API key hanya diizinkan memublikasikan ke akun di dalam grup yang ditetapkan.',
-          });
-          return;
-        }
-      }
     }
 
     const accounts = db
@@ -884,32 +809,26 @@ export function createV1Router(): express.Router {
     res.json({ job, attempts });
   });
 
-  router.post('/jobs/:id/retry', requireApiKey('publish:write'), async (req: AuthedApiRequest, res) => {
+  router.post('/jobs/:id/retry', requireApiKey('publish:write'), (req: AuthedApiRequest, res) => {
     const ts = nowIso();
     const result = db
       .prepare(
         `UPDATE publish_jobs
-         SET status = 'Queued', retry_count = 0, scheduled_for = CASE WHEN scheduled_for > ? THEN ? ELSE scheduled_for END,
-             next_retry_at = ?, error_code = NULL, error_message = NULL, updated_at = ?
+         SET status = 'Queued', next_retry_at = ?, error_code = NULL, error_message = NULL, updated_at = ?
          WHERE id = ? AND workspace_id = ? AND status IN ('Failed', 'Action Required')`
       )
-      .run(ts, ts, ts, ts, req.params.id, req.apiKey!.workspace_id);
+      .run(ts, ts, req.params.id, req.apiKey!.workspace_id);
 
     if (result.changes === 0) {
       res.status(404).json({ error: 'Job gagal tidak ditemukan atau tidak dapat diulang.' });
       return;
     }
-    if (IS_SERVERLESS) {
-      await processPendingQueue('muse-retry', 3).catch(() => undefined);
-      await flushPendingSync(req.apiKey!.workspace_id).catch(() => undefined);
-    } else {
-      scheduleBackgroundSync(req.apiKey!.workspace_id);
-      void processPendingQueue('muse-retry', 5);
-    }
+    scheduleBackgroundSync(req.apiKey!.workspace_id);
+    void processPendingQueue('muse-retry', 5);
     res.json({ ok: true, status: 'Queued' });
   });
 
-  router.post('/jobs/:id/cancel', requireApiKey('publish:write'), async (req: AuthedApiRequest, res) => {
+  router.post('/jobs/:id/cancel', requireApiKey('publish:write'), (req: AuthedApiRequest, res) => {
     const ts = nowIso();
     const result = db
       .prepare(
@@ -923,7 +842,7 @@ export function createV1Router(): express.Router {
       res.status(404).json({ error: 'Job tertunda tidak ditemukan atau sudah berjalan.' });
       return;
     }
-    await syncAfterWrite(req.apiKey!.workspace_id);
+    scheduleBackgroundSync(req.apiKey!.workspace_id);
     res.json({ ok: true, status: 'Cancelled' });
   });
 

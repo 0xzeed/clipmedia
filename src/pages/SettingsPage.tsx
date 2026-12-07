@@ -1,7 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Activity, Check, Copy, Database, ExternalLink, HardDrive, Plus, RefreshCw, Save, Trash2 } from 'lucide-react';
 import { apiRequest, formatBytes, formatDateId } from '../api';
-import { ApiKeyManager } from '../components/ApiKeyManager';
 import type {
   AccountGroup,
   AppSettings,
@@ -43,15 +42,12 @@ export function SettingsPage({
   const [tplName, setTplName] = useState('');
   const [tplCaption, setTplCaption] = useState('');
   const [tplTags, setTplTags] = useState('');
-  const [loading, setLoading] = useState(true);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const loadAll = async () => {
-    setLoading(true);
-    setError(null);
     try {
-      const [setRes, accRes, medRes] = await Promise.allSettled([
+      const [setRes, accRes, medRes] = await Promise.all([
         apiRequest<{
           settings: AppSettings;
           templates: CaptionTemplate[];
@@ -64,35 +60,17 @@ export function SettingsPage({
         apiRequest<{ groups: AccountGroup[] }>('/api/accounts'),
         apiRequest<{ media: MediaAssetItem[] }>('/api/media'),
       ]);
-
-      if (setRes.status === 'fulfilled' && setRes.value.settings) {
-        setSettings(setRes.value.settings);
-        setTemplates(Array.isArray(setRes.value.templates) ? setRes.value.templates : []);
-        setProfile(setRes.value.profile || null);
-        setInfra(setRes.value.infra || null);
-        setEncryptionKeyCheck(setRes.value.encryptionKeyCheck ?? null);
-        setR2CorsPolicy(Array.isArray(setRes.value.r2CorsPolicy) ? setRes.value.r2CorsPolicy : []);
-        setPreviewOrigin(setRes.value.previewOrigin || window.location.origin);
-      } else {
-        const reason =
-          setRes.status === 'rejected'
-            ? setRes.reason instanceof Error
-              ? setRes.reason.message
-              : 'Gagal memuat pengaturan workspace.'
-            : 'Data pengaturan workspace tidak tersedia.';
-        setError(reason);
-      }
-
-      if (accRes.status === 'fulfilled') {
-        setGroups(Array.isArray(accRes.value?.groups) ? accRes.value.groups : []);
-      }
-      if (medRes.status === 'fulfilled') {
-        setMedia(Array.isArray(medRes.value?.media) ? medRes.value.media : []);
-      }
+      setSettings(setRes.settings);
+      setTemplates(setRes.templates);
+      setProfile(setRes.profile);
+      setInfra(setRes.infra);
+      setEncryptionKeyCheck(setRes.encryptionKeyCheck ?? null);
+      setR2CorsPolicy(setRes.r2CorsPolicy ?? []);
+      setPreviewOrigin(setRes.previewOrigin || window.location.origin);
+      setGroups(accRes.groups);
+      setMedia(medRes.media);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal memuat pengaturan.');
-    } finally {
-      setLoading(false);
     }
   };
 
@@ -134,33 +112,21 @@ export function SettingsPage({
   const handleCreateTemplate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!tplName.trim()) return;
-    setError(null);
-    setNotice(null);
-    try {
-      await apiRequest('/api/templates', {
-        method: 'POST',
-        body: JSON.stringify({ name: tplName.trim(), captionBody: tplCaption, hashtags: tplTags }),
-      });
-      setTplName('');
-      setTplCaption('');
-      setTplTags('');
-      setNotice('Template caption berhasil disimpan.');
-      await loadAll();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Gagal menyimpan template caption.');
-    }
+    await apiRequest('/api/templates', {
+      method: 'POST',
+      body: JSON.stringify({ name: tplName.trim(), captionBody: tplCaption, hashtags: tplTags }),
+    });
+    setTplName('');
+    setTplCaption('');
+    setTplTags('');
+    await loadAll();
   };
 
   const handleCleanupStorage = async () => {
-    setError(null);
     setNotice(null);
-    try {
-      const res = await apiRequest<{ deletedCount: number }>('/api/media/cleanup', { method: 'POST' });
-      setNotice(`${res.deletedCount} file video sementara yang tidak lagi terpakai telah dibersihkan.`);
-      await loadAll();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Gagal membersihkan penyimpanan media.');
-    }
+    const res = await apiRequest<{ deletedCount: number }>('/api/media/cleanup', { method: 'POST' });
+    setNotice(`${res.deletedCount} file video sementara yang tidak lagi terpakai telah dibersihkan.`);
+    await loadAll();
   };
 
   const handleTestInfra = async () => {
@@ -234,27 +200,8 @@ export function SettingsPage({
     setTimeout(() => setCopiedCors(false), 2000);
   };
 
-  if (loading && !settings) {
-    return <div className="text-xs text-zinc-500">Memuat pengaturan...</div>;
-  }
-
   if (!settings) {
-    return (
-      <div className="p-5 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 space-y-3 max-w-lg">
-        <h2 className="text-sm font-semibold">Gagal Memuat Pengaturan</h2>
-        <p className="text-xs text-red-600 dark:text-red-400">
-          {error || 'Terjadi kendala saat mengambil konfigurasi workspace.'}
-        </p>
-        <button
-          type="button"
-          onClick={() => void loadAll()}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-yellow-400 hover:bg-yellow-300 text-zinc-950"
-        >
-          <RefreshCw className="w-3.5 h-3.5" />
-          <span>Muat Ulang Pengaturan</span>
-        </button>
-      </div>
-    );
+    return <div className="text-xs text-zinc-500">Memuat pengaturan...</div>;
   }
 
   return (
@@ -309,7 +256,7 @@ export function SettingsPage({
             <div className="p-3 rounded-lg bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 text-xs space-y-1">
               <p className="font-semibold">{profile.full_name}</p>
               <p className="text-zinc-500">
-                {profile.email} · Peran: {profile.role === 'super_admin' ? 'Super Admin' : profile.role} · Mode pribadi satu pemilik (pendaftaran publik dinonaktifkan)
+                {profile.email} · Peran: {profile.role} · Pendaftaran publik dinonaktifkan
               </p>
             </div>
           )}
@@ -471,11 +418,6 @@ export function SettingsPage({
           </button>
         </div>
       </form>
-
-      {/* API Key Management */}
-      <div className="p-5 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800">
-        <ApiKeyManager timezone={settings.timezone} groups={groups} />
-      </div>
 
       {/* Temporary Storage Management */}
       <div className="p-5 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 space-y-4">
@@ -655,7 +597,7 @@ export function SettingsPage({
                   ok: encryptionKeyCheck ? encryptionKeyCheck.aes256GcmRoundTripOk && encryptionKeyCheck.isHex64 : infra.encryptionKeyConfigured,
                 },
                 { name: 'CRON_SECRET', ok: infra.cronSecretConfigured },
-                { name: 'Otorisasi Super Admin (Supabase Auth + DB)', ok: infra.supabaseConfigured },
+                { name: 'ADMIN_PASSCODE (Admin Lokal)', ok: infra.adminPasscodeConfigured },
               ].map((row) => (
                 <div key={row.name} className="py-2 flex items-center justify-between">
                   <span>{row.name}</span>

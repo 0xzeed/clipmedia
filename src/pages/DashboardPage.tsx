@@ -29,18 +29,7 @@ export function DashboardPage({
     setError(null);
     try {
       const res = await apiRequest<DashboardResponse>('/api/dashboard');
-      setData({
-        ...res,
-        integrations: Array.isArray(res?.integrations) ? res.integrations : [],
-        upcomingScheduled: Array.isArray(res?.upcomingScheduled) ? res.upcomingScheduled : [],
-        recentActivity: Array.isArray(res?.recentActivity) ? res.recentActivity : [],
-        infra: {
-          ...res.infra,
-          missingMandatoryVars: Array.isArray(res?.infra?.missingMandatoryVars)
-            ? res.infra.missingMandatoryVars
-            : [],
-        },
-      });
+      setData(res);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal memuat dasbor.');
     } finally {

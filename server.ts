@@ -2,14 +2,13 @@ import path from 'node:path';
 import express from 'express';
 import dotenv from 'dotenv';
 import { createServer as createViteServer } from 'vite';
-import { createClipMediaExpressApp, ensureLocalDatabaseInitialized } from './server/app.ts';
+import { createClipMediaExpressApp, ensureBackendReady } from './server/app.ts';
 import { processPendingQueue } from './server/queue.ts';
 
 dotenv.config();
 
 async function startServer() {
-  // Initialize local SQLite schema only — never query protected Supabase profiles before authentication.
-  ensureLocalDatabaseInitialized();
+  await ensureBackendReady();
 
   const app = createClipMediaExpressApp();
   const PORT = 3000;

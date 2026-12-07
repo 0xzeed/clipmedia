@@ -1,15 +1,6 @@
 import { db, newId, nowIso } from './db.ts';
 import { decryptSecret, encryptSecret, maskSecret } from './crypto.ts';
-import {
-  classifyPostgrestError,
-  getSupabasePublicConfig,
-} from './supabase.ts';
-import {
-  deleteRemoteRecordStrict,
-  requireSupabaseAdminIfConfigured,
-  SupabasePersistenceError,
-  upsertRemoteRecordStrict,
-} from './sync.ts';
+import { deleteRemoteRecord, scheduleBackgroundSync } from './sync.ts';
 
 export type TelegramNotificationKey =
   | 'video_received'
@@ -137,16 +128,11 @@ export function escapeTelegramHtml(input: string | number | null | undefined): s
     .replace(/>/g, '&gt;');
 }
 
-export function parseTelegramNotifications(
-  raw?: string | Record<string, unknown> | null
-): TelegramNotificationPrefs {
+export function parseTelegramNotifications(raw?: string | null): TelegramNotificationPrefs {
   const result: TelegramNotificationPrefs = { ...DEFAULT_TELEGRAM_NOTIFICATIONS };
   if (!raw) return result;
   try {
-    const parsed =
-      typeof raw === 'string'
-        ? (JSON.parse(raw) as Record<string, unknown>)
-        : (raw as Record<string, unknown>);
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
     for (const key of TELEGRAM_NOTIFICATION_KEYS) {
       if (typeof parsed[key] === 'boolean') {
         result[key] = parsed[key] as boolean;
@@ -158,7 +144,7 @@ export function parseTelegramNotifications(
   return result;
 }
 
-function toPublicConfig(row?: TelegramConfigRow | null): TelegramPublicConfig {
+function toPublicConfig(row?: TelegramConfigRow): TelegramPublicConfig {
   if (!row) {
     return {
       configured: false,
@@ -197,186 +183,10 @@ function toPublicConfig(row?: TelegramConfigRow | null): TelegramPublicConfig {
   };
 }
 
-function mapRemoteTelegramConfig(raw: Record<string, unknown>): TelegramConfigRow {
-  const prefs = parseTelegramNotifications(
-    (raw.notifications as Record<string, unknown> | undefined) ?? null
-  );
-  const ts = nowIso();
-  return {
-    workspace_id: String(raw.workspace_id),
-    bot_token_encrypted: (raw.bot_token_encrypted as string) ?? null,
-    bot_token_masked: (raw.bot_token_masked as string) ?? null,
-    chat_id: (raw.chat_id as string) ?? null,
-    bot_username: (raw.bot_username as string) ?? null,
-    bot_name: (raw.bot_name as string) ?? null,
-    chat_title: (raw.chat_title as string) ?? null,
-    is_enabled: raw.is_enabled ? 1 : 0,
-    connection_status: String(raw.connection_status || 'Not Configured'),
-    notifications_json: JSON.stringify(prefs),
-    last_tested_at: (raw.last_tested_at as string) ?? null,
-    last_notified_at: (raw.last_notified_at as string) ?? null,
-    last_error: (raw.last_error as string) ?? null,
-    created_at: String(raw.created_at || ts),
-    updated_at: String(raw.updated_at || ts),
-  };
-}
-
-function toRemoteTelegramConfigPayload(row: TelegramConfigRow): Record<string, unknown> {
-  return {
-    workspace_id: row.workspace_id,
-    bot_token_encrypted: row.bot_token_encrypted,
-    bot_token_masked: row.bot_token_masked,
-    chat_id: row.chat_id,
-    bot_username: row.bot_username,
-    bot_name: row.bot_name,
-    chat_title: row.chat_title,
-    is_enabled: Boolean(row.is_enabled),
-    connection_status: row.connection_status,
-    notifications: parseTelegramNotifications(row.notifications_json),
-    last_tested_at: row.last_tested_at,
-    last_notified_at: row.last_notified_at,
-    last_error: row.last_error,
-    created_at: row.created_at,
-    updated_at: row.updated_at,
-  };
-}
-
-function upsertLocalTelegramConfig(row: TelegramConfigRow): void {
-  db.prepare(
-    `INSERT OR REPLACE INTO telegram_configs (
-      workspace_id, bot_token_encrypted, bot_token_masked, chat_id,
-      bot_username, bot_name, chat_title, is_enabled, connection_status,
-      notifications_json, last_tested_at, last_notified_at, last_error, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    row.workspace_id,
-    row.bot_token_encrypted,
-    row.bot_token_masked,
-    row.chat_id,
-    row.bot_username,
-    row.bot_name,
-    row.chat_title,
-    row.is_enabled,
-    row.connection_status,
-    row.notifications_json,
-    row.last_tested_at,
-    row.last_notified_at,
-    row.last_error,
-    row.created_at,
-    row.updated_at
-  );
-}
-
-function mirrorRemoteLogsLocally(workspaceId: string, logs: TelegramLogRow[]): void {
-  for (const log of logs) {
-    db.prepare(
-      `INSERT OR REPLACE INTO telegram_notification_logs (
-        id, workspace_id, event_type, chat_id, message_preview, status,
-        telegram_message_id, http_status, error_message, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      log.id,
-      workspaceId,
-      log.event_type,
-      log.chat_id,
-      log.message_preview,
-      log.status,
-      log.telegram_message_id,
-      log.http_status,
-      log.error_message,
-      log.created_at
-    );
-  }
-}
-
-async function fetchTelegramConfigAuthoritative(workspaceId: string): Promise<TelegramConfigRow | null> {
-  const admin = requireSupabaseAdminIfConfigured();
-  if (!admin) {
-    const row = db
-      .prepare(`SELECT * FROM telegram_configs WHERE workspace_id = ?`)
-      .get(workspaceId) as TelegramConfigRow | undefined;
-    return row ?? null;
-  }
-
-  const { data, error } = await admin
-    .from('telegram_configs')
-    .select('*')
-    .eq('workspace_id', workspaceId)
-    .maybeSingle();
-
-  if (error) {
-    const pub = getSupabasePublicConfig();
-    const classified = classifyPostgrestError(
-      error,
-      pub.projectHost,
-      'membaca konfigurasi Bot Telegram dari tabel public.telegram_configs'
-    );
-    throw new SupabasePersistenceError({
-      httpStatus: classified.httpStatus,
-      errorCode: classified.errorCode,
-      errorCategory: classified.errorCategory,
-      message: classified.error,
-    });
-  }
-
-  if (!data) {
-    db.prepare(`DELETE FROM telegram_configs WHERE workspace_id = ?`).run(workspaceId);
-    return null;
-  }
-
-  const mapped = mapRemoteTelegramConfig(data as Record<string, unknown>);
-  upsertLocalTelegramConfig(mapped);
-  return mapped;
-}
-
-async function fetchTelegramConfigForBackground(workspaceId: string): Promise<TelegramConfigRow | null> {
-  try {
-    return await fetchTelegramConfigAuthoritative(workspaceId);
-  } catch {
-    const row = db
-      .prepare(`SELECT * FROM telegram_configs WHERE workspace_id = ?`)
-      .get(workspaceId) as TelegramConfigRow | undefined;
-    return row ?? null;
-  }
-}
-
-async function persistTelegramConfigAuthoritative(row: TelegramConfigRow): Promise<TelegramConfigRow> {
-  const admin = requireSupabaseAdminIfConfigured();
-  if (admin) {
-    const { data, error } = await admin
-      .from('telegram_configs')
-      .upsert([toRemoteTelegramConfigPayload(row)], { onConflict: 'workspace_id' })
-      .select('*')
-      .single();
-
-    if (error) {
-      const pub = getSupabasePublicConfig();
-      const classified = classifyPostgrestError(
-        error,
-        pub.projectHost,
-        'menyimpan konfigurasi Bot Telegram ke tabel public.telegram_configs'
-      );
-      throw new SupabasePersistenceError({
-        httpStatus: classified.httpStatus,
-        errorCode: classified.errorCode,
-        errorCategory: classified.errorCategory,
-        message: classified.error,
-      });
-    }
-
-    const confirmed = mapRemoteTelegramConfig(data as Record<string, unknown>);
-    upsertLocalTelegramConfig(confirmed);
-    return confirmed;
-  }
-
-  upsertLocalTelegramConfig(row);
-  return row;
-}
-
 /**
  * Outgoing-only Telegram Bot API transport.
  * Intentionally restricted to read-only verification (`getMe`, `getChat`) and
- * outgoing `sendMessage` notifications — NEVER calls setWebhook, deleteWebhook, or getUpdates.
+ * outgoing `sendMessage` notifications — NEVER modifies or deletes webhooks.
  */
 async function callTelegramBotApi<T>(
   botToken: string,
@@ -422,51 +232,16 @@ async function callTelegramBotApi<T>(
   }
 }
 
-async function appendTelegramLog(
-  entry: {
-    workspaceId: string;
-    eventType: string;
-    chatId: string | null;
-    messagePreview: string;
-    status: 'success' | 'failed' | 'skipped';
-    telegramMessageId?: string | null;
-    httpStatus?: number | null;
-    errorMessage?: string | null;
-  },
-  strictPersistence = false
-): Promise<void> {
-  const logRow: TelegramLogRow = {
-    id: newId(),
-    workspace_id: entry.workspaceId,
-    event_type: entry.eventType,
-    chat_id: entry.chatId,
-    message_preview: entry.messagePreview.slice(0, 500),
-    status: entry.status,
-    telegram_message_id: entry.telegramMessageId ?? null,
-    http_status: entry.httpStatus ?? null,
-    error_message: entry.errorMessage ? entry.errorMessage.slice(0, 400) : null,
-    created_at: nowIso(),
-  };
-
-  if (strictPersistence) {
-    await upsertRemoteRecordStrict(
-      'telegram_notification_logs',
-      [logRow as unknown as Record<string, unknown>],
-      'id',
-      'mencatat log notifikasi Telegram ke tabel public.telegram_notification_logs'
-    );
-  } else {
-    try {
-      await upsertRemoteRecordStrict(
-        'telegram_notification_logs',
-        [logRow as unknown as Record<string, unknown>],
-        'id'
-      );
-    } catch {
-      // Non-blocking audit log during background job execution
-    }
-  }
-
+function appendTelegramLog(entry: {
+  workspaceId: string;
+  eventType: string;
+  chatId: string | null;
+  messagePreview: string;
+  status: 'success' | 'failed' | 'skipped';
+  telegramMessageId?: string | null;
+  httpStatus?: number | null;
+  errorMessage?: string | null;
+}): void {
   try {
     db.prepare(
       `INSERT INTO telegram_notification_logs (
@@ -474,76 +249,26 @@ async function appendTelegramLog(
         telegram_message_id, http_status, error_message, created_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
-      logRow.id,
-      logRow.workspace_id,
-      logRow.event_type,
-      logRow.chat_id,
-      logRow.message_preview,
-      logRow.status,
-      logRow.telegram_message_id,
-      logRow.http_status,
-      logRow.error_message,
-      logRow.created_at
+      newId(),
+      entry.workspaceId,
+      entry.eventType,
+      entry.chatId,
+      entry.messagePreview.slice(0, 500),
+      entry.status,
+      entry.telegramMessageId ?? null,
+      entry.httpStatus ?? null,
+      entry.errorMessage ? entry.errorMessage.slice(0, 400) : null,
+      nowIso()
     );
   } catch {
-    // Non-blocking local mirror
+    // Non-blocking audit log
   }
 }
 
-export async function getTelegramIntegrationState(workspaceId: string): Promise<{
+export function getTelegramIntegrationState(workspaceId: string): {
   config: TelegramPublicConfig;
   logs: TelegramLogRow[];
-}> {
-  const admin = requireSupabaseAdminIfConfigured();
-  if (admin) {
-    const [configRow, logsRes] = await Promise.all([
-      fetchTelegramConfigAuthoritative(workspaceId),
-      admin
-        .from('telegram_notification_logs')
-        .select(
-          'id, workspace_id, event_type, chat_id, message_preview, status, telegram_message_id, http_status, error_message, created_at'
-        )
-        .eq('workspace_id', workspaceId)
-        .order('created_at', { ascending: false })
-        .limit(40),
-    ]);
-
-    if (logsRes.error) {
-      const pub = getSupabasePublicConfig();
-      const classified = classifyPostgrestError(
-        logsRes.error,
-        pub.projectHost,
-        'membaca riwayat notifikasi Telegram dari tabel public.telegram_notification_logs'
-      );
-      throw new SupabasePersistenceError({
-        httpStatus: classified.httpStatus,
-        errorCode: classified.errorCode,
-        errorCategory: classified.errorCategory,
-        message: classified.error,
-      });
-    }
-
-    const logs = ((logsRes.data || []) as Array<Record<string, unknown>>).map((l) => ({
-      id: String(l.id),
-      workspace_id: String(l.workspace_id),
-      event_type: String(l.event_type),
-      chat_id: (l.chat_id as string) ?? null,
-      message_preview: String(l.message_preview || ''),
-      status: ((l.status as string) || 'success') as 'success' | 'failed' | 'skipped',
-      telegram_message_id: (l.telegram_message_id as string) ?? null,
-      http_status:
-        l.http_status !== null && l.http_status !== undefined ? Number(l.http_status) : null,
-      error_message: (l.error_message as string) ?? null,
-      created_at: String(l.created_at),
-    }));
-
-    mirrorRemoteLogsLocally(workspaceId, logs);
-    return {
-      config: toPublicConfig(configRow),
-      logs,
-    };
-  }
-
+} {
   const row = db
     .prepare(`SELECT * FROM telegram_configs WHERE workspace_id = ?`)
     .get(workspaceId) as TelegramConfigRow | undefined;
@@ -565,7 +290,7 @@ export async function getTelegramIntegrationState(workspaceId: string): Promise<
   };
 }
 
-export async function saveTelegramConfig(
+export function saveTelegramConfig(
   workspaceId: string,
   input: {
     botToken?: string;
@@ -573,8 +298,10 @@ export async function saveTelegramConfig(
     isEnabled?: boolean;
     notifications?: Partial<TelegramNotificationPrefs>;
   }
-): Promise<TelegramPublicConfig> {
-  const existing = await fetchTelegramConfigAuthoritative(workspaceId);
+): TelegramPublicConfig {
+  const existing = db
+    .prepare(`SELECT * FROM telegram_configs WHERE workspace_id = ?`)
+    .get(workspaceId) as TelegramConfigRow | undefined;
 
   const ts = nowIso();
   const nextTokenRaw = input.botToken?.trim();
@@ -605,8 +332,7 @@ export async function saveTelegramConfig(
     }
   }
 
-  const credentialsChanged =
-    Boolean(nextTokenRaw) || (input.chatId !== undefined && chatId !== (existing?.chat_id || null));
+  const credentialsChanged = Boolean(nextTokenRaw) || (input.chatId !== undefined && chatId !== (existing?.chat_id || null));
   const hasCreds = Boolean(botTokenEncrypted && chatId);
   const isEnabled =
     input.isEnabled !== undefined
@@ -633,42 +359,62 @@ export async function saveTelegramConfig(
     connectionStatus = 'Configured';
   }
 
-  const nextRow: TelegramConfigRow = {
-    workspace_id: workspaceId,
-    bot_token_encrypted: botTokenEncrypted,
-    bot_token_masked: botTokenMasked,
-    chat_id: chatId,
-    bot_username: credentialsChanged ? null : existing?.bot_username || null,
-    bot_name: credentialsChanged ? null : existing?.bot_name || null,
-    chat_title: credentialsChanged ? null : existing?.chat_title || null,
-    is_enabled: isEnabled,
-    connection_status: connectionStatus,
-    notifications_json: JSON.stringify(nextPrefs),
-    last_tested_at: existing?.last_tested_at || null,
-    last_notified_at: existing?.last_notified_at || null,
-    last_error: credentialsChanged ? null : existing?.last_error || null,
-    created_at: existing?.created_at || ts,
-    updated_at: ts,
-  };
+  const botUsername = credentialsChanged ? null : existing?.bot_username || null;
+  const botName = credentialsChanged ? null : existing?.bot_name || null;
+  const chatTitle = credentialsChanged ? null : existing?.chat_title || null;
+  const lastError = credentialsChanged ? null : existing?.last_error || null;
 
-  const saved = await persistTelegramConfigAuthoritative(nextRow);
-  return toPublicConfig(saved);
+  db.prepare(
+    `INSERT INTO telegram_configs (
+      workspace_id, bot_token_encrypted, bot_token_masked, chat_id,
+      bot_username, bot_name, chat_title, is_enabled, connection_status,
+      notifications_json, last_tested_at, last_notified_at, last_error, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(workspace_id) DO UPDATE SET
+      bot_token_encrypted = excluded.bot_token_encrypted,
+      bot_token_masked = excluded.bot_token_masked,
+      chat_id = excluded.chat_id,
+      bot_username = excluded.bot_username,
+      bot_name = excluded.bot_name,
+      chat_title = excluded.chat_title,
+      is_enabled = excluded.is_enabled,
+      connection_status = excluded.connection_status,
+      notifications_json = excluded.notifications_json,
+      last_error = excluded.last_error,
+      updated_at = excluded.updated_at`
+  ).run(
+    workspaceId,
+    botTokenEncrypted,
+    botTokenMasked,
+    chatId,
+    botUsername,
+    botName,
+    chatTitle,
+    isEnabled,
+    connectionStatus,
+    JSON.stringify(nextPrefs),
+    existing?.last_tested_at || null,
+    existing?.last_notified_at || null,
+    lastError,
+    existing?.created_at || ts,
+    ts
+  );
+
+  scheduleBackgroundSync(workspaceId);
+  return getTelegramIntegrationState(workspaceId).config;
 }
 
-export async function deleteTelegramConfig(workspaceId: string): Promise<void> {
-  await deleteRemoteRecordStrict(
-    'telegram_configs',
-    'workspace_id',
-    workspaceId,
-    undefined,
-    'menghapus konfigurasi Bot Telegram dari tabel public.telegram_configs'
-  );
+export function deleteTelegramConfig(workspaceId: string): void {
   db.prepare(`DELETE FROM telegram_configs WHERE workspace_id = ?`).run(workspaceId);
+  void deleteRemoteRecord('telegram_configs', 'workspace_id', workspaceId);
+  scheduleBackgroundSync(workspaceId);
 }
 
 export async function testTelegramConnection(workspaceId: string): Promise<TelegramTestResult> {
   const testedAt = nowIso();
-  const row = await fetchTelegramConfigAuthoritative(workspaceId);
+  const row = db
+    .prepare(`SELECT * FROM telegram_configs WHERE workspace_id = ?`)
+    .get(workspaceId) as TelegramConfigRow | undefined;
 
   if (!row || !row.bot_token_encrypted || !row.chat_id) {
     return {
@@ -687,24 +433,17 @@ export async function testTelegramConnection(workspaceId: string): Promise<Teleg
     botToken = decryptSecret(row.bot_token_encrypted);
   } catch {
     const errMsg = 'Token bot tersimpan tidak dapat didekripsi. Masukkan ulang Bot Token.';
-    await persistTelegramConfigAuthoritative({
-      ...row,
-      connection_status: 'Error',
-      last_tested_at: testedAt,
-      last_error: errMsg,
-      updated_at: testedAt,
+    db.prepare(
+      `UPDATE telegram_configs SET connection_status = 'Error', last_tested_at = ?, last_error = ?, updated_at = ? WHERE workspace_id = ?`
+    ).run(testedAt, errMsg, testedAt, workspaceId);
+    appendTelegramLog({
+      workspaceId,
+      eventType: 'connection_test',
+      chatId: row.chat_id,
+      messagePreview: 'Uji koneksi Bot Telegram',
+      status: 'failed',
+      errorMessage: errMsg,
     });
-    await appendTelegramLog(
-      {
-        workspaceId,
-        eventType: 'connection_test',
-        chatId: row.chat_id,
-        messagePreview: 'Uji koneksi Bot Telegram',
-        status: 'failed',
-        errorMessage: errMsg,
-      },
-      true
-    );
     return {
       ok: false,
       testedAt,
@@ -721,27 +460,20 @@ export async function testTelegramConnection(workspaceId: string): Promise<Teleg
     'getMe'
   );
   if (!meRes.ok || !meRes.result) {
-    const errMsg =
-      meRes.description || `Bot Token ditolak oleh Telegram API (HTTP ${meRes.status || 'jaringan'}).`;
-    await persistTelegramConfigAuthoritative({
-      ...row,
-      connection_status: 'Error',
-      last_tested_at: testedAt,
-      last_error: errMsg,
-      updated_at: testedAt,
+    const errMsg = meRes.description || `Bot Token ditolak oleh Telegram API (HTTP ${meRes.status || 'jaringan'}).`;
+    db.prepare(
+      `UPDATE telegram_configs SET connection_status = 'Error', last_tested_at = ?, last_error = ?, updated_at = ? WHERE workspace_id = ?`
+    ).run(testedAt, errMsg, testedAt, workspaceId);
+    appendTelegramLog({
+      workspaceId,
+      eventType: 'connection_test',
+      chatId: row.chat_id,
+      messagePreview: 'Verifikasi Bot Token (getMe)',
+      status: 'failed',
+      httpStatus: meRes.status || null,
+      errorMessage: errMsg,
     });
-    await appendTelegramLog(
-      {
-        workspaceId,
-        eventType: 'connection_test',
-        chatId: row.chat_id,
-        messagePreview: 'Verifikasi Bot Token (getMe)',
-        status: 'failed',
-        httpStatus: meRes.status || null,
-        errorMessage: errMsg,
-      },
-      true
-    );
+    scheduleBackgroundSync(workspaceId);
     return {
       ok: false,
       testedAt,
@@ -768,27 +500,21 @@ export async function testTelegramConnection(workspaceId: string): Promise<Teleg
     const errMsg =
       chatRes.description ||
       `Bot ${botUsername || ''} aktif, tetapi Chat ID ${row.chat_id} tidak ditemukan atau bot belum memulai chat/diundang ke grup.`;
-    await persistTelegramConfigAuthoritative({
-      ...row,
-      bot_username: botUsername,
-      bot_name: botName,
-      connection_status: 'Error',
-      last_tested_at: testedAt,
-      last_error: errMsg,
-      updated_at: testedAt,
+    db.prepare(
+      `UPDATE telegram_configs
+       SET bot_username = ?, bot_name = ?, connection_status = 'Error', last_tested_at = ?, last_error = ?, updated_at = ?
+       WHERE workspace_id = ?`
+    ).run(botUsername, botName, testedAt, errMsg, testedAt, workspaceId);
+    appendTelegramLog({
+      workspaceId,
+      eventType: 'connection_test',
+      chatId: row.chat_id,
+      messagePreview: `Verifikasi target chat (${botUsername || 'bot'})`,
+      status: 'failed',
+      httpStatus: chatRes.status || null,
+      errorMessage: errMsg,
     });
-    await appendTelegramLog(
-      {
-        workspaceId,
-        eventType: 'connection_test',
-        chatId: row.chat_id,
-        messagePreview: `Verifikasi target chat (${botUsername || 'bot'})`,
-        status: 'failed',
-        httpStatus: chatRes.status || null,
-        errorMessage: errMsg,
-      },
-      true
-    );
+    scheduleBackgroundSync(workspaceId);
     return {
       ok: false,
       testedAt,
@@ -806,28 +532,22 @@ export async function testTelegramConnection(workspaceId: string): Promise<Teleg
     row.chat_id;
 
   const nextStatus = row.is_enabled ? 'Connected' : 'Disabled';
-  await persistTelegramConfigAuthoritative({
-    ...row,
-    bot_username: botUsername,
-    bot_name: botName,
-    chat_title: chatTitle,
-    connection_status: nextStatus,
-    last_tested_at: testedAt,
-    last_error: null,
-    updated_at: testedAt,
-  });
+  db.prepare(
+    `UPDATE telegram_configs
+     SET bot_username = ?, bot_name = ?, chat_title = ?, connection_status = ?,
+         last_tested_at = ?, last_error = NULL, updated_at = ?
+     WHERE workspace_id = ?`
+  ).run(botUsername, botName, chatTitle, nextStatus, testedAt, testedAt, workspaceId);
 
-  await appendTelegramLog(
-    {
-      workspaceId,
-      eventType: 'connection_test',
-      chatId: row.chat_id,
-      messagePreview: `Koneksi berhasil: ${botUsername || botName || 'Bot'} -> ${chatTitle}`,
-      status: 'success',
-      httpStatus: chatRes.status || 200,
-    },
-    true
-  );
+  appendTelegramLog({
+    workspaceId,
+    eventType: 'connection_test',
+    chatId: row.chat_id,
+    messagePreview: `Koneksi berhasil: ${botUsername || botName || 'Bot'} -> ${chatTitle}`,
+    status: 'success',
+    httpStatus: chatRes.status || 200,
+  });
+  scheduleBackgroundSync(workspaceId);
 
   return {
     ok: true,
@@ -847,7 +567,7 @@ async function dispatchRawTelegramMessage(
   eventType: string,
   htmlText: string,
   previewText: string,
-  options: { requireEnabled: boolean; strictPersistence?: boolean; prefetchedRow?: TelegramConfigRow | null }
+  options: { requireEnabled: boolean }
 ): Promise<{
   ok: boolean;
   telegramMessageId: string | null;
@@ -855,13 +575,9 @@ async function dispatchRawTelegramMessage(
   connectionStatus: string;
   errorMessage: string | null;
 }> {
-  const strict = Boolean(options.strictPersistence);
-  const row =
-    options.prefetchedRow !== undefined
-      ? options.prefetchedRow
-      : strict
-      ? await fetchTelegramConfigAuthoritative(workspaceId)
-      : await fetchTelegramConfigForBackground(workspaceId);
+  const row = db
+    .prepare(`SELECT * FROM telegram_configs WHERE workspace_id = ?`)
+    .get(workspaceId) as TelegramConfigRow | undefined;
 
   if (!row || !row.bot_token_encrypted || !row.chat_id) {
     return {
@@ -888,17 +604,14 @@ async function dispatchRawTelegramMessage(
     botToken = decryptSecret(row.bot_token_encrypted);
   } catch {
     const errMsg = 'Token bot tersimpan tidak dapat didekripsi.';
-    await appendTelegramLog(
-      {
-        workspaceId,
-        eventType,
-        chatId: row.chat_id,
-        messagePreview: previewText,
-        status: 'failed',
-        errorMessage: errMsg,
-      },
-      strict
-    );
+    appendTelegramLog({
+      workspaceId,
+      eventType,
+      chatId: row.chat_id,
+      messagePreview: previewText,
+      status: 'failed',
+      errorMessage: errMsg,
+    });
     return {
       ok: false,
       telegramMessageId: null,
@@ -917,31 +630,20 @@ async function dispatchRawTelegramMessage(
 
   const ts = nowIso();
   if (!sendRes.ok) {
-    const errMsg =
-      sendRes.description || `Gagal mengirim pesan Telegram (HTTP ${sendRes.status || 'jaringan'}).`;
-    const nextRow: TelegramConfigRow = {
-      ...row,
-      connection_status: 'Error',
-      last_error: errMsg,
-      updated_at: ts,
-    };
-    if (strict) {
-      await persistTelegramConfigAuthoritative(nextRow);
-    } else {
-      await persistTelegramConfigAuthoritative(nextRow).catch(() => upsertLocalTelegramConfig(nextRow));
-    }
-    await appendTelegramLog(
-      {
-        workspaceId,
-        eventType,
-        chatId: row.chat_id,
-        messagePreview: previewText,
-        status: 'failed',
-        httpStatus: sendRes.status || null,
-        errorMessage: errMsg,
-      },
-      strict
-    );
+    const errMsg = sendRes.description || `Gagal mengirim pesan Telegram (HTTP ${sendRes.status || 'jaringan'}).`;
+    db.prepare(
+      `UPDATE telegram_configs SET connection_status = 'Error', last_error = ?, updated_at = ? WHERE workspace_id = ?`
+    ).run(errMsg, ts, workspaceId);
+    appendTelegramLog({
+      workspaceId,
+      eventType,
+      chatId: row.chat_id,
+      messagePreview: previewText,
+      status: 'failed',
+      httpStatus: sendRes.status || null,
+      errorMessage: errMsg,
+    });
+    scheduleBackgroundSync(workspaceId);
     return {
       ok: false,
       telegramMessageId: null,
@@ -953,31 +655,20 @@ async function dispatchRawTelegramMessage(
 
   const msgId = sendRes.result?.message_id ? String(sendRes.result.message_id) : null;
   const nextStatus = row.is_enabled ? 'Connected' : 'Disabled';
-  const nextRow: TelegramConfigRow = {
-    ...row,
-    connection_status: nextStatus,
-    last_notified_at: ts,
-    last_error: null,
-    updated_at: ts,
-  };
-  if (strict) {
-    await persistTelegramConfigAuthoritative(nextRow);
-  } else {
-    await persistTelegramConfigAuthoritative(nextRow).catch(() => upsertLocalTelegramConfig(nextRow));
-  }
+  db.prepare(
+    `UPDATE telegram_configs SET connection_status = ?, last_notified_at = ?, last_error = NULL, updated_at = ? WHERE workspace_id = ?`
+  ).run(nextStatus, ts, ts, workspaceId);
 
-  await appendTelegramLog(
-    {
-      workspaceId,
-      eventType,
-      chatId: row.chat_id,
-      messagePreview: previewText,
-      status: 'success',
-      telegramMessageId: msgId,
-      httpStatus: sendRes.status || 200,
-    },
-    strict
-  );
+  appendTelegramLog({
+    workspaceId,
+    eventType,
+    chatId: row.chat_id,
+    messagePreview: previewText,
+    status: 'success',
+    telegramMessageId: msgId,
+    httpStatus: sendRes.status || 200,
+  });
+  scheduleBackgroundSync(workspaceId);
 
   return {
     ok: true,
@@ -990,7 +681,9 @@ async function dispatchRawTelegramMessage(
 
 export async function sendTelegramTestMessage(workspaceId: string): Promise<TelegramSendMessageResult> {
   const sentAt = nowIso();
-  const row = await fetchTelegramConfigAuthoritative(workspaceId);
+  const row = db
+    .prepare(`SELECT chat_id, bot_username FROM telegram_configs WHERE workspace_id = ?`)
+    .get(workspaceId) as { chat_id: string | null; bot_username: string | null } | undefined;
 
   const html = [
     `<b>ClipMedia — Uji Notifikasi Telegram</b>`,
@@ -1008,7 +701,7 @@ export async function sendTelegramTestMessage(workspaceId: string): Promise<Tele
     'test_message',
     html,
     'Uji kirim pesan notifikasi ClipMedia ke Telegram',
-    { requireEnabled: false, strictPersistence: true, prefetchedRow: row }
+    { requireEnabled: false }
   );
 
   return {
@@ -1044,7 +737,9 @@ export async function notifyTelegramVideoReceived(
     durationSeconds?: number | null;
   }
 ): Promise<void> {
-  const row = await fetchTelegramConfigForBackground(workspaceId);
+  const row = db
+    .prepare(`SELECT is_enabled, notifications_json FROM telegram_configs WHERE workspace_id = ?`)
+    .get(workspaceId) as { is_enabled: number; notifications_json: string } | undefined;
   if (!row || !row.is_enabled) return;
   const prefs = parseTelegramNotifications(row.notifications_json);
   if (!prefs.video_received) return;
@@ -1069,7 +764,7 @@ export async function notifyTelegramVideoReceived(
     'video_received',
     html,
     `Video diterima: ${data.filename} (${sourceLabel})`,
-    { requireEnabled: true, prefetchedRow: row }
+    { requireEnabled: true }
   );
 }
 
@@ -1083,7 +778,9 @@ export async function notifyTelegramPublishingScheduled(
     targets: Array<{ platform: string; accountName?: string | null; scheduledFor?: string }>;
   }
 ): Promise<void> {
-  const row = await fetchTelegramConfigForBackground(workspaceId);
+  const row = db
+    .prepare(`SELECT is_enabled, notifications_json FROM telegram_configs WHERE workspace_id = ?`)
+    .get(workspaceId) as { is_enabled: number; notifications_json: string } | undefined;
   if (!row || !row.is_enabled) return;
   const prefs = parseTelegramNotifications(row.notifications_json);
   if (!prefs.publishing_scheduled) return;
@@ -1108,7 +805,7 @@ export async function notifyTelegramPublishingScheduled(
     'publishing_scheduled',
     html,
     `Dijadwalkan: ${data.title} (${data.targets.length} target)`,
-    { requireEnabled: true, prefetchedRow: row }
+    { requireEnabled: true }
   );
 }
 
@@ -1123,7 +820,9 @@ export async function notifyTelegramPublishingStarted(
     attemptNumber?: number;
   }
 ): Promise<void> {
-  const row = await fetchTelegramConfigForBackground(workspaceId);
+  const row = db
+    .prepare(`SELECT is_enabled, notifications_json FROM telegram_configs WHERE workspace_id = ?`)
+    .get(workspaceId) as { is_enabled: number; notifications_json: string } | undefined;
   if (!row || !row.is_enabled) return;
   const prefs = parseTelegramNotifications(row.notifications_json);
   if (!prefs.publishing_started) return;
@@ -1144,7 +843,7 @@ export async function notifyTelegramPublishingStarted(
     'publishing_started',
     html,
     `Mulai terbit ke ${labelPlatform(data.platform)}: ${data.title}`,
-    { requireEnabled: true, prefetchedRow: row }
+    { requireEnabled: true }
   );
 }
 
@@ -1160,7 +859,9 @@ export async function notifyTelegramPublishingSuccess(
     durationMs?: number | null;
   }
 ): Promise<void> {
-  const row = await fetchTelegramConfigForBackground(workspaceId);
+  const row = db
+    .prepare(`SELECT is_enabled, notifications_json FROM telegram_configs WHERE workspace_id = ?`)
+    .get(workspaceId) as { is_enabled: number; notifications_json: string } | undefined;
   if (!row || !row.is_enabled) return;
   const prefs = parseTelegramNotifications(row.notifications_json);
 
@@ -1189,11 +890,12 @@ export async function notifyTelegramPublishingSuccess(
       'publishing_successful',
       html,
       `Berhasil terbit di ${labelPlatform(data.platform)}: ${data.title}`,
-      { requireEnabled: true, prefetchedRow: row }
+      { requireEnabled: true }
     );
     return;
   }
 
+  // publishing_successful is OFF, but published_post_links is ON
   if (includeLink && data.publishedUrl) {
     const html = [
       `🔗 <b>Link Postingan Terbit</b>`,
@@ -1209,7 +911,7 @@ export async function notifyTelegramPublishingSuccess(
       'published_post_links',
       html,
       `Link terbit (${labelPlatform(data.platform)}): ${data.publishedUrl}`,
-      { requireEnabled: true, prefetchedRow: row }
+      { requireEnabled: true }
     );
   }
 }
@@ -1227,7 +929,9 @@ export async function notifyTelegramPublishingFailed(
     errorMessage: string;
   }
 ): Promise<void> {
-  const row = await fetchTelegramConfigForBackground(workspaceId);
+  const row = db
+    .prepare(`SELECT is_enabled, notifications_json FROM telegram_configs WHERE workspace_id = ?`)
+    .get(workspaceId) as { is_enabled: number; notifications_json: string } | undefined;
   if (!row || !row.is_enabled) return;
   const prefs = parseTelegramNotifications(row.notifications_json);
   if (!prefs.publishing_failed) return;
@@ -1249,7 +953,7 @@ export async function notifyTelegramPublishingFailed(
     'publishing_failed',
     html,
     `Gagal di ${labelPlatform(data.platform)}: ${data.title}`,
-    { requireEnabled: true, prefetchedRow: row }
+    { requireEnabled: true }
   );
 }
 
@@ -1267,7 +971,9 @@ export async function notifyTelegramBatchSummary(
     }>;
   }
 ): Promise<void> {
-  const row = await fetchTelegramConfigForBackground(workspaceId);
+  const row = db
+    .prepare(`SELECT is_enabled, notifications_json FROM telegram_configs WHERE workspace_id = ?`)
+    .get(workspaceId) as { is_enabled: number; notifications_json: string } | undefined;
   if (!row || !row.is_enabled) return;
   const prefs = parseTelegramNotifications(row.notifications_json);
   if (!prefs.batch_summary) return;
@@ -1310,6 +1016,6 @@ export async function notifyTelegramBatchSummary(
     'batch_summary',
     lines.join('\n'),
     `Ringkasan batch "${data.title}": ${publishedJobs.length}/${data.jobs.length} berhasil`,
-    { requireEnabled: true, prefetchedRow: row }
+    { requireEnabled: true }
   );
 }

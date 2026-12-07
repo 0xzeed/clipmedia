@@ -1,30 +1,6 @@
-import { db, IS_SERVERLESS } from './db.ts';
-import { getInfraStatus } from './config.ts';
-import {
-  classifyPostgrestError,
-  createSupabaseAdminClient,
-  getSupabasePublicConfig,
-  sanitizeSupabaseErrorMessage,
-} from './supabase.ts';
-
-export class SupabasePersistenceError extends Error {
-  httpStatus: number;
-  errorCode: string;
-  errorCategory: string;
-
-  constructor(params: {
-    httpStatus: number;
-    errorCode: string;
-    errorCategory: string;
-    message: string;
-  }) {
-    super(params.message);
-    this.name = 'SupabasePersistenceError';
-    this.httpStatus = params.httpStatus;
-    this.errorCode = params.errorCode;
-    this.errorCategory = params.errorCategory;
-  }
-}
+import crypto from 'node:crypto';
+import { db } from './db.ts';
+import { createSupabaseAdminClient, sanitizeSupabaseErrorMessage } from './supabase.ts';
 
 function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
   if (!raw) return fallback;
@@ -59,6 +35,66 @@ export interface SyncParityReport {
   message: string;
 }
 
+async function ensureSupabaseAuthUser(
+  profile: { id: string; email: string; full_name: string; role: string },
+  plainPassword?: string
+): Promise<string> {
+  const admin = createSupabaseAdminClient();
+  if (!admin) return profile.id;
+
+  const byId = await admin.auth.admin.getUserById(profile.id);
+  if (!byId.error && byId.data?.user) {
+    return byId.data.user.id;
+  }
+
+  const listed = await admin.auth.admin.listUsers({ page: 1, perPage: 200 });
+  if (!listed.error && listed.data?.users) {
+    const byEmail = listed.data.users.find(
+      (u) => (u.email || '').toLowerCase() === profile.email.toLowerCase()
+    );
+    if (byEmail) {
+      return byEmail.id;
+    }
+  }
+
+  const created = await admin.auth.admin.createUser({
+    id: profile.id,
+    email: profile.email,
+    password: plainPassword || crypto.randomBytes(24).toString('hex'),
+    email_confirm: true,
+    user_metadata: {
+      full_name: profile.full_name,
+      role: profile.role,
+    },
+  });
+
+  if (created.error) {
+    throw new Error(`auth.users sync (${profile.email}): ${sanitizeSupabaseErrorMessage(created.error.message)}`);
+  }
+  return created.data.user?.id || profile.id;
+}
+
+export async function registerAdminInSupabaseAuth(
+  profile: { id: string; email: string; full_name: string; role: string },
+  plainPassword: string
+): Promise<{ ok: boolean; userId: string; error?: string }> {
+  const admin = createSupabaseAdminClient();
+  if (!admin) {
+    return { ok: false, userId: profile.id, error: 'Supabase belum dikonfigurasi.' };
+  }
+  try {
+    const resolvedId = await ensureSupabaseAuthUser(profile, plainPassword);
+    return { ok: true, userId: resolvedId };
+  } catch (err) {
+    return {
+      ok: false,
+      userId: profile.id,
+      error: sanitizeSupabaseErrorMessage(
+        err instanceof Error ? err.message : 'Gagal mendaftarkan user ke Supabase Auth.'
+      ),
+    };
+  }
+}
 
 export async function syncWorkspaceToSupabase(workspaceId?: string): Promise<SupabaseSyncResult> {
   const admin = createSupabaseAdminClient();
@@ -93,49 +129,38 @@ export async function syncWorkspaceToSupabase(workspaceId?: string): Promise<Sup
     }
   };
 
+  const upsertOptionalBatch = async (
+    table: string,
+    rows: Record<string, unknown>[],
+    onConflict = 'id'
+  ): Promise<void> => {
+    if (!rows.length) return;
+    const { error } = await admin.from(table).upsert(rows, { onConflict });
+    if (error) {
+      const code = (error as { code?: string }).code || '';
+      const msg = error.message || '';
+      if (code === 'PGRST205' || /could not find the table/i.test(msg)) {
+        return;
+      }
+      errors.push(`${table}: ${sanitizeSupabaseErrorMessage(msg)}`);
+      return;
+    }
+    syncedCounts[table] = rows.length;
+  };
+
   try {
     const wsFilter = workspaceId ? `WHERE workspace_id = ?` : '';
     const wsArgs = workspaceId ? [workspaceId] : [];
 
-    // 1. Workspaces (compatible with both pre- and post-single-owner migration schemas)
+    // 1. Workspaces
     const workspaces = (
       workspaceId
         ? db.prepare(`SELECT * FROM workspaces WHERE id = ?`).all(workspaceId)
         : db.prepare(`SELECT * FROM workspaces`).all()
     ) as Array<Record<string, unknown>>;
-    if (!workspaces.length) {
-      syncedCounts.workspaces = 0;
-    } else {
-      const mappedWorkspaces = workspaces.map((w) => ({
-        id: w.id,
-        name: w.name,
-        slug: w.slug,
-        owner_id: w.owner_id,
-        is_primary: Boolean(w.is_primary),
-        archived_at: w.archived_at ?? null,
-        created_at: w.created_at,
-        updated_at: w.updated_at,
-      }));
-      const { error: wsErr } = await admin.from('workspaces').upsert(mappedWorkspaces, { onConflict: 'id' });
-      if (wsErr && ((wsErr as { code?: string }).code === 'PGRST204' || /column.*workspaces/i.test(wsErr.message || ''))) {
-        const legacyWorkspaces = workspaces.map((w) => ({
-          id: w.id,
-          name: w.name,
-          slug: w.slug,
-          owner_id: w.owner_id,
-          created_at: w.created_at,
-          updated_at: w.updated_at,
-        }));
-        await upsertBatch('workspaces', legacyWorkspaces, 'id');
-      } else if (wsErr) {
-        errors.push(`workspaces: ${sanitizeSupabaseErrorMessage(wsErr.message)}`);
-        syncedCounts.workspaces = 0;
-      } else {
-        syncedCounts.workspaces = mappedWorkspaces.length;
-      }
-    }
+    await upsertBatch('workspaces', workspaces, 'id');
 
-    // 2. Profiles (NEVER auto-create auth.users during sync; only sync profiles backed by existing auth.users)
+    // 2. Profiles (ensure auth.users FK exists first)
     const profiles = db
       .prepare(`SELECT * FROM profiles ${wsFilter}`)
       .all(...wsArgs) as Array<{
@@ -145,59 +170,33 @@ export async function syncWorkspaceToSupabase(workspaceId?: string): Promise<Sup
       email: string;
       password_hash: string;
       role: string;
-      is_super_admin?: number;
-      archived_at?: string | null;
       created_at: string;
       updated_at: string;
     }>;
 
     const mappedProfiles: Record<string, unknown>[] = [];
     for (const p of profiles) {
-      const existingAuth = await admin.auth.admin.getUserById(p.id).catch(() => null);
-      if (!existingAuth || existingAuth.error || !existingAuth.data?.user) {
-        continue;
-      }
-      mappedProfiles.push({
-        id: p.id,
-        workspace_id: p.workspace_id,
-        full_name: p.full_name,
-        email: p.email,
-        password_hash: p.password_hash,
-        role: p.role,
-        is_super_admin: Boolean(p.is_super_admin || p.role === 'super_admin'),
-        archived_at: p.archived_at ?? null,
-        created_at: p.created_at,
-        updated_at: p.updated_at,
-      });
-    }
-    if (!mappedProfiles.length) {
-      syncedCounts.profiles = 0;
-    } else {
-      const { error: profErr } = await admin.from('profiles').upsert(mappedProfiles, { onConflict: 'id' });
-      if (
-        profErr &&
-        ((profErr as { code?: string }).code === 'PGRST204' ||
-          /column.*profiles|profiles_role_check/i.test(profErr.message || ''))
-      ) {
-        // Fallback for pre-migration Supabase schema where role check only allows ('admin', 'operator')
-        const legacyProfiles = mappedProfiles.map((mp) => ({
-          id: mp.id,
-          workspace_id: mp.workspace_id,
-          full_name: mp.full_name,
-          email: mp.email,
-          password_hash: mp.password_hash,
-          role: mp.role === 'super_admin' ? 'admin' : mp.role === 'disabled' ? 'operator' : mp.role,
-          created_at: mp.created_at,
-          updated_at: mp.updated_at,
-        }));
-        await upsertBatch('profiles', legacyProfiles, 'id');
-      } else if (profErr) {
-        errors.push(`profiles: ${sanitizeSupabaseErrorMessage(profErr.message)}`);
-        syncedCounts.profiles = 0;
-      } else {
-        syncedCounts.profiles = mappedProfiles.length;
+      try {
+        const authUserId = await ensureSupabaseAuthUser(p);
+        mappedProfiles.push({
+          id: authUserId,
+          workspace_id: p.workspace_id,
+          full_name: p.full_name,
+          email: p.email,
+          password_hash: p.password_hash,
+          role: p.role,
+          created_at: p.created_at,
+          updated_at: p.updated_at,
+        });
+      } catch (err) {
+        errors.push(
+          sanitizeSupabaseErrorMessage(
+            err instanceof Error ? err.message : `profiles (${p.email}): gagal sinkron auth.users`
+          )
+        );
       }
     }
+    await upsertBatch('profiles', mappedProfiles, 'id');
 
     // 3. Integration configs
     const intRows = db
@@ -453,37 +452,7 @@ export async function syncWorkspaceToSupabase(workspaceId?: string): Promise<Sup
     const activityLogs = db
       .prepare(`SELECT * FROM api_activity_logs ${wsFilter} ORDER BY created_at DESC LIMIT 500`)
       .all(...wsArgs) as Array<Record<string, unknown>>;
-    if (!activityLogs.length) {
-      syncedCounts.api_activity_logs = 0;
-    } else {
-      const { error: logErr } = await admin
-        .from('api_activity_logs')
-        .upsert(activityLogs, { onConflict: 'id' });
-      if (
-        logErr &&
-        ((logErr as { code?: string }).code === 'PGRST204' ||
-          /api_key_name|api_key_prefix|column.*api_activity_logs/i.test(logErr.message || ''))
-      ) {
-        const legacyLogs = activityLogs.map((l) => ({
-          id: l.id,
-          workspace_id: l.workspace_id,
-          api_key_id: l.api_key_id ?? null,
-          method: l.method,
-          path: l.path,
-          status_code: l.status_code,
-          ip_address: l.ip_address ?? null,
-          duration_ms: l.duration_ms ?? null,
-          error_message: l.error_message ?? null,
-          created_at: l.created_at,
-        }));
-        await upsertBatch('api_activity_logs', legacyLogs, 'id');
-      } else if (logErr) {
-        errors.push(`api_activity_logs: ${sanitizeSupabaseErrorMessage(logErr.message)}`);
-        syncedCounts.api_activity_logs = 0;
-      } else {
-        syncedCounts.api_activity_logs = activityLogs.length;
-      }
-    }
+    await upsertBatch('api_activity_logs', activityLogs, 'id');
 
     // 10. Webhooks & deliveries
     const webhooks = db
@@ -533,11 +502,11 @@ export async function syncWorkspaceToSupabase(workspaceId?: string): Promise<Sup
       .all(...wsArgs) as Array<Record<string, unknown>>;
     await upsertBatch('caption_templates', templates, 'id');
 
-    // 12. Telegram outgoing notification configs & logs (strictly synced)
+    // 12. Optional Telegram outgoing notification configs & logs
     const tgConfigs = db
       .prepare(`SELECT * FROM telegram_configs ${wsFilter}`)
       .all(...wsArgs) as Array<Record<string, unknown>>;
-    await upsertBatch(
+    await upsertOptionalBatch(
       'telegram_configs',
       tgConfigs.map((c) => ({
         workspace_id: c.workspace_id,
@@ -562,7 +531,7 @@ export async function syncWorkspaceToSupabase(workspaceId?: string): Promise<Sup
     const tgLogs = db
       .prepare(`SELECT * FROM telegram_notification_logs ${wsFilter} ORDER BY created_at DESC LIMIT 300`)
       .all(...wsArgs) as Array<Record<string, unknown>>;
-    await upsertBatch('telegram_notification_logs', tgLogs, 'id');
+    await upsertOptionalBatch('telegram_notification_logs', tgLogs, 'id');
 
     return {
       configured: true,
@@ -637,158 +606,6 @@ export function scheduleBackgroundSync(workspaceId?: string): void {
       }
     }
   }, 150);
-}
-
-/**
- * Ensures writes are persisted to Supabase before response completion on serverless runtimes
- * (e.g. Vercel where timers freeze after response), while keeping non-blocking debounced sync on persistent hosts.
- */
-export async function syncAfterWrite(workspaceId?: string): Promise<void> {
-  if (IS_SERVERLESS) {
-    await flushPendingSync(workspaceId).catch(() => undefined);
-  } else {
-    scheduleBackgroundSync(workspaceId);
-  }
-}
-
-export async function deleteRemoteRecordSafe(
-  table: string,
-  matchColumn: string,
-  matchValue: string
-): Promise<void> {
-  if (IS_SERVERLESS) {
-    await deleteRemoteRecord(table, matchColumn, matchValue);
-  } else {
-    void deleteRemoteRecord(table, matchColumn, matchValue);
-  }
-}
-
-export function requireSupabaseAdminIfConfigured() {
-  if (!getInfraStatus().supabaseConfigured) {
-    return null;
-  }
-  const admin = createSupabaseAdminClient();
-  if (!admin) {
-    throw new SupabasePersistenceError({
-      httpStatus: 503,
-      errorCode: 'SUPABASE_CONFIG_ERROR',
-      errorCategory: 'config',
-      message: 'Konfigurasi SUPABASE_SERVICE_ROLE_KEY tidak valid atau belum siap untuk menyimpan data ke Supabase.',
-    });
-  }
-  return admin;
-}
-
-export async function upsertRemoteRecordStrict(
-  table: string,
-  rows: Record<string, unknown>[],
-  onConflict = 'id',
-  contextLabel?: string
-): Promise<void> {
-  const admin = requireSupabaseAdminIfConfigured();
-  if (!admin || rows.length === 0) return;
-  const { error } = await admin.from(table).upsert(rows, { onConflict });
-  if (error) {
-    const pub = getSupabasePublicConfig();
-    const classified = classifyPostgrestError(
-      error,
-      pub.projectHost,
-      contextLabel || `menyimpan data ke tabel public.${table}`
-    );
-    throw new SupabasePersistenceError({
-      httpStatus: classified.httpStatus,
-      errorCode: classified.errorCode,
-      errorCategory: classified.errorCategory,
-      message: classified.error,
-    });
-  }
-}
-
-export async function deleteRemoteRecordStrict(
-  table: string,
-  matchColumn: string,
-  matchValue: string,
-  extraMatch?: { column: string; value: string },
-  contextLabel?: string
-): Promise<void> {
-  const admin = requireSupabaseAdminIfConfigured();
-  if (!admin) return;
-  let query = admin.from(table).delete().eq(matchColumn, matchValue);
-  if (extraMatch) {
-    query = query.eq(extraMatch.column, extraMatch.value);
-  }
-  const { error } = await query;
-  if (error) {
-    const pub = getSupabasePublicConfig();
-    const classified = classifyPostgrestError(
-      error,
-      pub.projectHost,
-      contextLabel || `menghapus data dari tabel public.${table}`
-    );
-    throw new SupabasePersistenceError({
-      httpStatus: classified.httpStatus,
-      errorCode: classified.errorCode,
-      errorCategory: classified.errorCategory,
-      message: classified.error,
-    });
-  }
-}
-
-export async function syncAfterWriteStrict(workspaceId?: string): Promise<void> {
-  const admin = requireSupabaseAdminIfConfigured();
-  if (!admin) return;
-  const result = await syncWorkspaceToSupabase(workspaceId);
-  if (!result.ok) {
-    throw new SupabasePersistenceError({
-      httpStatus: 500,
-      errorCode: 'SUPABASE_SYNC_ERROR',
-      errorCategory: 'database',
-      message: result.message || result.errors.join('; ') || 'Gagal menyinkronkan perubahan ke Supabase.',
-    });
-  }
-}
-
-export interface RemoteOAuthStateRow {
-  state: string;
-  workspace_id: string;
-  platform: string;
-  code_verifier: string;
-  redirect_uri: string;
-  reconnect_account_id: string | null;
-  expires_at: string;
-  created_at: string;
-}
-
-export async function persistOAuthStateRemote(row: RemoteOAuthStateRow): Promise<void> {
-  const admin = createSupabaseAdminClient();
-  if (!admin) return;
-  try {
-    await admin.from('oauth_states').upsert([row], { onConflict: 'state' });
-  } catch {
-    // Non-blocking fallback when Supabase is unreachable
-  }
-}
-
-export async function consumeOAuthStateRemote(
-  state: string,
-  platform: string
-): Promise<RemoteOAuthStateRow | null> {
-  const admin = createSupabaseAdminClient();
-  if (!admin) return null;
-  try {
-    const { data, error } = await admin
-      .from('oauth_states')
-      .select('*')
-      .eq('state', state)
-      .eq('platform', platform)
-      .maybeSingle();
-    if (error || !data) return null;
-    // Single-use deletion on remote store as well
-    await admin.from('oauth_states').delete().eq('state', state);
-    return data as RemoteOAuthStateRow;
-  } catch {
-    return null;
-  }
 }
 
 export async function hydrateFromSupabase(): Promise<{
@@ -886,44 +703,32 @@ export async function hydrateFromSupabase(): Promise<{
 
     db.exec('PRAGMA foreign_keys = OFF;');
     try {
-      const fallbackTs = new Date().toISOString();
       for (const w of remoteWorkspaces as Record<string, unknown>[]) {
         db.prepare(
-          `INSERT OR REPLACE INTO workspaces (id, name, slug, owner_id, is_primary, archived_at, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-        ).run(
-          String(w.id),
-          String(w.name || 'ClipMedia Studio'),
-          String(w.slug || `ws-${String(w.id).slice(0, 8)}`),
-          String(w.owner_id || ''),
-          w.is_primary ? 1 : 0,
-          (w.archived_at as string) ?? null,
-          String(w.created_at || fallbackTs),
-          String(w.updated_at || fallbackTs)
-        );
+          `INSERT OR IGNORE INTO workspaces (id, name, slug, owner_id, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?)`
+        ).run(w.id as string, w.name as string, w.slug as string, w.owner_id as string, w.created_at as string, w.updated_at as string);
       }
 
       for (const p of profiles) {
         db.prepare(
-          `INSERT OR REPLACE INTO profiles (id, workspace_id, full_name, email, password_hash, role, is_super_admin, archived_at, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          `INSERT OR IGNORE INTO profiles (id, workspace_id, full_name, email, password_hash, role, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
         ).run(
-          String(p.id),
-          String(p.workspace_id || ''),
-          String(p.full_name || p.email || 'Super Admin'),
-          String(p.email || ''),
-          String(p.password_hash || ''),
-          String(p.role || 'admin'),
-          p.is_super_admin || p.role === 'super_admin' ? 1 : 0,
-          (p.archived_at as string) ?? null,
-          String(p.created_at || fallbackTs),
-          String(p.updated_at || fallbackTs)
+          p.id as string,
+          (p.workspace_id as string) || '',
+          p.full_name as string,
+          p.email as string,
+          (p.password_hash as string) || '',
+          (p.role as string) || 'admin',
+          p.created_at as string,
+          p.updated_at as string
         );
       }
 
       for (const c of integrationConfigs) {
         db.prepare(
-          `INSERT OR REPLACE INTO integration_configs (
+          `INSERT OR IGNORE INTO integration_configs (
             id, workspace_id, platform, client_id_encrypted, client_secret_encrypted,
             client_id_masked, client_secret_masked, is_enabled, status, scopes_json,
             config_metadata_json, last_tested_at, last_error, created_at, updated_at
@@ -949,7 +754,7 @@ export async function hydrateFromSupabase(): Promise<{
 
       for (const a of socialAccounts) {
         db.prepare(
-          `INSERT OR REPLACE INTO social_accounts (
+          `INSERT OR IGNORE INTO social_accounts (
             id, workspace_id, platform, platform_account_id, username, display_name,
             profile_picture_url, connection_status, is_default, token_expires_at,
             last_synced_at, last_error, metadata_json, created_at, updated_at
@@ -975,7 +780,7 @@ export async function hydrateFromSupabase(): Promise<{
 
       for (const oc of oauthCreds) {
         db.prepare(
-          `INSERT OR REPLACE INTO oauth_credentials (
+          `INSERT OR IGNORE INTO oauth_credentials (
             id, workspace_id, social_account_id, access_token_encrypted, refresh_token_encrypted,
             token_type, scope, expires_at, refresh_expires_at, rotated_at, created_at, updated_at
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -997,7 +802,7 @@ export async function hydrateFromSupabase(): Promise<{
 
       for (const g of accountGroups) {
         db.prepare(
-          `INSERT OR REPLACE INTO account_groups (id, workspace_id, name, description, is_default, created_at, updated_at)
+          `INSERT OR IGNORE INTO account_groups (id, workspace_id, name, description, is_default, created_at, updated_at)
            VALUES (?, ?, ?, ?, ?, ?, ?)`
         ).run(
           g.id as string,
@@ -1012,14 +817,14 @@ export async function hydrateFromSupabase(): Promise<{
 
       for (const m of groupMembers) {
         db.prepare(
-          `INSERT OR REPLACE INTO account_group_members (id, group_id, social_account_id, created_at)
+          `INSERT OR IGNORE INTO account_group_members (id, group_id, social_account_id, created_at)
            VALUES (?, ?, ?, ?)`
         ).run(m.id as string, m.group_id as string, m.social_account_id as string, m.created_at as string);
       }
 
       for (const s of appSettings) {
         db.prepare(
-          `INSERT OR REPLACE INTO app_settings (
+          `INSERT OR IGNORE INTO app_settings (
             workspace_id, app_name, production_url, timezone, default_publish_interval_minutes,
             default_account_group_id, default_max_retries, retry_backoff_seconds,
             default_retention_hours, failed_retention_hours, auto_cleanup_enabled,
@@ -1038,14 +843,14 @@ export async function hydrateFromSupabase(): Promise<{
           Number(s.failed_retention_hours ?? 168),
           s.auto_cleanup_enabled === false ? 0 : 1,
           (s.theme_mode as string) || 'dark',
-          0,
+          s.public_registration_enabled ? 1 : 0,
           s.updated_at as string
         );
       }
 
       for (const m of mediaAssets) {
         db.prepare(
-          `INSERT OR REPLACE INTO media_assets (
+          `INSERT OR IGNORE INTO media_assets (
             id, workspace_id, storage_provider, object_key, original_filename, mime_type,
             file_size_bytes, sha256_hash, duration_seconds, width, height, source_type,
             source_url, retention_hours, expires_at, status, deleted_at, created_at, updated_at
@@ -1075,7 +880,7 @@ export async function hydrateFromSupabase(): Promise<{
 
       for (const p of posts) {
         db.prepare(
-          `INSERT OR REPLACE INTO posts (
+          `INSERT OR IGNORE INTO posts (
             id, workspace_id, media_asset_id, title, universal_caption, hashtags, tags, instructions_json,
             source_type, schedule_mode, scheduled_at, idempotency_key, created_at, updated_at
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -1099,7 +904,7 @@ export async function hydrateFromSupabase(): Promise<{
 
       for (const pt of postTargets) {
         db.prepare(
-          `INSERT OR REPLACE INTO post_targets (
+          `INSERT OR IGNORE INTO post_targets (
             id, post_id, social_account_id, platform, custom_caption, custom_title,
             privacy_status, platform_options_json, created_at
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -1118,7 +923,7 @@ export async function hydrateFromSupabase(): Promise<{
 
       for (const pj of publishJobs) {
         db.prepare(
-          `INSERT OR REPLACE INTO publish_jobs (
+          `INSERT OR IGNORE INTO publish_jobs (
             id, workspace_id, post_id, post_target_id, media_asset_id, social_account_id,
             platform, status, progress_pct, idempotency_key, retry_count, max_retries,
             scheduled_for, next_retry_at, locked_at, locked_by, started_at, completed_at,
@@ -1156,7 +961,7 @@ export async function hydrateFromSupabase(): Promise<{
 
       for (const pa of publishAttempts) {
         db.prepare(
-          `INSERT OR REPLACE INTO publish_attempts (
+          `INSERT OR IGNORE INTO publish_attempts (
             id, publish_job_id, attempt_number, status, http_status, error_code, error_message, started_at, finished_at
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
         ).run(
@@ -1174,7 +979,7 @@ export async function hydrateFromSupabase(): Promise<{
 
       for (const pl of publishLogs) {
         db.prepare(
-          `INSERT OR REPLACE INTO publish_logs (id, workspace_id, publish_job_id, level, message, context_json, created_at)
+          `INSERT OR IGNORE INTO publish_logs (id, workspace_id, publish_job_id, level, message, context_json, created_at)
            VALUES (?, ?, ?, ?, ?, ?, ?)`
         ).run(
           pl.id as string,
@@ -1189,7 +994,7 @@ export async function hydrateFromSupabase(): Promise<{
 
       for (const ak of apiKeys) {
         db.prepare(
-          `INSERT OR REPLACE INTO api_keys (
+          `INSERT OR IGNORE INTO api_keys (
             id, workspace_id, name, key_prefix, key_hash, permissions_json,
             allowed_group_ids_json, rate_limit_per_min, expires_at, last_used_at, revoked_at, created_at
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -1211,15 +1016,13 @@ export async function hydrateFromSupabase(): Promise<{
 
       for (const al of apiActivityLogs) {
         db.prepare(
-          `INSERT OR REPLACE INTO api_activity_logs (
-            id, workspace_id, api_key_id, api_key_name, api_key_prefix, method, path, status_code, ip_address, duration_ms, error_message, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          `INSERT OR IGNORE INTO api_activity_logs (
+            id, workspace_id, api_key_id, method, path, status_code, ip_address, duration_ms, error_message, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         ).run(
           al.id as string,
           al.workspace_id as string,
           (al.api_key_id as string) ?? null,
-          (al.api_key_name as string) ?? null,
-          (al.api_key_prefix as string) ?? null,
           al.method as string,
           al.path as string,
           Number(al.status_code),
@@ -1232,7 +1035,7 @@ export async function hydrateFromSupabase(): Promise<{
 
       for (const wh of webhookEndpoints) {
         db.prepare(
-          `INSERT OR REPLACE INTO webhook_endpoints (
+          `INSERT OR IGNORE INTO webhook_endpoints (
             id, workspace_id, name, url, secret_encrypted, secret_masked, events_json,
             is_enabled, last_delivered_at, created_at, updated_at
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -1253,7 +1056,7 @@ export async function hydrateFromSupabase(): Promise<{
 
       for (const wd of webhookDeliveries) {
         db.prepare(
-          `INSERT OR REPLACE INTO webhook_deliveries (
+          `INSERT OR IGNORE INTO webhook_deliveries (
             id, workspace_id, webhook_endpoint_id, event_type, payload_json,
             response_status, response_body, success, attempt_count, delivered_at
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -1273,7 +1076,7 @@ export async function hydrateFromSupabase(): Promise<{
 
       for (const ct of captionTemplates) {
         db.prepare(
-          `INSERT OR REPLACE INTO caption_templates (
+          `INSERT OR IGNORE INTO caption_templates (
             id, workspace_id, name, caption_body, hashtags, platform, created_at, updated_at
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
         ).run(
@@ -1290,7 +1093,7 @@ export async function hydrateFromSupabase(): Promise<{
 
       for (const tc of telegramConfigs) {
         db.prepare(
-          `INSERT OR REPLACE INTO telegram_configs (
+          `INSERT OR IGNORE INTO telegram_configs (
             workspace_id, bot_token_encrypted, bot_token_masked, chat_id,
             bot_username, bot_name, chat_title, is_enabled, connection_status,
             notifications_json, last_tested_at, last_notified_at, last_error, created_at, updated_at
@@ -1316,7 +1119,7 @@ export async function hydrateFromSupabase(): Promise<{
 
       for (const tl of telegramLogs) {
         db.prepare(
-          `INSERT OR REPLACE INTO telegram_notification_logs (
+          `INSERT OR IGNORE INTO telegram_notification_logs (
             id, workspace_id, event_type, chat_id, message_preview, status,
             telegram_message_id, http_status, error_message, created_at
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -1364,11 +1167,8 @@ const PARITY_TABLES = [
   'publish_jobs',
   'api_keys',
   'webhook_endpoints',
-  'webhook_deliveries',
   'caption_templates',
   'app_settings',
-  'telegram_configs',
-  'telegram_notification_logs',
 ] as const;
 
 export async function checkSupabaseSyncParity(workspaceId: string): Promise<SyncParityReport> {
@@ -1439,317 +1239,4 @@ export async function checkSupabaseSyncParity(workspaceId: string): Promise<Sync
       ? `Seluruh ${tables.length} tabel inti sinkron antara SQLite lokal dan Supabase PostgreSQL.`
       : `${mismatchCount} tabel memiliki perbedaan jumlah baris antara lokal dan Supabase. Klik Sinkronkan ke Supabase.`,
   };
-}
-
-/**
- * Caches an already-verified Supabase Super Admin profile & active workspace into the
- * local SQLite mirror. Strictly local cache — NEVER creates or modifies Supabase records.
- */
-export function cacheVerifiedSuperAdminLocally(
-  workspace: {
-    id: string;
-    name: string;
-    slug: string;
-    owner_id: string;
-    is_primary: boolean;
-    archived_at: string | null;
-    created_at: string;
-    updated_at: string;
-  },
-  profile: {
-    id: string;
-    workspace_id: string;
-    full_name: string;
-    email: string;
-    role: string;
-    is_super_admin: boolean;
-    archived_at: string | null;
-    created_at: string;
-    updated_at: string;
-  }
-): void {
-  const now = new Date().toISOString();
-  db.exec('PRAGMA foreign_keys = OFF;');
-  try {
-    db.prepare(
-      `INSERT OR REPLACE INTO workspaces (id, name, slug, owner_id, is_primary, archived_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      workspace.id,
-      workspace.name || 'ClipMedia Studio',
-      workspace.slug || `ws-${workspace.id.slice(0, 8)}`,
-      workspace.owner_id || profile.id,
-      workspace.is_primary ? 1 : 0,
-      workspace.archived_at ?? null,
-      workspace.created_at || now,
-      workspace.updated_at || now
-    );
-
-    db.prepare(
-      `INSERT OR REPLACE INTO profiles (id, workspace_id, full_name, email, password_hash, role, is_super_admin, archived_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, ?)`
-    ).run(
-      profile.id,
-      profile.workspace_id,
-      profile.full_name || profile.email || 'Super Admin',
-      profile.email,
-      profile.role || 'super_admin',
-      profile.is_super_admin || profile.role === 'super_admin' ? 1 : 0,
-      profile.archived_at ?? null,
-      profile.created_at || now,
-      profile.updated_at || now
-    );
-  } finally {
-    db.exec('PRAGMA foreign_keys = ON;');
-  }
-}
-
-/**
- * Lightweight, strictly read-only pull of workspaces, profiles, and app_settings from Supabase
- * into the local SQLite mirror. Called ONLY after session/token verification — NEVER before
- * authentication and NEVER creates users, profiles, or workspaces.
- */
-export async function syncProfilesAndWorkspacesFromSupabase(): Promise<{
-  checked: boolean;
-  ok: boolean;
-  error?: string;
-  profileCount: number;
-  workspaceCount: number;
-}> {
-  const admin = createSupabaseAdminClient();
-  if (!admin) {
-    return {
-      checked: false,
-      ok: false,
-      error: 'SUPABASE_SERVICE_ROLE_KEY tidak tersedia atau format tidak valid.',
-      profileCount: 0,
-      workspaceCount: 0,
-    };
-  }
-  try {
-    const [wsRes, profRes, setRes] = await Promise.all([
-      admin.from('workspaces').select('*'),
-      admin.from('profiles').select('*'),
-      admin.from('app_settings').select('*'),
-    ]);
-    if (wsRes.error || profRes.error) {
-      const msg = sanitizeSupabaseErrorMessage(
-        wsRes.error?.message || profRes.error?.message || 'Gagal membaca tabel Supabase.'
-      );
-      return { checked: true, ok: false, error: msg, profileCount: 0, workspaceCount: 0 };
-    }
-    const workspaces = (wsRes.data || []) as Record<string, unknown>[];
-    const profiles = (profRes.data || []) as Record<string, unknown>[];
-    const appSettings = (setRes.data || []) as Record<string, unknown>[];
-    const fallbackTs = new Date().toISOString();
-
-    db.exec('PRAGMA foreign_keys = OFF;');
-    try {
-      for (const w of workspaces) {
-        db.prepare(
-          `INSERT OR REPLACE INTO workspaces (id, name, slug, owner_id, is_primary, archived_at, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-        ).run(
-          String(w.id),
-          String(w.name || 'ClipMedia Studio'),
-          String(w.slug || `ws-${String(w.id).slice(0, 8)}`),
-          String(w.owner_id || ''),
-          w.is_primary ? 1 : 0,
-          (w.archived_at as string) ?? null,
-          String(w.created_at || fallbackTs),
-          String(w.updated_at || fallbackTs)
-        );
-      }
-
-      for (const p of profiles) {
-        db.prepare(
-          `INSERT OR REPLACE INTO profiles (id, workspace_id, full_name, email, password_hash, role, is_super_admin, archived_at, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        ).run(
-          String(p.id),
-          String(p.workspace_id || ''),
-          String(p.full_name || p.email || 'Super Admin'),
-          String(p.email || ''),
-          String(p.password_hash || ''),
-          String(p.role || 'admin'),
-          p.is_super_admin || p.role === 'super_admin' ? 1 : 0,
-          (p.archived_at as string) ?? null,
-          String(p.created_at || fallbackTs),
-          String(p.updated_at || fallbackTs)
-        );
-      }
-
-      for (const s of appSettings) {
-        db.prepare(
-          `INSERT OR REPLACE INTO app_settings (
-            workspace_id, app_name, production_url, timezone, default_publish_interval_minutes,
-            default_account_group_id, default_max_retries, retry_backoff_seconds,
-            default_retention_hours, failed_retention_hours, auto_cleanup_enabled,
-            theme_mode, public_registration_enabled, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        ).run(
-          String(s.workspace_id),
-          String(s.app_name || 'ClipMedia'),
-          (s.production_url as string) ?? null,
-          String(s.timezone || 'Asia/Jakarta'),
-          Number(s.default_publish_interval_minutes ?? 30),
-          (s.default_account_group_id as string) ?? null,
-          Number(s.default_max_retries ?? 3),
-          Number(s.retry_backoff_seconds ?? 60),
-          Number(s.default_retention_hours ?? 168),
-          Number(s.failed_retention_hours ?? 168),
-          s.auto_cleanup_enabled === false ? 0 : 1,
-          String(s.theme_mode || 'dark'),
-          0,
-          String(s.updated_at || fallbackTs)
-        );
-      }
-    } finally {
-      db.exec('PRAGMA foreign_keys = ON;');
-    }
-
-    return {
-      checked: true,
-      ok: true,
-      profileCount: profiles.length,
-      workspaceCount: workspaces.length,
-    };
-  } catch (err) {
-    return {
-      checked: true,
-      ok: false,
-      error: sanitizeSupabaseErrorMessage(
-        err instanceof Error ? err.message : 'Gagal menyinkronkan profil dari Supabase.'
-      ),
-      profileCount: 0,
-      workspaceCount: 0,
-    };
-  }
-}
-
-/**
- * Hydrates a single API key (and full workspace state if needed) from Supabase on cache miss
- * so Muse REST API requests work immediately across Vercel serverless instances.
- */
-export async function hydrateApiKeyFromSupabase(keyHash: string): Promise<boolean> {
-  const result = await verifyApiKeyFromSupabase(keyHash);
-  return result.checked && result.found;
-}
-
-/**
- * Verifies an API key's authoritative state directly against Supabase (when configured)
- * so revoked or permanently deleted keys are immediately rejected even across warm
- * serverless instances or cached local SQLite mirrors.
- */
-export async function verifyApiKeyFromSupabase(keyHash: string): Promise<{
-  checked: boolean;
-  found: boolean;
-}> {
-  const admin = createSupabaseAdminClient();
-  if (!admin) {
-    return { checked: false, found: false };
-  }
-  try {
-    const { data, error } = await admin
-      .from('api_keys')
-      .select('*')
-      .eq('key_hash', keyHash)
-      .maybeSingle();
-
-    if (error) {
-      // Do not silently delete local state on transient network/DB errors
-      return { checked: false, found: false };
-    }
-
-    if (!data) {
-      // Key does not exist in Supabase (e.g. permanently deleted) -> evict stale local cache immediately
-      db.prepare(`DELETE FROM api_keys WHERE key_hash = ?`).run(keyHash);
-      return { checked: true, found: false };
-    }
-
-    const ak = data as Record<string, unknown>;
-    const wsExists = db.prepare(`SELECT id FROM workspaces WHERE id = ?`).get(ak.workspace_id as string);
-    if (!wsExists) {
-      await hydrateFromSupabase();
-    }
-
-    db.exec('PRAGMA foreign_keys = OFF;');
-    try {
-      db.prepare(
-        `INSERT OR REPLACE INTO api_keys (
-          id, workspace_id, name, key_prefix, key_hash, permissions_json,
-          allowed_group_ids_json, rate_limit_per_min, expires_at, last_used_at, revoked_at, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      ).run(
-        ak.id as string,
-        ak.workspace_id as string,
-        ak.name as string,
-        ak.key_prefix as string,
-        ak.key_hash as string,
-        JSON.stringify(ak.permissions || []),
-        JSON.stringify(ak.allowed_group_ids || []),
-        Number(ak.rate_limit_per_min ?? 60),
-        (ak.expires_at as string) ?? null,
-        (ak.last_used_at as string) ?? null,
-        (ak.revoked_at as string) ?? null,
-        ak.created_at as string
-      );
-    } finally {
-      db.exec('PRAGMA foreign_keys = ON;');
-    }
-    return { checked: true, found: true };
-  } catch {
-    return { checked: false, found: false };
-  }
-}
-
-export async function touchApiKeyLastUsedInSupabase(keyId: string, timestampIso: string): Promise<void> {
-  const admin = createSupabaseAdminClient();
-  if (!admin) return;
-  try {
-    await admin.from('api_keys').update({ last_used_at: timestampIso }).eq('id', keyId);
-  } catch {
-    // Non-blocking usage timestamp mirror
-  }
-}
-
-export async function recordApiActivityLogInSupabase(entry: {
-  id: string;
-  workspace_id: string;
-  api_key_id: string | null;
-  api_key_name: string | null;
-  api_key_prefix: string | null;
-  method: string;
-  path: string;
-  status_code: number;
-  ip_address: string | null;
-  duration_ms: number;
-  error_message: string | null;
-  created_at: string;
-}): Promise<void> {
-  const admin = createSupabaseAdminClient();
-  if (!admin) return;
-  try {
-    const { error } = await admin.from('api_activity_logs').insert(entry);
-    if (
-      error &&
-      ((error as { code?: string }).code === 'PGRST204' ||
-        /api_key_name|api_key_prefix/i.test(error.message || ''))
-    ) {
-      await admin.from('api_activity_logs').insert({
-        id: entry.id,
-        workspace_id: entry.workspace_id,
-        api_key_id: entry.api_key_id,
-        method: entry.method,
-        path: entry.path,
-        status_code: entry.status_code,
-        ip_address: entry.ip_address,
-        duration_ms: entry.duration_ms,
-        error_message: entry.error_message,
-        created_at: entry.created_at,
-      });
-    }
-  } catch {
-    // Non-blocking audit mirror
-  }
 }

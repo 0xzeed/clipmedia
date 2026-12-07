@@ -299,8 +299,6 @@ export function initDatabase(): void {
       id TEXT PRIMARY KEY,
       workspace_id TEXT NOT NULL,
       api_key_id TEXT,
-      api_key_name TEXT,
-      api_key_prefix TEXT,
       method TEXT NOT NULL,
       path TEXT NOT NULL,
       status_code INTEGER NOT NULL,
@@ -417,30 +415,6 @@ export function initDatabase(): void {
   }
   if (!postsCols.some((col) => col.name === 'instructions_json')) {
     db.exec(`ALTER TABLE posts ADD COLUMN instructions_json TEXT NOT NULL DEFAULT '{}';`);
-  }
-
-  const profileCols = db.prepare(`PRAGMA table_info(profiles)`).all() as Array<{ name: string }>;
-  if (!profileCols.some((col) => col.name === 'is_super_admin')) {
-    db.exec(`ALTER TABLE profiles ADD COLUMN is_super_admin INTEGER NOT NULL DEFAULT 0;`);
-  }
-  if (!profileCols.some((col) => col.name === 'archived_at')) {
-    db.exec(`ALTER TABLE profiles ADD COLUMN archived_at TEXT;`);
-  }
-
-  const workspaceCols = db.prepare(`PRAGMA table_info(workspaces)`).all() as Array<{ name: string }>;
-  if (!workspaceCols.some((col) => col.name === 'is_primary')) {
-    db.exec(`ALTER TABLE workspaces ADD COLUMN is_primary INTEGER NOT NULL DEFAULT 0;`);
-  }
-  if (!workspaceCols.some((col) => col.name === 'archived_at')) {
-    db.exec(`ALTER TABLE workspaces ADD COLUMN archived_at TEXT;`);
-  }
-
-  const activityLogCols = db.prepare(`PRAGMA table_info(api_activity_logs)`).all() as Array<{ name: string }>;
-  if (!activityLogCols.some((col) => col.name === 'api_key_name')) {
-    db.exec(`ALTER TABLE api_activity_logs ADD COLUMN api_key_name TEXT;`);
-  }
-  if (!activityLogCols.some((col) => col.name === 'api_key_prefix')) {
-    db.exec(`ALTER TABLE api_activity_logs ADD COLUMN api_key_prefix TEXT;`);
   }
 }
 

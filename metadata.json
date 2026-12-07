@@ -1,8 +1,6 @@
 {
-  "name": "Remix ClipFlow",
+  "name": "ClipFlow",
   "description": "Platform distribusi dan penjadwalan video otomatis multi-platform untuk YouTube Shorts, TikTok, Instagram Reels, dan Facebook Reels.",
   "requestFramePermissions": [],
-  "majorCapabilities": [
-    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
-  ]
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

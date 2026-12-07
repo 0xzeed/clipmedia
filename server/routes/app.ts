@@ -7,17 +7,12 @@ import { z } from 'zod';
 import { db, ensureDefaultIntegrationRows, getTrustedProductionUrl, IS_SERVERLESS, newId, nowIso, PLATFORMS } from '../db.ts';
 import type { PlatformType } from '../db.ts';
 import {
-  buildAuthCookieHeader,
-  decryptSecret,
   encryptSecret,
+  hashPassword,
   maskSecret,
-  parseCookies,
-  SB_REFRESH_COOKIE_NAME,
-  SESSION_COOKIE_NAME,
-  SESSION_TTL_SECONDS,
   sha256Hex,
   signSessionToken,
-  timingSafeStringMatch,
+  verifyPassword,
   verifySessionToken,
 } from '../crypto.ts';
 import type { SessionPayload } from '../crypto.ts';
@@ -39,22 +34,9 @@ import {
 } from '../storage.ts';
 import {
   createSupabaseAnonClient,
-  fetchAuthenticatedSuperAdminFromSupabase,
-  getSupabaseProjectInfo,
-  getSupabasePublicConfig,
   sanitizeSupabaseErrorMessage,
   testSupabaseConnection,
 } from '../supabase.ts';
-import {
-  ALLOWED_API_KEY_SCOPES,
-  bulkDeleteInactiveWorkspaceApiKeys,
-  createWorkspaceApiKey,
-  deleteInactiveWorkspaceApiKey,
-  listWorkspaceApiKeys,
-  revokeWorkspaceApiKey,
-  sanitizeApiKeyError,
-} from '../apiKeys.ts';
-import type { ApiKeyFilterStatus } from '../apiKeys.ts';
 import {
   createOAuthAuthorizationUrl,
   exchangeOAuthCallback,
@@ -62,24 +44,14 @@ import {
   testIntegrationConnection,
 } from '../oauth.ts';
 import { cleanupExpiredMedia, deleteMediaAssetSafely, processPendingQueue } from '../queue.ts';
+import { deliverSingleWebhook, dispatchWebhookEvent } from '../webhooks.ts';
+import { validateExternalUrl } from '../ssrf.ts';
 import {
-  createWebhookEndpoint,
-  deleteWebhookEndpoint,
-  dispatchWebhookEvent,
-  listWebhooks,
-  retryWebhookDelivery,
-  testWebhookEndpoint,
-  updateWebhookEndpoint,
-} from '../webhooks.ts';
-import {
-  cacheVerifiedSuperAdminLocally,
   checkSupabaseSyncParity,
-  deleteRemoteRecordStrict,
+  deleteRemoteRecord,
   flushPendingSync,
-  hydrateFromSupabase,
-  SupabasePersistenceError,
-  syncAfterWriteStrict,
-  syncProfilesAndWorkspacesFromSupabase,
+  registerAdminInSupabaseAuth,
+  scheduleBackgroundSync,
   syncWorkspaceToSupabase,
 } from '../sync.ts';
 import {
@@ -96,19 +68,6 @@ interface AuthedRequest extends Request {
   session?: SessionPayload;
 }
 
-interface ProfileRecord {
-  id: string;
-  workspace_id: string;
-  full_name: string;
-  email: string;
-  password_hash: string;
-  role: string;
-  is_super_admin: number;
-  archived_at: string | null;
-  created_at: string;
-  updated_at: string;
-}
-
 function safeInlineJson(value: unknown): string {
   return JSON.stringify(value)
     .replace(/</g, '\\u003c')
@@ -118,544 +77,32 @@ function safeInlineJson(value: unknown): string {
     .replace(/\u2029/g, '\\u2029');
 }
 
-function sendRouteError(res: Response, err: unknown, fallbackMessage: string): void {
-  if (err instanceof SupabasePersistenceError) {
-    res.status(err.httpStatus).json({
-      error: err.message,
-      errorCode: err.errorCode,
-      errorCategory: err.errorCategory,
-      errorSource: 'supabase',
-    });
+function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
+  const authHeader = req.headers.authorization || '';
+  if (!authHeader.startsWith('Bearer ')) {
+    res.status(401).json({ error: 'Sesi login diperlukan.' });
     return;
   }
-  res.status(500).json({
-    error: err instanceof Error ? sanitizeSupabaseErrorMessage(err.message, fallbackMessage) : fallbackMessage,
-    errorCode: 'INTERNAL_SERVER_ERROR',
-    errorCategory: 'database',
-    errorSource: 'backend',
-  });
-}
-
-function isHttpsRequest(req: Request): boolean {
-  if (IS_SERVERLESS) return true;
-  const proto = (req.headers['x-forwarded-proto'] as string | undefined)?.split(',')[0]?.trim().toLowerCase();
-  return req.secure || proto === 'https';
-}
-
-function setSessionCookies(
-  req: Request,
-  res: Response,
-  sessionToken: string,
-  supabaseRefreshToken?: string | null
-): void {
-  const isHttps = isHttpsRequest(req);
-  const cookies: string[] = [
-    buildAuthCookieHeader(SESSION_COOKIE_NAME, sessionToken, {
-      maxAgeSeconds: SESSION_TTL_SECONDS,
-      isHttps,
-    }),
-  ];
-  if (supabaseRefreshToken) {
-    try {
-      const encryptedRefresh = encryptSecret(supabaseRefreshToken);
-      cookies.push(
-        buildAuthCookieHeader(SB_REFRESH_COOKIE_NAME, encryptedRefresh, {
-          maxAgeSeconds: 60 * 60 * 24 * 30, // 30 days
-          isHttps,
-        })
-      );
-    } catch {
-      // Non-blocking if encryption fails
-    }
-  }
-  res.setHeader('Set-Cookie', cookies);
-}
-
-function clearSessionCookies(req: Request, res: Response): void {
-  const isHttps = isHttpsRequest(req);
-  res.setHeader('Set-Cookie', [
-    buildAuthCookieHeader(SESSION_COOKIE_NAME, '', { maxAgeSeconds: 0, isHttps }),
-    buildAuthCookieHeader(SB_REFRESH_COOKIE_NAME, '', { maxAgeSeconds: 0, isHttps }),
-  ]);
-}
-
-function verifyCsrfForCookieMutation(req: Request): boolean {
-  const method = req.method.toUpperCase();
-  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return true;
-  if (req.headers['x-requested-with'] === 'ClipMedia') return true;
-  const origin = req.headers.origin;
-  if (!origin) return false;
-  try {
-    const originHost = new URL(origin).host.toLowerCase();
-    const expectedHost = (
-      (req.headers['x-forwarded-host'] as string | undefined)?.split(',')[0]?.trim() ||
-      req.get('host') ||
-      ''
-    ).toLowerCase();
-    return Boolean(expectedHost && originHost === expectedHost);
-  } catch {
-    return false;
-  }
-}
-
-function getCanonicalSuperAdmin(): ProfileRecord | null {
-  const explicitSuper = db
-    .prepare(
-      `SELECT p.id, p.workspace_id, p.full_name, p.email, p.password_hash, p.role, p.is_super_admin, p.archived_at, p.created_at, p.updated_at
-       FROM profiles p
-       INNER JOIN workspaces w ON w.id = p.workspace_id
-       WHERE p.archived_at IS NULL
-         AND w.archived_at IS NULL
-         AND (p.role = 'super_admin' OR p.is_super_admin = 1)
-       ORDER BY w.is_primary DESC, p.created_at ASC
-       LIMIT 1`
-    )
-    .get() as ProfileRecord | undefined;
-  return explicitSuper ?? null;
-}
-
-function isAuthorizedSuperAdminProfile(profile: ProfileRecord | null | undefined): profile is ProfileRecord {
-  if (!profile) return false;
-  if (profile.archived_at) return false;
-  if (profile.role !== 'super_admin' && !profile.is_super_admin) return false;
-  if (!profile.workspace_id) return false;
-
-  const activeWorkspace = db
-    .prepare(`SELECT id FROM workspaces WHERE id = ? AND archived_at IS NULL AND is_primary = 1 LIMIT 1`)
-    .get(profile.workspace_id) as { id: string } | undefined;
-  return Boolean(activeWorkspace);
-}
-
-interface VerifiedSupabaseTokenEntry {
-  userId: string;
-  workspaceId: string;
-  email: string;
-  expiresAtMs: number;
-}
-
-const VERIFIED_SB_TOKEN_TTL_MS = 60_000;
-const verifiedSupabaseTokenCache = new Map<string, VerifiedSupabaseTokenEntry>();
-
-function decodeJwtExpMs(jwt: string): number | null {
-  try {
-    const parts = jwt.split('.');
-    if (parts.length !== 3) return null;
-    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as { exp?: unknown };
-    return typeof payload.exp === 'number' && Number.isFinite(payload.exp) ? payload.exp * 1000 : null;
-  } catch {
-    return null;
-  }
-}
-
-function getCachedSupabaseToken(token: string): VerifiedSupabaseTokenEntry | null {
-  const key = sha256Hex(token);
-  const entry = verifiedSupabaseTokenCache.get(key);
-  if (!entry) return null;
-  if (Date.now() >= entry.expiresAtMs) {
-    verifiedSupabaseTokenCache.delete(key);
-    return null;
-  }
-  return entry;
-}
-
-function setCachedSupabaseToken(token: string, entry: Omit<VerifiedSupabaseTokenEntry, 'expiresAtMs'>): void {
-  const jwtExpMs = decodeJwtExpMs(token);
-  const now = Date.now();
-  const maxAllowedExp = now + VERIFIED_SB_TOKEN_TTL_MS;
-  const expiresAtMs = jwtExpMs ? Math.min(jwtExpMs, maxAllowedExp) : maxAllowedExp;
-  if (expiresAtMs <= now) return;
-  if (verifiedSupabaseTokenCache.size >= 16) {
-    const firstKey = verifiedSupabaseTokenCache.keys().next().value;
-    if (firstKey) verifiedSupabaseTokenCache.delete(firstKey);
-  }
-  verifiedSupabaseTokenCache.set(sha256Hex(token), { ...entry, expiresAtMs });
-}
-
-function evictCachedSupabaseToken(token: string | undefined | null): void {
-  if (!token) return;
-  verifiedSupabaseTokenCache.delete(sha256Hex(token));
-}
-
-function getActiveSuperAdminCount(): number {
-  const row = db
-    .prepare(
-      `SELECT COUNT(*) AS cnt
-       FROM profiles p
-       INNER JOIN workspaces w ON w.id = p.workspace_id
-       WHERE p.archived_at IS NULL
-         AND w.archived_at IS NULL
-         AND (p.role = 'super_admin' OR p.is_super_admin = 1)`
-    )
-    .get() as { cnt: number };
-  return row.cnt;
-}
-
-function toPublicProfile(p: ProfileRecord) {
-  return {
-    id: p.id,
-    workspace_id: p.workspace_id,
-    full_name: p.full_name,
-    email: p.email,
-    role: 'super_admin',
-    created_at: p.created_at,
-  };
-}
-
-function ensureAppSettingsRow(workspaceId: string): Record<string, unknown> {
-  let settings = db
-    .prepare(`SELECT * FROM app_settings WHERE workspace_id = ?`)
-    .get(workspaceId) as Record<string, unknown> | undefined;
-  if (!settings) {
-    const ts = nowIso();
-    db.prepare(
-      `INSERT OR IGNORE INTO app_settings (workspace_id, app_name, timezone, public_registration_enabled, updated_at)
-       VALUES (?, 'ClipMedia', 'Asia/Jakarta', 0, ?)`
-    ).run(workspaceId, ts);
-    settings = db
-      .prepare(`SELECT * FROM app_settings WHERE workspace_id = ?`)
-      .get(workspaceId) as Record<string, unknown> | undefined;
-  }
-  return (
-    settings || {
-      workspace_id: workspaceId,
-      app_name: 'ClipMedia',
-      production_url: null,
-      timezone: 'Asia/Jakarta',
-      default_publish_interval_minutes: 30,
-      default_account_group_id: null,
-      default_max_retries: 3,
-      retry_backoff_seconds: 60,
-      default_retention_hours: 168,
-      failed_retention_hours: 168,
-      auto_cleanup_enabled: 1,
-      theme_mode: 'dark',
-      public_registration_enabled: 0,
-      updated_at: nowIso(),
-    }
-  );
-}
-
-function extractUserTokenFromRequest(req: Request): string {
-  const customHeader = req.headers['x-clipmedia-auth'];
-  if (typeof customHeader === 'string' && customHeader.trim()) {
-    const val = customHeader.trim();
-    return val.startsWith('Bearer ') ? val.slice(7).trim() : val;
-  }
-  const authHeader = req.headers.authorization || '';
-  if (authHeader.startsWith('Bearer ')) {
-    return authHeader.slice(7).trim();
-  }
-  return '';
-}
-
-async function resolveSessionFromRequest(
-  req: Request,
-  res: Response
-): Promise<{
-  session: SessionPayload | null;
-  profile: ProfileRecord | null;
-  refreshedToken: string | null;
-  usedCookie: boolean;
-  errorStatus?: number;
-  errorMessage?: string;
-  errorCode?: string;
-  errorCategory?: string;
-  errorSource?: 'supabase' | 'backend';
-}> {
-  const bearerToken = extractUserTokenFromRequest(req);
-  const cookies = parseCookies(req.headers.cookie);
-  const cookieToken = cookies[SESSION_COOKIE_NAME] || '';
-  const hasAnyAuthCookie = Boolean(cookieToken || cookies[SB_REFRESH_COOKIE_NAME]);
-
-  const rawToken = bearerToken || cookieToken;
-  const usedCookie = !bearerToken && Boolean(cookieToken);
-
-  // Fast path: unauthenticated caller with neither session token nor Supabase refresh cookie.
-  // NEVER query protected profiles or workspaces before authentication.
-  if (!rawToken && !cookies[SB_REFRESH_COOKIE_NAME]) {
-    return {
-      session: null,
-      profile: null,
-      refreshedToken: null,
-      usedCookie: false,
-      errorStatus: 401,
-      errorMessage: 'Sesi login Super Admin diperlukan.',
-      errorCode: 'AUTH_REQUIRED',
-      errorCategory: 'auth',
-      errorSource: 'backend',
-    };
-  }
-
-  let session = rawToken ? verifySessionToken(rawToken) : null;
-  let refreshedToken: string | null = null;
-
-  // Support direct Supabase user access token (3-part JWT) in Authorization: Bearer
-  if (!session && bearerToken && bearerToken.split('.').length === 3 && !bearerToken.startsWith('sb_')) {
-    const cached = getCachedSupabaseToken(bearerToken);
-    if (cached) {
-      const cachedProfile = db
-        .prepare(
-          `SELECT id, workspace_id, full_name, email, password_hash, role, is_super_admin, archived_at, created_at, updated_at
-           FROM profiles WHERE id = ? LIMIT 1`
-        )
-        .get(cached.userId) as ProfileRecord | undefined;
-      if (cachedProfile && isAuthorizedSuperAdminProfile(cachedProfile)) {
-        const expSec = Math.floor(cached.expiresAtMs / 1000);
-        return {
-          session: {
-            userId: cachedProfile.id,
-            workspaceId: cachedProfile.workspace_id,
-            email: cachedProfile.email,
-            role: 'super_admin',
-            authProvider: 'supabase',
-            exp: expSec,
-          },
-          profile: cachedProfile,
-          refreshedToken: null,
-          usedCookie: false,
-        };
-      }
-      evictCachedSupabaseToken(bearerToken);
-    }
-
-    const verified = await fetchAuthenticatedSuperAdminFromSupabase(bearerToken, '');
-    if (verified.ok) {
-      cacheVerifiedSuperAdminLocally(verified.workspace, verified.profile);
-      const localIntegrations = db
-        .prepare(`SELECT COUNT(*) AS cnt FROM integration_configs WHERE workspace_id = ?`)
-        .get(verified.profile.workspace_id) as { cnt: number };
-      if (localIntegrations.cnt === 0) {
-        await hydrateFromSupabase().catch(() => undefined);
-      }
-      ensureAppSettingsRow(verified.profile.workspace_id);
-
-      const profileRecord = db
-        .prepare(
-          `SELECT id, workspace_id, full_name, email, password_hash, role, is_super_admin, archived_at, created_at, updated_at
-           FROM profiles WHERE id = ? LIMIT 1`
-        )
-        .get(verified.profile.id) as ProfileRecord | undefined;
-
-      if (profileRecord) {
-        setCachedSupabaseToken(bearerToken, {
-          userId: profileRecord.id,
-          workspaceId: profileRecord.workspace_id,
-          email: profileRecord.email,
-        });
-        const expSec = Math.floor((decodeJwtExpMs(bearerToken) || Date.now() + VERIFIED_SB_TOKEN_TTL_MS) / 1000);
-        return {
-          session: {
-            userId: profileRecord.id,
-            workspaceId: profileRecord.workspace_id,
-            email: profileRecord.email,
-            role: 'super_admin',
-            authProvider: 'supabase',
-            exp: expSec,
-          },
-          profile: profileRecord,
-          refreshedToken: null,
-          usedCookie: false,
-        };
-      }
-    } else {
-      return {
-        session: null,
-        profile: null,
-        refreshedToken: null,
-        usedCookie: false,
-        errorStatus: verified.httpStatus,
-        errorMessage: verified.error,
-        errorCode: verified.errorCode,
-        errorCategory: verified.errorCategory,
-        errorSource: 'supabase',
-      };
-    }
-  }
-
-  // Attempt seamless Supabase Auth refresh using encrypted HttpOnly refresh cookie if session cookie expired
-  if (!session && cookies[SB_REFRESH_COOKIE_NAME]) {
-    const supabaseAnon = createSupabaseAnonClient();
-    if (supabaseAnon) {
-      try {
-        const refreshToken = decryptSecret(cookies[SB_REFRESH_COOKIE_NAME]);
-        const { data, error } = await supabaseAnon.auth.refreshSession({ refresh_token: refreshToken });
-        if (!error && data.user && data.session) {
-          const verified = await fetchAuthenticatedSuperAdminFromSupabase(
-            data.session.access_token,
-            data.user.id
-          );
-          if (verified.ok) {
-            cacheVerifiedSuperAdminLocally(verified.workspace, verified.profile);
-            const localIntegrations = db
-              .prepare(`SELECT COUNT(*) AS cnt FROM integration_configs WHERE workspace_id = ?`)
-              .get(verified.profile.workspace_id) as { cnt: number };
-            if (localIntegrations.cnt === 0) {
-              await hydrateFromSupabase().catch(() => undefined);
-            }
-            ensureAppSettingsRow(verified.profile.workspace_id);
-
-            const profileRecord = db
-              .prepare(
-                `SELECT id, workspace_id, full_name, email, password_hash, role, is_super_admin, archived_at, created_at, updated_at
-                 FROM profiles WHERE id = ? LIMIT 1`
-              )
-              .get(verified.profile.id) as ProfileRecord | undefined;
-
-            if (profileRecord) {
-              const newToken = signSessionToken({
-                userId: profileRecord.id,
-                workspaceId: profileRecord.workspace_id,
-                email: profileRecord.email,
-                role: 'super_admin',
-                authProvider: 'supabase',
-              });
-              setSessionCookies(req, res, newToken, data.session.refresh_token);
-              session = verifySessionToken(newToken);
-              refreshedToken = newToken;
-              return { session, profile: profileRecord, refreshedToken, usedCookie: true };
-            }
-          }
-        }
-      } catch {
-        // Invalid or stale refresh token; clear cookies below so stale session never interferes
-      }
-    }
-  }
-
+  const token = authHeader.slice(7).trim();
+  const session = verifySessionToken(token);
   if (!session) {
-    if (hasAnyAuthCookie) {
-      clearSessionCookies(req, res);
-    }
-    return {
-      session: null,
-      profile: null,
-      refreshedToken: null,
-      usedCookie,
-      errorStatus: 401,
-      errorMessage: rawToken ? 'Sesi telah kedaluwarsa atau tidak valid. Silakan masuk kembali.' : 'Sesi login Super Admin diperlukan.',
-      errorCode: rawToken ? 'SESSION_EXPIRED' : 'AUTH_REQUIRED',
-      errorCategory: 'auth',
-      errorSource: 'backend',
-    };
+    res.status(401).json({ error: 'Sesi telah kedaluwarsa atau tidak valid.' });
+    return;
   }
-
-  let profile = db
-    .prepare(
-      `SELECT id, workspace_id, full_name, email, password_hash, role, is_super_admin, archived_at, created_at, updated_at
-       FROM profiles WHERE id = ?`
-    )
-    .get(session.userId) as ProfileRecord | undefined;
-
-  // On cold/multi-instance Vercel containers, refresh authoritative profiles & workspaces from Supabase
-  // ONLY because the caller already holds a cryptographically verified session token.
-  if (!profile || profile.workspace_id !== session.workspaceId) {
-    await syncProfilesAndWorkspacesFromSupabase();
-    profile = db
-      .prepare(
-        `SELECT id, workspace_id, full_name, email, password_hash, role, is_super_admin, archived_at, created_at, updated_at
-         FROM profiles WHERE id = ?`
-      )
-      .get(session.userId) as ProfileRecord | undefined;
+  const existingProfile = db
+    .prepare(`SELECT id, workspace_id FROM profiles WHERE id = ?`)
+    .get(session.userId) as { id: string; workspace_id: string } | undefined;
+  if (!existingProfile || existingProfile.workspace_id !== session.workspaceId) {
+    res.status(401).json({ error: 'Profil sesi tidak ditemukan atau telah diperbarui.' });
+    return;
   }
-
-  if (!profile) {
-    if (hasAnyAuthCookie) {
-      clearSessionCookies(req, res);
-    }
-    return {
-      session: null,
-      profile: null,
-      refreshedToken: null,
-      usedCookie,
-      errorStatus: 401,
-      errorMessage: 'Sesi Super Admin tidak ditemukan. Silakan masuk kembali.',
-      errorCode: 'SESSION_PROFILE_MISSING',
-      errorCategory: 'auth',
-      errorSource: 'backend',
-    };
-  }
-
-  if (!isAuthorizedSuperAdminProfile(profile)) {
-    if (hasAnyAuthCookie) {
-      clearSessionCookies(req, res);
-    }
-    return {
-      session: null,
-      profile: null,
-      refreshedToken: null,
-      usedCookie,
-      errorStatus: 403,
-      errorMessage: 'Akses ditolak. Dasbor ClipMedia hanya dapat diakses oleh Super Admin aktif.',
-      errorCode: 'NOT_SUPER_ADMIN',
-      errorCategory: 'unauthorized_role',
-      errorSource: 'backend',
-    };
-  }
-
-  // Ensure workspace operational data is hydrated on cold serverless instances after session verification
-  const localIntegrations = db
-    .prepare(`SELECT COUNT(*) AS cnt FROM integration_configs WHERE workspace_id = ?`)
-    .get(profile.workspace_id) as { cnt: number };
-  if (localIntegrations.cnt === 0 && getInfraStatus().supabaseConfigured) {
-    await hydrateFromSupabase().catch(() => undefined);
-  }
-
-  // Smoothly reconcile workspace_id/userId if updated via SQL without breaking active Super Admin session
-  if (session.workspaceId !== profile.workspace_id || session.userId !== profile.id) {
-    const reconciledToken = signSessionToken({
-      userId: profile.id,
-      workspaceId: profile.workspace_id,
-      email: profile.email,
-      role: 'super_admin',
-      authProvider: session.authProvider || 'supabase',
-    });
-    setSessionCookies(req, res, reconciledToken);
-    session = verifySessionToken(reconciledToken)!;
-    refreshedToken = reconciledToken;
-  }
-
-  // Always provide a valid session token so frontend requests keep their in-memory Bearer token in sync
-  if (!refreshedToken && cookieToken && !bearerToken) {
-    refreshedToken = cookieToken;
-  }
-
-  return { session, profile, refreshedToken, usedCookie };
+  req.session = session;
+  next();
 }
 
-async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): Promise<void> {
-  try {
-    const resolved = await resolveSessionFromRequest(req, res);
-    if (!resolved.session || !resolved.profile) {
-      res.status(resolved.errorStatus || 401).json({
-        error: resolved.errorMessage || 'Sesi login Super Admin diperlukan.',
-        errorCode: resolved.errorCode || 'AUTH_REQUIRED',
-        errorCategory: resolved.errorCategory || 'auth',
-        errorSource: resolved.errorSource || 'backend',
-        endpoint: req.originalUrl,
-      });
-      return;
-    }
-    if (resolved.usedCookie && !verifyCsrfForCookieMutation(req)) {
-      res.status(403).json({
-        error: 'Validasi keamanan permintaan gagal (header CSRF/Origin tidak cocok).',
-        errorCode: 'CSRF_VALIDATION_FAILED',
-        errorCategory: 'auth',
-        errorSource: 'backend',
-        endpoint: req.originalUrl,
-      });
-      return;
-    }
-    req.session = resolved.session;
-    next();
-  } catch (err) {
-    res.status(500).json({
-      error: err instanceof Error ? err.message : 'Gagal memverifikasi sesi Super Admin.',
-      errorCode: 'SESSION_VERIFY_ERROR',
-      errorCategory: 'database',
-      errorSource: 'backend',
-      endpoint: req.originalUrl,
-    });
-  }
+function getProfileCount(): number {
+  const row = db.prepare(`SELECT COUNT(*) AS cnt FROM profiles`).get() as { cnt: number };
+  return row.cnt;
 }
 
 function createSignedLocalPreviewQuery(mediaAssetId: string, ttlSeconds = 3600): string {
@@ -707,32 +154,30 @@ export function createAppRouter(): express.Router {
   const router = express.Router();
 
   // =========================================================================
-  // SINGLE-OWNER SUPER ADMIN AUTH (DIRECT SUPABASE AUTH + SERVER VERIFICATION)
+  // AUTH & BOOTSTRAP SETUP
   // =========================================================================
-  router.get('/auth/status', async (req, res) => {
+  router.get('/auth/status', (req, res) => {
+    const profileCount = getProfileCount();
     const infra = getInfraStatus();
-    const publicConfig = getSupabasePublicConfig();
+    const authHeader = req.headers.authorization || '';
+    const session = authHeader.startsWith('Bearer ')
+      ? verifySessionToken(authHeader.slice(7).trim())
+      : null;
 
-    // NEVER query protected public.profiles before authentication.
-    // resolveSessionFromRequest immediately returns unauthenticated if no Bearer token/cookie is present.
-    const resolved = await resolveSessionFromRequest(req, res);
-    const authenticated = Boolean(resolved.session && resolved.profile);
-    const publicProfile = authenticated && resolved.profile ? toPublicProfile(resolved.profile) : null;
+    let profile: unknown = null;
+    if (session) {
+      profile = db
+        .prepare(`SELECT id, workspace_id, full_name, email, role, created_at FROM profiles WHERE id = ?`)
+        .get(session.userId);
+    }
 
     const previewOrigin = getPreviewOrigin(req);
-    const productionUrl = authenticated ? getTrustedProductionUrl(resolved.session?.workspaceId) : null;
+    const productionUrl = getTrustedProductionUrl(session?.workspaceId);
 
     res.json({
-      authenticated,
-      profile: publicProfile,
-      token: authenticated ? resolved.refreshedToken : null,
-      authMode: 'supabase',
-      publicRegistrationEnabled: false,
-      supabaseUrl: publicConfig.supabaseUrl,
-      supabaseAnonKey: publicConfig.supabaseAnonKey,
-      supabaseAuthConfigured: publicConfig.authConfigured,
-      supabaseProjectHost: publicConfig.projectHost,
-      supabaseUrlError: publicConfig.urlError,
+      initialized: profileCount > 0,
+      authenticated: Boolean(session && profile),
+      profile,
       infra,
       baseUrl: previewOrigin,
       previewOrigin,
@@ -740,106 +185,194 @@ export function createAppRouter(): express.Router {
     });
   });
 
-  // Validates a Supabase user access token (X-ClipMedia-Auth or Authorization: Bearer) directly against Supabase Auth + RLS,
-  // enforces active Super Admin role & primary workspace, and returns the verified profile.
-  router.get('/auth/me', async (req, res) => {
-    const bearerToken = extractUserTokenFromRequest(req);
-    const projectInfo = getSupabaseProjectInfo();
+  const setupSchema = z.object({
+    fullName: z.string().min(2).max(100),
+    email: z.string().email().max(160),
+    password: z.string().min(8).max(128),
+    workspaceName: z.string().min(2).max(100).optional().default('ClipMedia Studio'),
+  });
 
-    if (!bearerToken) {
-      res.status(401).json({
-        error: 'Token akses Supabase diperlukan pada header X-ClipMedia-Auth atau Authorization: Bearer.',
-        errorCode: 'AUTH_REQUIRED',
-        errorCategory: 'auth',
-        errorSource: 'backend',
-        endpoint: req.originalUrl,
-        supabaseProjectHost: projectInfo.host,
+  router.post('/auth/setup', async (req, res) => {
+    if (getProfileCount() > 0) {
+      res.status(403).json({
+        error: 'Akun admin utama sudah dibuat. Pendaftaran publik dinonaktifkan.',
       });
       return;
     }
 
-    const verified = await fetchAuthenticatedSuperAdminFromSupabase(bearerToken, '');
-    if (!verified.ok) {
-      evictCachedSupabaseToken(bearerToken);
-      res.status(verified.httpStatus).json({
-        error: verified.error,
-        errorCode: verified.errorCode,
-        errorCategory: verified.errorCategory,
-        errorSource: 'supabase',
-        endpoint: req.originalUrl,
-        supabaseProjectHost: verified.projectHost,
-      });
+    const parsed = setupSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Data pengaturan awal tidak valid.', details: parsed.error.flatten() });
       return;
     }
 
-    cacheVerifiedSuperAdminLocally(verified.workspace, verified.profile);
+    const { fullName, email, password, workspaceName } = parsed.data;
+    const normalizedEmail = email.toLowerCase();
+    const ts = nowIso();
+    const workspaceId = newId();
+    const initialUserId = newId();
 
-    const localIntegrations = db
-      .prepare(`SELECT COUNT(*) AS cnt FROM integration_configs WHERE workspace_id = ?`)
-      .get(verified.profile.workspace_id) as { cnt: number };
-    if (localIntegrations.cnt === 0) {
-      await hydrateFromSupabase().catch(() => undefined);
+    const authSync = await registerAdminInSupabaseAuth(
+      { id: initialUserId, email: normalizedEmail, full_name: fullName, role: 'admin' },
+      password
+    );
+    const userId = authSync.ok ? authSync.userId : initialUserId;
+    const slug = `${workspaceName.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 30)}-${workspaceId.slice(0, 6)}`;
+
+    db.prepare(
+      `INSERT INTO workspaces (id, name, slug, owner_id, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    ).run(workspaceId, workspaceName, slug, userId, ts, ts);
+
+    db.prepare(
+      `INSERT INTO profiles (id, workspace_id, full_name, email, password_hash, role, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 'admin', ?, ?)`
+    ).run(userId, workspaceId, fullName, normalizedEmail, hashPassword(password), ts, ts);
+
+    db.prepare(
+      `INSERT INTO app_settings (workspace_id, app_name, timezone, updated_at)
+       VALUES (?, 'ClipMedia', 'Asia/Jakarta', ?)`
+    ).run(workspaceId, ts);
+
+    ensureDefaultIntegrationRows(workspaceId);
+    if (IS_SERVERLESS) {
+      await syncWorkspaceToSupabase(workspaceId).catch(() => undefined);
+    } else {
+      void syncWorkspaceToSupabase(workspaceId);
     }
 
-    ensureAppSettingsRow(verified.profile.workspace_id);
-    setCachedSupabaseToken(bearerToken, {
-      userId: verified.profile.id,
-      workspaceId: verified.profile.workspace_id,
-      email: verified.profile.email,
+    const token = signSessionToken({
+      userId,
+      workspaceId,
+      email: normalizedEmail,
+      role: 'admin',
+    });
+
+    res.status(201).json({
+      token,
+      profile: {
+        id: userId,
+        workspace_id: workspaceId,
+        full_name: fullName,
+        email: normalizedEmail,
+        role: 'admin',
+      },
+    });
+  });
+
+  const loginSchema = z.object({
+    email: z.preprocess(
+      (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v),
+      z.string().email().optional()
+    ),
+    password: z.string().min(1),
+  });
+
+  router.post('/auth/login', async (req, res) => {
+    const parsed = loginSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Email atau kata sandi wajib diisi.' });
+      return;
+    }
+
+    const envPasscode = process.env.ADMIN_PASSCODE?.trim();
+    const { email, password } = parsed.data;
+
+    // 1. Server-only ADMIN_PASSCODE check (isolated from Supabase Auth; never sent to Supabase)
+    if (envPasscode) {
+      const providedBuf = Buffer.from(sha256Hex(password), 'hex');
+      const expectedBuf = Buffer.from(sha256Hex(envPasscode), 'hex');
+      if (crypto.timingSafeEqual(providedBuf, expectedBuf)) {
+        const adminProfile = email
+          ? (db
+              .prepare(
+                `SELECT id, workspace_id, full_name, email, role FROM profiles WHERE LOWER(email) = ? AND role = 'admin' LIMIT 1`
+              )
+              .get(email.toLowerCase()) as
+              | { id: string; workspace_id: string; full_name: string; email: string; role: string }
+              | undefined)
+          : (db
+              .prepare(
+                `SELECT id, workspace_id, full_name, email, role FROM profiles WHERE role = 'admin' ORDER BY created_at ASC LIMIT 1`
+              )
+              .get() as
+              | { id: string; workspace_id: string; full_name: string; email: string; role: string }
+              | undefined);
+
+        if (!adminProfile) {
+          res.status(email ? 401 : 409).json({
+            error: email
+              ? 'Email admin tersebut tidak ditemukan pada workspace.'
+              : 'Akun administrator awal belum dibuat. Lengkapi pengaturan awal terlebih dahulu.',
+          });
+          return;
+        }
+
+        const token = signSessionToken({
+          userId: adminProfile.id,
+          workspaceId: adminProfile.workspace_id,
+          email: adminProfile.email,
+          role: adminProfile.role,
+        });
+        res.json({ token, profile: adminProfile });
+        return;
+      }
+    }
+
+    if (!email) {
+      res.status(401).json({ error: 'Email wajib diisi kecuali masuk menggunakan ADMIN_PASSCODE.' });
+      return;
+    }
+
+    const normalizedEmail = email.toLowerCase();
+    const user = db
+      .prepare(`SELECT * FROM profiles WHERE LOWER(email) = ?`)
+      .get(normalizedEmail) as
+      | { id: string; workspace_id: string; full_name: string; email: string; password_hash: string; role: string }
+      | undefined;
+
+    let authenticated = Boolean(user && user.password_hash && verifyPassword(password, user.password_hash));
+
+    // 2. Fallback verification via Supabase Auth when configured & user exists in Supabase Auth
+    if (!authenticated) {
+      try {
+        const supabaseAnon = createSupabaseAnonClient();
+        if (supabaseAnon) {
+          const { data: sbAuth, error: sbErr } = await supabaseAnon.auth.signInWithPassword({
+            email: normalizedEmail,
+            password,
+          });
+          if (!sbErr && sbAuth.user && user) {
+            authenticated = true;
+          }
+        }
+      } catch {
+        // Ignore remote Supabase Auth fallback errors when local auth already failed
+      }
+    }
+
+    if (!authenticated || !user) {
+      res.status(401).json({ error: 'Email atau kata sandi salah.' });
+      return;
+    }
+
+    const token = signSessionToken({
+      userId: user.id,
+      workspaceId: user.workspace_id,
+      email: user.email,
+      role: user.role,
     });
 
     res.json({
-      authenticated: true,
+      token,
       profile: {
-        id: verified.profile.id,
-        workspace_id: verified.profile.workspace_id,
-        full_name: verified.profile.full_name,
-        email: verified.profile.email,
-        role: 'super_admin',
-        created_at: verified.profile.created_at,
+        id: user.id,
+        workspace_id: user.workspace_id,
+        full_name: user.full_name,
+        email: user.email,
+        role: user.role,
       },
-      workspace: {
-        id: verified.workspace.id,
-        name: verified.workspace.name,
-        slug: verified.workspace.slug,
-        is_primary: verified.workspace.is_primary,
-      },
-      productionUrl: getTrustedProductionUrl(verified.profile.workspace_id),
-      supabaseProjectHost: verified.projectHost,
-      rlsVerified: verified.rlsVerified,
     });
-  });
-
-  // Public registration and automated setup endpoints are permanently disabled.
-  // Super Admin accounts are created manually in Supabase Auth and authorized via SQL.
-  router.post(['/auth/setup', '/auth/register'], (req, res) => {
-    res.status(403).json({
-      error:
-        'Pendaftaran publik dan pembuatan akun otomatis dinonaktifkan secara permanen. Buat akun Super Admin melalui Supabase Authentication dan tetapkan role melalui skrip SQL.',
-      errorCode: 'REGISTRATION_DISABLED',
-      errorCategory: 'unauthorized_role',
-      errorSource: 'backend',
-      endpoint: req.originalUrl,
-    });
-  });
-
-  // Custom password login endpoint has been replaced by direct Supabase signInWithPassword on the client.
-  router.post('/auth/login', (req, res) => {
-    res.status(410).json({
-      error:
-        'Endpoint login kustom dinonaktifkan. Autentikasi ClipMedia kini menggunakan Supabase Auth (signInWithPassword) secara langsung.',
-      errorCode: 'DIRECT_SUPABASE_AUTH_REQUIRED',
-      errorCategory: 'auth',
-      errorSource: 'backend',
-      endpoint: req.originalUrl,
-    });
-  });
-
-  router.post('/auth/logout', (req, res) => {
-    const bearerToken = extractUserTokenFromRequest(req);
-    evictCachedSupabaseToken(bearerToken);
-    clearSessionCookies(req, res);
-    res.json({ ok: true });
   });
 
   // =========================================================================
@@ -852,18 +385,10 @@ export function createAppRouter(): express.Router {
       return;
     }
 
-    const stateParam = typeof req.query.state === 'string' ? req.query.state : undefined;
-    if (stateParam && IS_SERVERLESS) {
-      const localState = db.prepare(`SELECT state FROM oauth_states WHERE state = ?`).get(stateParam);
-      if (!localState) {
-        await hydrateFromSupabase().catch(() => undefined);
-      }
-    }
-
     const result = await exchangeOAuthCallback({
       platform,
       code: typeof req.query.code === 'string' ? req.query.code : undefined,
-      state: stateParam,
+      state: typeof req.query.state === 'string' ? req.query.state : undefined,
       error: typeof req.query.error === 'string' ? req.query.error : undefined,
       errorDescription:
         typeof req.query.error_description === 'string' ? req.query.error_description : undefined,
@@ -901,7 +426,6 @@ export function createAppRouter(): express.Router {
 
   // =========================================================================
   // CRON WORKER ENDPOINT (SUPPORTS GET FOR VERCEL CRON & POST FOR MANUAL/PG_CRON)
-  // Runs completely independently of browser sessions
   // =========================================================================
   router.all('/cron/process-queue', async (req, res) => {
     if (req.method !== 'GET' && req.method !== 'POST') {
@@ -913,25 +437,17 @@ export function createAppRouter(): express.Router {
     const authHeader = req.headers.authorization || '';
     const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
 
-    const isCronValid = Boolean(cronSecret && bearer && timingSafeStringMatch(bearer, cronSecret));
-    let isSuperAdminSession = false;
-    if (!isCronValid) {
-      const resolved = await resolveSessionFromRequest(req, res);
-      isSuperAdminSession = Boolean(
-        resolved.session &&
-          resolved.profile &&
-          (!resolved.usedCookie || verifyCsrfForCookieMutation(req))
+    const isCronValid =
+      Boolean(cronSecret && bearer) &&
+      crypto.timingSafeEqual(
+        Buffer.from(sha256Hex(bearer), 'hex'),
+        Buffer.from(sha256Hex(cronSecret!), 'hex')
       );
-    }
+    const isAdminSession = Boolean(bearer && verifySessionToken(bearer));
 
-    if (!isCronValid && !isSuperAdminSession) {
-      res.status(401).json({ error: 'Token cron atau sesi Super Admin tidak valid.' });
+    if (!isCronValid && !isAdminSession) {
+      res.status(401).json({ error: 'Token cron atau sesi admin tidak valid.' });
       return;
-    }
-
-    // Always pull latest scheduled jobs, OAuth tokens, and Telegram configs on serverless workers
-    if (IS_SERVERLESS) {
-      await hydrateFromSupabase().catch(() => undefined);
     }
 
     const summary = await processPendingQueue('cron-worker', IS_SERVERLESS ? 5 : 10);
@@ -1145,11 +661,8 @@ export function createAppRouter(): express.Router {
 
     const apiKeyCount = (
       db
-        .prepare(
-          `SELECT COUNT(*) AS cnt FROM api_keys
-           WHERE workspace_id = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)`
-        )
-        .get(wsId, nowIso()) as { cnt: number }
+        .prepare(`SELECT COUNT(*) AS cnt FROM api_keys WHERE workspace_id = ? AND revoked_at IS NULL`)
+        .get(wsId) as { cnt: number }
     ).cnt;
 
     const lastAgentRequest = db
@@ -1254,17 +767,14 @@ export function createAppRouter(): express.Router {
       ts
     );
 
-    try {
-      await syncAfterWriteStrict(wsId);
-      res.json({
-        mediaAssetId,
-        uploadUrl: presigned.uploadUrl,
-        storageProvider: presigned.storageProvider,
-        duplicateWarning: duplicate || null,
-      });
-    } catch (err) {
-      sendRouteError(res, err, 'Gagal menyimpan metadata aset media ke Supabase.');
-    }
+    scheduleBackgroundSync(wsId);
+
+    res.json({
+      mediaAssetId,
+      uploadUrl: presigned.uploadUrl,
+      storageProvider: presigned.storageProvider,
+      duplicateWarning: duplicate || null,
+    });
   });
 
   router.post('/media/:id/complete', async (req: AuthedRequest, res) => {
@@ -1298,12 +808,7 @@ export function createAppRouter(): express.Router {
     }
 
     db.prepare(`UPDATE media_assets SET status = 'ready', updated_at = ? WHERE id = ?`).run(nowIso(), asset.id);
-    try {
-      await syncAfterWriteStrict(wsId);
-    } catch (err) {
-      sendRouteError(res, err, 'Gagal menyinkronkan status media ke Supabase.');
-      return;
-    }
+    scheduleBackgroundSync(wsId);
     await notifyTelegramVideoReceived(wsId, {
       mediaAssetId: asset.id,
       filename: asset.original_filename,
@@ -1395,41 +900,33 @@ export function createAppRouter(): express.Router {
        WHERE workspace_id = ? AND media_asset_id = ? AND status IN ('Draft', 'Queued', 'Scheduled')`
     ).run(ts, wsId, asset.id);
 
-    try {
-      const deleted = await deleteMediaAssetSafely(asset.id);
-      await syncAfterWriteStrict(wsId);
-      res.json({ ok: deleted || Boolean(asset.deleted_at), mediaAssetId: asset.id });
-    } catch (err) {
-      sendRouteError(res, err, 'Gagal menghapus aset media di database.');
-    }
+    const deleted = await deleteMediaAssetSafely(asset.id);
+    scheduleBackgroundSync(wsId);
+    res.json({ ok: deleted || Boolean(asset.deleted_at), mediaAssetId: asset.id });
   });
 
   router.post('/media/cleanup', async (req: AuthedRequest, res) => {
     const wsId = req.session!.workspaceId;
-    try {
-      const expiredCleaned = await cleanupExpiredMedia();
+    const expiredCleaned = await cleanupExpiredMedia();
 
-      const candidates = db
-        .prepare(
-          `SELECT id FROM media_assets
-           WHERE workspace_id = ? AND deleted_at IS NULL
-             AND id NOT IN (
-               SELECT DISTINCT media_asset_id FROM publish_jobs
-               WHERE status IN ('Draft', 'Queued', 'Scheduled', 'Uploading', 'Processing', 'Failed', 'Action Required')
-             )`
-        )
-        .all(wsId) as Array<{ id: string }>;
+    const candidates = db
+      .prepare(
+        `SELECT id FROM media_assets
+         WHERE workspace_id = ? AND deleted_at IS NULL
+           AND id NOT IN (
+             SELECT DISTINCT media_asset_id FROM publish_jobs
+             WHERE status IN ('Draft', 'Queued', 'Scheduled', 'Uploading', 'Processing', 'Failed', 'Action Required')
+           )`
+      )
+      .all(wsId) as Array<{ id: string }>;
 
-      let manualCleaned = 0;
-      for (const c of candidates) {
-        if (await deleteMediaAssetSafely(c.id)) manualCleaned++;
-      }
-
-      await syncAfterWriteStrict(wsId);
-      res.json({ ok: true, deletedCount: expiredCleaned + manualCleaned });
-    } catch (err) {
-      sendRouteError(res, err, 'Gagal membersihkan penyimpanan media.');
+    let manualCleaned = 0;
+    for (const c of candidates) {
+      if (await deleteMediaAssetSafely(c.id)) manualCleaned++;
     }
+
+    scheduleBackgroundSync(wsId);
+    res.json({ ok: true, deletedCount: expiredCleaned + manualCleaned });
   });
 
   router.get('/media', (req: AuthedRequest, res) => {
@@ -1631,19 +1128,11 @@ export function createAppRouter(): express.Router {
     }
 
     if (scheduleMode === 'now') {
-      if (IS_SERVERLESS) {
-        await processPendingQueue('ui-publish-now', 3).catch(() => undefined);
-      } else {
-        void processPendingQueue('ui-publish-now', 5);
-      }
+      void processPendingQueue('ui-publish-now', 5);
     }
 
-    try {
-      await syncAfterWriteStrict(wsId);
-      res.status(201).json({ ok: true, createdPosts });
-    } catch (err) {
-      sendRouteError(res, err, 'Gagal menyimpan postingan ke Supabase.');
-    }
+    scheduleBackgroundSync(wsId);
+    res.status(201).json({ ok: true, createdPosts });
   });
 
   // =========================================================================
@@ -1790,11 +1279,8 @@ export function createAppRouter(): express.Router {
 
     const activeApiKeys = (
       db
-        .prepare(
-          `SELECT COUNT(*) AS cnt FROM api_keys
-           WHERE workspace_id = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)`
-        )
-        .get(wsId, nowIso()) as { cnt: number }
+        .prepare(`SELECT COUNT(*) AS cnt FROM api_keys WHERE workspace_id = ? AND revoked_at IS NULL`)
+        .get(wsId) as { cnt: number }
     ).cnt;
 
     const lastActivity =
@@ -1814,7 +1300,7 @@ export function createAppRouter(): express.Router {
     });
   });
 
-  router.patch('/posts/:id', async (req: AuthedRequest, res) => {
+  router.patch('/posts/:id', (req: AuthedRequest, res) => {
     const schema = z.object({
       title: z.string().min(1).max(220),
       universalCaption: z.string().max(5000).default(''),
@@ -1878,15 +1364,11 @@ export function createAppRouter(): express.Router {
       }
     }
 
-    try {
-      await syncAfterWriteStrict(wsId);
-      res.json({ ok: true });
-    } catch (err) {
-      sendRouteError(res, err, 'Gagal menyinkronkan metadata konten ke Supabase.');
-    }
+    scheduleBackgroundSync(wsId);
+    res.json({ ok: true });
   });
 
-  router.post('/posts/:id/publish', async (req: AuthedRequest, res) => {
+  router.post('/posts/:id/publish', (req: AuthedRequest, res) => {
     const wsId = req.session!.workspaceId;
     const post = db
       .prepare(
@@ -1949,17 +1431,9 @@ export function createAppRouter(): express.Router {
     }
 
     db.prepare(`UPDATE posts SET schedule_mode = 'now', scheduled_at = NULL, updated_at = ? WHERE id = ?`).run(ts, post.id);
-    if (IS_SERVERLESS) {
-      await processPendingQueue('ui-content-publish-now', 3).catch(() => undefined);
-    } else {
-      void processPendingQueue('ui-content-publish-now', 5);
-    }
-    try {
-      await syncAfterWriteStrict(wsId);
-      res.json({ ok: true, queuedJobs: upd.changes });
-    } catch (err) {
-      sendRouteError(res, err, 'Gagal menyinkronkan antrean publikasi ke Supabase.');
-    }
+    void processPendingQueue('ui-content-publish-now', 5);
+    scheduleBackgroundSync(wsId);
+    res.json({ ok: true, queuedJobs: upd.changes });
   });
 
   router.post('/posts/:id/reschedule', async (req: AuthedRequest, res) => {
@@ -2026,12 +1500,7 @@ export function createAppRouter(): express.Router {
       ts,
       post.id
     );
-    try {
-      await syncAfterWriteStrict(wsId);
-    } catch (err) {
-      sendRouteError(res, err, 'Gagal menyinkronkan penjadwalan ulang ke Supabase.');
-      return;
-    }
+    scheduleBackgroundSync(wsId);
     await dispatchWebhookEvent(wsId, 'scheduled.created', {
       post_id: post.id,
       title: post.title,
@@ -2079,26 +1548,22 @@ export function createAppRouter(): express.Router {
       return;
     }
 
-    try {
-      db.prepare(`DELETE FROM posts WHERE id = ? AND workspace_id = ?`).run(post.id, wsId);
-      await deleteRemoteRecordStrict('posts', 'id', post.id, { column: 'workspace_id', value: wsId });
+    db.prepare(`DELETE FROM posts WHERE id = ? AND workspace_id = ?`).run(post.id, wsId);
+    void deleteRemoteRecord('posts', 'id', post.id);
 
-      const remainingRefs = (
-        db.prepare(`SELECT COUNT(*) AS cnt FROM posts WHERE media_asset_id = ?`).get(post.media_asset_id) as {
-          cnt: number;
-        }
-      ).cnt;
-
-      let mediaDeleted = false;
-      if (remainingRefs === 0) {
-        mediaDeleted = await deleteMediaAssetSafely(post.media_asset_id);
+    const remainingRefs = (
+      db.prepare(`SELECT COUNT(*) AS cnt FROM posts WHERE media_asset_id = ?`).get(post.media_asset_id) as {
+        cnt: number;
       }
+    ).cnt;
 
-      await syncAfterWriteStrict(wsId);
-      res.json({ ok: true, mediaDeleted });
-    } catch (err) {
-      sendRouteError(res, err, 'Gagal menghapus konten di Supabase.');
+    let mediaDeleted = false;
+    if (remainingRefs === 0) {
+      mediaDeleted = await deleteMediaAssetSafely(post.media_asset_id);
     }
+
+    scheduleBackgroundSync(wsId);
+    res.json({ ok: true, mediaDeleted });
   });
 
   // =========================================================================
@@ -2129,30 +1594,21 @@ export function createAppRouter(): express.Router {
     const result = db
       .prepare(
         `UPDATE publish_jobs
-         SET status = 'Queued', retry_count = 0, scheduled_for = CASE WHEN scheduled_for > ? THEN ? ELSE scheduled_for END,
-             next_retry_at = ?, error_code = NULL, error_message = NULL, updated_at = ?
+         SET status = 'Queued', next_retry_at = ?, error_code = NULL, error_message = NULL, updated_at = ?
          WHERE id = ? AND workspace_id = ? AND status IN ('Failed', 'Action Required', 'Draft')`
       )
-      .run(ts, ts, ts, ts, req.params.id, wsId);
+      .run(ts, ts, req.params.id, wsId);
 
     if (result.changes === 0) {
       res.status(404).json({ error: 'Job tidak ditemukan atau statusnya tidak dapat diulang.' });
       return;
     }
-    if (IS_SERVERLESS) {
-      await processPendingQueue('ui-retry', 3).catch(() => undefined);
-    } else {
-      void processPendingQueue('ui-retry', 5);
-    }
-    try {
-      await syncAfterWriteStrict(wsId);
-      res.json({ ok: true });
-    } catch (err) {
-      sendRouteError(res, err, 'Gagal menyinkronkan status antrean ke Supabase.');
-    }
+    void processPendingQueue('ui-retry', 5);
+    scheduleBackgroundSync(wsId);
+    res.json({ ok: true });
   });
 
-  router.post('/queue/:id/cancel', async (req: AuthedRequest, res) => {
+  router.post('/queue/:id/cancel', (req: AuthedRequest, res) => {
     const wsId = req.session!.workspaceId;
     const ts = nowIso();
     const result = db
@@ -2167,15 +1623,11 @@ export function createAppRouter(): express.Router {
       res.status(404).json({ error: 'Job tidak ditemukan atau sudah diproses.' });
       return;
     }
-    try {
-      await syncAfterWriteStrict(wsId);
-      res.json({ ok: true });
-    } catch (err) {
-      sendRouteError(res, err, 'Gagal menyinkronkan pembatalan antrean ke Supabase.');
-    }
+    scheduleBackgroundSync(wsId);
+    res.json({ ok: true });
   });
 
-  router.post('/queue/:id/reschedule', async (req: AuthedRequest, res) => {
+  router.post('/queue/:id/reschedule', (req: AuthedRequest, res) => {
     const schema = z.object({ scheduledFor: z.string().datetime() });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
@@ -2196,15 +1648,11 @@ export function createAppRouter(): express.Router {
       res.status(404).json({ error: 'Job tidak ditemukan atau tidak dapat dijadwalkan ulang.' });
       return;
     }
-    try {
-      await syncAfterWriteStrict(wsId);
-      res.json({ ok: true });
-    } catch (err) {
-      sendRouteError(res, err, 'Gagal menyinkronkan penjadwalan antrean ke Supabase.');
-    }
+    scheduleBackgroundSync(wsId);
+    res.json({ ok: true });
   });
 
-  router.post('/queue/bulk', async (req: AuthedRequest, res) => {
+  router.post('/queue/bulk', (req: AuthedRequest, res) => {
     const schema = z.object({
       jobIds: z.array(z.string().uuid()).min(1).max(100),
       action: z.enum(['retry', 'cancel']),
@@ -2222,22 +1670,13 @@ export function createAppRouter(): express.Router {
       const r = db
         .prepare(
           `UPDATE publish_jobs
-           SET status = 'Queued', retry_count = 0, scheduled_for = CASE WHEN scheduled_for > ? THEN ? ELSE scheduled_for END,
-               next_retry_at = ?, error_code = NULL, error_message = NULL, updated_at = ?
+           SET status = 'Queued', next_retry_at = ?, error_code = NULL, error_message = NULL, updated_at = ?
            WHERE workspace_id = ? AND id IN (${placeholders}) AND status IN ('Failed', 'Action Required', 'Draft')`
         )
-        .run(ts, ts, ts, ts, wsId, ...parsed.data.jobIds);
-      if (IS_SERVERLESS) {
-        await processPendingQueue('ui-bulk-retry', 3).catch(() => undefined);
-      } else {
-        void processPendingQueue('ui-bulk-retry', 10);
-      }
-      try {
-        await syncAfterWriteStrict(wsId);
-        res.json({ ok: true, updated: r.changes });
-      } catch (err) {
-        sendRouteError(res, err, 'Gagal menyinkronkan aksi massal ke Supabase.');
-      }
+        .run(ts, ts, wsId, ...parsed.data.jobIds);
+      void processPendingQueue('ui-bulk-retry', 10);
+      scheduleBackgroundSync(wsId);
+      res.json({ ok: true, updated: r.changes });
       return;
     }
 
@@ -2248,22 +1687,14 @@ export function createAppRouter(): express.Router {
          WHERE workspace_id = ? AND id IN (${placeholders}) AND status IN ('Draft', 'Queued', 'Scheduled')`
       )
       .run(ts, wsId, ...parsed.data.jobIds);
-    try {
-      await syncAfterWriteStrict(wsId);
-      res.json({ ok: true, updated: r.changes });
-    } catch (err) {
-      sendRouteError(res, err, 'Gagal menyinkronkan pembatalan massal ke Supabase.');
-    }
+    scheduleBackgroundSync(wsId);
+    res.json({ ok: true, updated: r.changes });
   });
 
   router.post('/queue/run-now', async (req: AuthedRequest, res) => {
-    try {
-      const summary = await processPendingQueue('manual-ui-trigger', IS_SERVERLESS ? 5 : 10);
-      await syncAfterWriteStrict(req.session!.workspaceId);
-      res.json({ ok: true, summary });
-    } catch (err) {
-      sendRouteError(res, err, 'Gagal memproses atau menyinkronkan antrean publikasi.');
-    }
+    const summary = await processPendingQueue('manual-ui-trigger', 10);
+    scheduleBackgroundSync(req.session!.workspaceId);
+    res.json({ ok: true, summary });
   });
 
   router.get('/history', (req: AuthedRequest, res) => {
@@ -2318,7 +1749,7 @@ export function createAppRouter(): express.Router {
     });
   });
 
-  router.post('/accounts/:id/default', async (req: AuthedRequest, res) => {
+  router.post('/accounts/:id/default', (req: AuthedRequest, res) => {
     const wsId = req.session!.workspaceId;
     const acc = db
       .prepare(`SELECT id, is_default FROM social_accounts WHERE id = ? AND workspace_id = ?`)
@@ -2332,12 +1763,7 @@ export function createAppRouter(): express.Router {
       nowIso(),
       acc.id
     );
-    try {
-      await syncAfterWriteStrict(wsId);
-      res.json({ ok: true });
-    } catch (err) {
-      sendRouteError(res, err, 'Gagal memperbarui status akun default di Supabase.');
-    }
+    res.json({ ok: true });
   });
 
   router.delete('/accounts/:id', async (req: AuthedRequest, res) => {
@@ -2351,40 +1777,36 @@ export function createAppRouter(): express.Router {
       return;
     }
 
-    try {
-      db.prepare(`DELETE FROM social_accounts WHERE id = ? AND workspace_id = ?`).run(acc.id, wsId);
+    db.prepare(`DELETE FROM social_accounts WHERE id = ? AND workspace_id = ?`).run(acc.id, wsId);
 
-      // Update integration status if no remaining connected accounts for that platform
-      const remaining = (
-        db
-          .prepare(`SELECT COUNT(*) AS cnt FROM social_accounts WHERE workspace_id = ? AND platform = ?`)
-          .get(wsId, acc.platform) as { cnt: number }
-      ).cnt;
+    // Update integration status if no remaining connected accounts for that platform
+    const remaining = (
+      db
+        .prepare(`SELECT COUNT(*) AS cnt FROM social_accounts WHERE workspace_id = ? AND platform = ?`)
+        .get(wsId, acc.platform) as { cnt: number }
+    ).cnt;
 
-      if (remaining === 0) {
-        db.prepare(
-          `UPDATE integration_configs
-           SET status = CASE WHEN client_id_encrypted IS NOT NULL AND is_enabled = 1 THEN 'Authorization Required' ELSE status END,
-               updated_at = ?
-           WHERE workspace_id = ? AND platform = ?`
-        ).run(nowIso(), wsId, acc.platform);
-      }
-
-      await dispatchWebhookEvent(wsId, 'account.disconnected', {
-        account_id: acc.id,
-        platform: acc.platform,
-        display_name: acc.display_name,
-      });
-
-      await deleteRemoteRecordStrict('social_accounts', 'id', acc.id, { column: 'workspace_id', value: wsId });
-      await syncAfterWriteStrict(wsId);
-      res.json({ ok: true });
-    } catch (err) {
-      sendRouteError(res, err, 'Gagal menghapus akun sosial di Supabase.');
+    if (remaining === 0) {
+      db.prepare(
+        `UPDATE integration_configs
+         SET status = CASE WHEN client_id_encrypted IS NOT NULL AND is_enabled = 1 THEN 'Authorization Required' ELSE status END,
+             updated_at = ?
+         WHERE workspace_id = ? AND platform = ?`
+      ).run(nowIso(), wsId, acc.platform);
     }
+
+    await dispatchWebhookEvent(wsId, 'account.disconnected', {
+      account_id: acc.id,
+      platform: acc.platform,
+      display_name: acc.display_name,
+    });
+
+    void deleteRemoteRecord('social_accounts', 'id', acc.id);
+    scheduleBackgroundSync(wsId);
+    res.json({ ok: true });
   });
 
-  router.post('/account-groups', async (req: AuthedRequest, res) => {
+  router.post('/account-groups', (req: AuthedRequest, res) => {
     const schema = z.object({
       name: z.string().min(1).max(80),
       description: z.string().max(240).optional().default(''),
@@ -2416,29 +1838,18 @@ export function createAppRouter(): express.Router {
       ).run(newId(), groupId, accId, ts);
     }
 
-    try {
-      await syncAfterWriteStrict(wsId);
-      res.status(201).json({ id: groupId });
-    } catch (err) {
-      sendRouteError(res, err, 'Gagal menyimpan grup akun ke Supabase.');
-    }
+    scheduleBackgroundSync(wsId);
+    res.status(201).json({ id: groupId });
   });
 
-  router.delete('/account-groups/:id', async (req: AuthedRequest, res) => {
-    try {
-      db.prepare(`DELETE FROM account_groups WHERE id = ? AND workspace_id = ?`).run(
-        req.params.id,
-        req.session!.workspaceId
-      );
-      await deleteRemoteRecordStrict('account_groups', 'id', req.params.id, {
-        column: 'workspace_id',
-        value: req.session!.workspaceId,
-      });
-      await syncAfterWriteStrict(req.session!.workspaceId);
-      res.json({ ok: true });
-    } catch (err) {
-      sendRouteError(res, err, 'Gagal menghapus grup akun di Supabase.');
-    }
+  router.delete('/account-groups/:id', (req: AuthedRequest, res) => {
+    db.prepare(`DELETE FROM account_groups WHERE id = ? AND workspace_id = ?`).run(
+      req.params.id,
+      req.session!.workspaceId
+    );
+    void deleteRemoteRecord('account_groups', 'id', req.params.id);
+    scheduleBackgroundSync(req.session!.workspaceId);
+    res.json({ ok: true });
   });
 
   // =========================================================================
@@ -2507,7 +1918,7 @@ export function createAppRouter(): express.Router {
     res.json({ integrations, productionUrl, oauthReady, previewOrigin });
   });
 
-  router.put('/integrations/:platform', async (req: AuthedRequest, res) => {
+  router.put('/integrations/:platform', (req: AuthedRequest, res) => {
     const platform = req.params.platform as PlatformType;
     if (!PLATFORMS.includes(platform)) {
       res.status(400).json({ error: 'Platform tidak valid.' });
@@ -2586,97 +1997,81 @@ export function createAppRouter(): express.Router {
       platform
     );
 
-    try {
-      await syncAfterWriteStrict(wsId);
-      res.json({ ok: true, status: nextStatus });
-    } catch (err) {
-      sendRouteError(res, err, 'Gagal menyimpan konfigurasi integrasi ke Supabase.');
-    }
+    scheduleBackgroundSync(wsId);
+    res.json({ ok: true, status: nextStatus });
   });
 
-  router.post('/integrations/muse/test', async (req: AuthedRequest, res) => {
+  router.post('/integrations/muse/test', (req: AuthedRequest, res) => {
     const wsId = req.session!.workspaceId;
     const previewOrigin = getPreviewOrigin(req);
     const productionUrl = getTrustedProductionUrl(wsId);
 
-    try {
-      const activeApiKeys = (
-        db
-          .prepare(
-            `SELECT COUNT(*) AS cnt FROM api_keys
-             WHERE workspace_id = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)`
-          )
-          .get(wsId, nowIso()) as { cnt: number }
-      ).cnt;
-      const totalApiKeys = (
-        db.prepare(`SELECT COUNT(*) AS cnt FROM api_keys WHERE workspace_id = ?`).get(wsId) as { cnt: number }
-      ).cnt;
-      const connectedAccounts = (
-        db
-          .prepare(`SELECT COUNT(*) AS cnt FROM social_accounts WHERE workspace_id = ? AND connection_status = 'Connected'`)
-          .get(wsId) as { cnt: number }
-      ).cnt;
-      const enabledPlatforms = (
-        db
-          .prepare(
-            `SELECT COUNT(*) AS cnt FROM integration_configs WHERE workspace_id = ? AND is_enabled = 1 AND status != 'Not Configured'`
-          )
-          .get(wsId) as { cnt: number }
-      ).cnt;
-      const webhooksData = await listWebhooks(wsId);
-      const enabledWebhooks = webhooksData.endpoints.filter((e) => Boolean(e.is_enabled)).length;
-      const latestActivity =
-        db
-          .prepare(
-            `SELECT id, method, path, status_code, duration_ms, error_message, created_at
-             FROM api_activity_logs WHERE workspace_id = ? ORDER BY created_at DESC LIMIT 1`
-          )
-          .get(wsId) || null;
+    const activeApiKeys = (
+      db
+        .prepare(`SELECT COUNT(*) AS cnt FROM api_keys WHERE workspace_id = ? AND revoked_at IS NULL`)
+        .get(wsId) as { cnt: number }
+    ).cnt;
+    const totalApiKeys = (
+      db.prepare(`SELECT COUNT(*) AS cnt FROM api_keys WHERE workspace_id = ?`).get(wsId) as { cnt: number }
+    ).cnt;
+    const connectedAccounts = (
+      db
+        .prepare(`SELECT COUNT(*) AS cnt FROM social_accounts WHERE workspace_id = ? AND connection_status = 'Connected'`)
+        .get(wsId) as { cnt: number }
+    ).cnt;
+    const enabledPlatforms = (
+      db
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM integration_configs WHERE workspace_id = ? AND is_enabled = 1 AND status != 'Not Configured'`
+        )
+        .get(wsId) as { cnt: number }
+    ).cnt;
+    const enabledWebhooks = (
+      db
+        .prepare(`SELECT COUNT(*) AS cnt FROM webhook_endpoints WHERE workspace_id = ? AND is_enabled = 1`)
+        .get(wsId) as { cnt: number }
+    ).cnt;
+    const latestActivity =
+      db
+        .prepare(
+          `SELECT id, method, path, status_code, duration_ms, error_message, created_at
+           FROM api_activity_logs WHERE workspace_id = ? ORDER BY created_at DESC LIMIT 1`
+        )
+        .get(wsId) || null;
 
-      const telegramState = (await getTelegramIntegrationState(wsId)).config;
+    const telegramState = getTelegramIntegrationState(wsId).config;
 
-      res.json({
-        ok: activeApiKeys > 0,
-        testedAt: nowIso(),
-        restApiReady: true,
-        activeApiKeys,
-        totalApiKeys,
-        connectedAccounts,
-        enabledPlatforms,
-        enabledWebhooks,
-        telegramStatus: telegramState.connectionStatus,
-        telegramEnabled: telegramState.isEnabled,
-        latestActivity,
-        previewApiBaseUrl: `${previewOrigin}/api/v1`,
-        productionApiBaseUrl: productionUrl ? `${productionUrl}/api/v1` : null,
-        message:
-          activeApiKeys === 0
-            ? 'REST API /api/v1 aktif, namun belum ada API Key Muse aktif. Buat API Key terlebih dahulu agar Muse dapat mengirim video dan instruksi terbit.'
-            : connectedAccounts === 0
-            ? `REST API siap (${activeApiKeys} API Key aktif). Hubungkan minimal satu akun sosial agar instruksi publikasi otomatis Muse dapat dieksekusi.`
-            : `REST API Muse siap digunakan (${activeApiKeys} API Key aktif, ${connectedAccounts} akun terhubung, ${enabledWebhooks} webhook aktif).`,
-      });
-    } catch (err) {
-      sendRouteError(res, err, 'Gagal menguji kesiapan REST API Muse.');
-    }
+    res.json({
+      ok: activeApiKeys > 0,
+      testedAt: nowIso(),
+      restApiReady: true,
+      activeApiKeys,
+      totalApiKeys,
+      connectedAccounts,
+      enabledPlatforms,
+      enabledWebhooks,
+      telegramStatus: telegramState.connectionStatus,
+      telegramEnabled: telegramState.isEnabled,
+      latestActivity,
+      previewApiBaseUrl: `${previewOrigin}/api/v1`,
+      productionApiBaseUrl: productionUrl ? `${productionUrl}/api/v1` : null,
+      message:
+        activeApiKeys === 0
+          ? 'REST API /api/v1 aktif, namun belum ada API Key Muse aktif. Buat API Key terlebih dahulu agar Muse dapat mengirim video dan instruksi terbit.'
+          : connectedAccounts === 0
+          ? `REST API siap (${activeApiKeys} API Key aktif). Hubungkan minimal satu akun sosial agar instruksi publikasi otomatis Muse dapat dieksekusi.`
+          : `REST API Muse siap digunakan (${activeApiKeys} API Key aktif, ${connectedAccounts} akun terhubung, ${enabledWebhooks} webhook aktif).`,
+    });
   });
 
   // =========================================================================
   // TELEGRAM BOT OUTGOING NOTIFICATIONS (SHARED WITH MUSE AGENT)
   // =========================================================================
-  router.get('/integrations/telegram', async (req: AuthedRequest, res) => {
-    try {
-      const state = await getTelegramIntegrationState(req.session!.workspaceId);
-      res.json({
-        config: state.config,
-        logs: Array.isArray(state.logs) ? state.logs : [],
-      });
-    } catch (err) {
-      sendRouteError(res, err, 'Gagal memuat konfigurasi Telegram.');
-    }
+  router.get('/integrations/telegram', (req: AuthedRequest, res) => {
+    res.json(getTelegramIntegrationState(req.session!.workspaceId));
   });
 
-  router.put('/integrations/telegram', async (req: AuthedRequest, res) => {
+  router.put('/integrations/telegram', (req: AuthedRequest, res) => {
     const schema = z.object({
       botToken: z.string().max(200).optional(),
       chatId: z.string().max(120).optional(),
@@ -2700,7 +2095,7 @@ export function createAppRouter(): express.Router {
     }
 
     try {
-      const config = await saveTelegramConfig(req.session!.workspaceId, {
+      const config = saveTelegramConfig(req.session!.workspaceId, {
         botToken: parsed.data.botToken?.trim() || undefined,
         chatId: parsed.data.chatId,
         isEnabled: parsed.data.isEnabled,
@@ -2708,10 +2103,6 @@ export function createAppRouter(): express.Router {
       });
       res.json({ ok: true, config });
     } catch (err) {
-      if (err instanceof SupabasePersistenceError) {
-        sendRouteError(res, err, 'Gagal menyimpan konfigurasi Telegram ke Supabase.');
-        return;
-      }
       res.status(400).json({
         error: err instanceof Error ? err.message : 'Gagal menyimpan konfigurasi Telegram.',
       });
@@ -2719,45 +2110,20 @@ export function createAppRouter(): express.Router {
   });
 
   router.post('/integrations/telegram/test', async (req: AuthedRequest, res) => {
-    try {
-      const result = await testTelegramConnection(req.session!.workspaceId);
-      const state = await getTelegramIntegrationState(req.session!.workspaceId);
-      res.json({
-        ...result,
-        config: state.config,
-        logs: Array.isArray(state.logs) ? state.logs : [],
-      });
-    } catch (err) {
-      sendRouteError(res, err, 'Gagal menguji koneksi Bot Telegram.');
-    }
+    const result = await testTelegramConnection(req.session!.workspaceId);
+    const state = getTelegramIntegrationState(req.session!.workspaceId);
+    res.json({ ...result, config: state.config, logs: state.logs });
   });
 
   router.post('/integrations/telegram/test-message', async (req: AuthedRequest, res) => {
-    try {
-      const result = await sendTelegramTestMessage(req.session!.workspaceId);
-      const state = await getTelegramIntegrationState(req.session!.workspaceId);
-      res.json({
-        ...result,
-        config: state.config,
-        logs: Array.isArray(state.logs) ? state.logs : [],
-      });
-    } catch (err) {
-      sendRouteError(res, err, 'Gagal mengirim pesan uji Bot Telegram.');
-    }
+    const result = await sendTelegramTestMessage(req.session!.workspaceId);
+    const state = getTelegramIntegrationState(req.session!.workspaceId);
+    res.json({ ...result, config: state.config, logs: state.logs });
   });
 
-  router.delete('/integrations/telegram', async (req: AuthedRequest, res) => {
-    try {
-      await deleteTelegramConfig(req.session!.workspaceId);
-      const state = await getTelegramIntegrationState(req.session!.workspaceId);
-      res.json({
-        ok: true,
-        config: state.config,
-        logs: Array.isArray(state.logs) ? state.logs : [],
-      });
-    } catch (err) {
-      sendRouteError(res, err, 'Gagal menghapus konfigurasi Telegram.');
-    }
+  router.delete('/integrations/telegram', (req: AuthedRequest, res) => {
+    deleteTelegramConfig(req.session!.workspaceId);
+    res.json({ ok: true, ...getTelegramIntegrationState(req.session!.workspaceId) });
   });
 
   router.post('/integrations/:platform/test', async (req: AuthedRequest, res) => {
@@ -2766,16 +2132,12 @@ export function createAppRouter(): express.Router {
       res.status(400).json({ error: 'Platform tidak valid.' });
       return;
     }
-    try {
-      const result = await testIntegrationConnection(req.session!.workspaceId, platform);
-      await syncAfterWriteStrict(req.session!.workspaceId);
-      res.json(result);
-    } catch (err) {
-      sendRouteError(res, err, 'Gagal menguji koneksi integrasi platform.');
-    }
+    const result = await testIntegrationConnection(req.session!.workspaceId, platform);
+    scheduleBackgroundSync(req.session!.workspaceId);
+    res.json(result);
   });
 
-  router.get('/integrations/:platform/oauth-url', async (req: AuthedRequest, res) => {
+  router.get('/integrations/:platform/oauth-url', (req: AuthedRequest, res) => {
     const platform = req.params.platform as PlatformType;
     if (!PLATFORMS.includes(platform)) {
       res.status(400).json({ error: 'Platform tidak valid.' });
@@ -2790,7 +2152,7 @@ export function createAppRouter(): express.Router {
     }
     try {
       const reconnectAccountId = typeof req.query.reconnectAccountId === 'string' ? req.query.reconnectAccountId : null;
-      const result = await createOAuthAuthorizationUrl({
+      const result = createOAuthAuthorizationUrl({
         workspaceId: req.session!.workspaceId,
         platform,
         baseUrl: productionUrl,
@@ -2803,260 +2165,115 @@ export function createAppRouter(): express.Router {
   });
 
   // =========================================================================
-  // MUSE AI AGENT API KEYS & AUDIT LOGS (SUPER ADMIN ONLY)
+  // MUSE AI AGENT API KEYS & LOGS
   // =========================================================================
-  function ensureSuperAdminForApiKeys(req: AuthedRequest, res: Response): boolean {
-    if (!req.session || req.session.role !== 'super_admin') {
-      res.status(403).json({
-        error: 'Hanya Super Admin aktif yang berwenang mengelola API Key ClipMedia.',
-        errorCode: 'NOT_SUPER_ADMIN',
-        errorCategory: 'unauthorized_role',
-        errorSource: 'backend',
-      });
-      return false;
-    }
-    return true;
-  }
+  router.get('/api-keys', (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    const keys = db
+      .prepare(
+        `SELECT id, name, key_prefix, permissions_json, allowed_group_ids_json,
+                rate_limit_per_min, expires_at, last_used_at, revoked_at, created_at
+         FROM api_keys WHERE workspace_id = ? ORDER BY created_at DESC`
+      )
+      .all(wsId);
 
-  const uuidParamSchema = z.string().uuid('ID API Key tidak valid.');
+    const logs = db
+      .prepare(
+        `SELECT l.id, l.method, l.path, l.status_code, l.duration_ms, l.error_message, l.created_at,
+                k.name AS key_name
+         FROM api_activity_logs l
+         LEFT JOIN api_keys k ON k.id = l.api_key_id
+         WHERE l.workspace_id = ?
+         ORDER BY l.created_at DESC LIMIT 50`
+      )
+      .all(wsId);
 
-  router.get('/api-keys', async (req: AuthedRequest, res) => {
-    if (!ensureSuperAdminForApiKeys(req, res)) return;
-    const rawStatus = typeof req.query.status === 'string' ? req.query.status.trim().toLowerCase() : 'all';
-    const statusFilter: ApiKeyFilterStatus =
-      rawStatus === 'active' || rawStatus === 'revoked' || rawStatus === 'expired' ? rawStatus : 'all';
-
-    try {
-      const result = await listWorkspaceApiKeys({
-        workspaceId: req.session!.workspaceId,
-        userAccessToken: extractUserTokenFromRequest(req),
-        statusFilter,
-      });
-      if (!result.ok) {
-        res.status(result.httpStatus).json({
-          error: result.error,
-          errorCode: result.errorCode,
-          errorCategory: result.errorCategory,
-          errorSource: result.errorSource,
-        });
-        return;
-      }
-      res.json({
-        apiKeys: result.apiKeys,
-        counts: result.counts,
-        activityLogs: result.activityLogs,
-        syncedWithSupabase: result.syncedWithSupabase,
-      });
-    } catch (err) {
-      res.status(500).json({
-        error: sanitizeApiKeyError(err, 'Gagal memuat daftar API Key dari database.'),
-        errorCode: 'API_KEY_LIST_ERROR',
-        errorCategory: 'database',
-        errorSource: 'backend',
-      });
-    }
+    res.json({ apiKeys: keys, activityLogs: logs });
   });
 
-  router.post('/api-keys', async (req: AuthedRequest, res) => {
-    if (!ensureSuperAdminForApiKeys(req, res)) return;
+  router.post('/api-keys', (req: AuthedRequest, res) => {
     const schema = z.object({
-      name: z.string().trim().min(2, 'Nama API Key minimal 2 karakter.').max(80, 'Nama API Key maksimal 80 karakter.'),
-      permissions: z.array(z.enum(ALLOWED_API_KEY_SCOPES)).min(1, 'Pilih minimal satu scope izin.'),
+      name: z.string().min(2).max(80),
+      permissions: z.array(z.string()).min(1),
       allowedGroupIds: z.array(z.string().uuid()).default([]),
       rateLimitPerMin: z.number().int().min(5).max(600).default(60),
       expiresInDays: z.number().int().min(1).max(3650).nullable().optional(),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({
-        error: parsed.error.issues[0]?.message || 'Konfigurasi API key tidak valid.',
-        errorCode: 'INVALID_API_KEY_INPUT',
-        errorCategory: 'validation',
-        errorSource: 'backend',
-      });
+      res.status(400).json({ error: 'Konfigurasi API key tidak valid.' });
       return;
     }
 
-    try {
-      const result = await createWorkspaceApiKey({
-        workspaceId: req.session!.workspaceId,
-        userAccessToken: extractUserTokenFromRequest(req),
-        name: parsed.data.name,
-        permissions: parsed.data.permissions,
-        allowedGroupIds: parsed.data.allowedGroupIds,
-        rateLimitPerMin: parsed.data.rateLimitPerMin,
-        expiresInDays: parsed.data.expiresInDays ?? null,
-      });
+    const rawSecret = `cf_live_${crypto.randomBytes(24).toString('hex')}`;
+    const keyHash = sha256Hex(rawSecret);
+    const keyPrefix = rawSecret.slice(0, 14);
+    const id = newId();
+    const expiresAt = parsed.data.expiresInDays
+      ? new Date(Date.now() + parsed.data.expiresInDays * 86400 * 1000).toISOString()
+      : null;
 
-      if (!result.ok) {
-        res.status(result.httpStatus).json({
-          error: result.error,
-          errorCode: result.errorCode,
-          errorCategory: result.errorCategory,
-          errorSource: result.errorSource,
-        });
-        return;
-      }
+    db.prepare(
+      `INSERT INTO api_keys (
+        id, workspace_id, name, key_prefix, key_hash, permissions_json,
+        allowed_group_ids_json, rate_limit_per_min, expires_at, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      id,
+      req.session!.workspaceId,
+      parsed.data.name,
+      keyPrefix,
+      keyHash,
+      JSON.stringify(parsed.data.permissions),
+      JSON.stringify(parsed.data.allowedGroupIds),
+      parsed.data.rateLimitPerMin,
+      expiresAt,
+      nowIso()
+    );
 
-      res.status(201).json({
-        id: result.apiKey.id,
-        name: result.apiKey.name,
-        keyPrefix: result.apiKey.key_prefix,
-        apiKey: result.apiKey,
-        plainTextKeyOnce: result.plainTextKeyOnce,
-        persistedToSupabase: result.persistedToSupabase,
-      });
-    } catch (err) {
-      res.status(500).json({
-        error: sanitizeApiKeyError(err, 'Gagal membuat dan menyimpan API Key ke database.'),
-        errorCode: 'API_KEY_CREATE_ERROR',
-        errorCategory: 'database',
-        errorSource: 'backend',
-      });
-    }
+    scheduleBackgroundSync(req.session!.workspaceId);
+    res.status(201).json({
+      id,
+      name: parsed.data.name,
+      keyPrefix,
+      plainTextKeyOnce: rawSecret,
+    });
   });
 
-  router.post('/api-keys/:id/revoke', async (req: AuthedRequest, res) => {
-    if (!ensureSuperAdminForApiKeys(req, res)) return;
-    const idCheck = uuidParamSchema.safeParse(req.params.id);
-    if (!idCheck.success) {
-      res.status(400).json({ error: 'ID API Key tidak valid.' });
-      return;
-    }
-
-    try {
-      const result = await revokeWorkspaceApiKey({
-        workspaceId: req.session!.workspaceId,
-        keyId: idCheck.data,
-        userAccessToken: extractUserTokenFromRequest(req),
-      });
-      if (!result.ok) {
-        res.status(result.httpStatus).json({
-          error: result.error,
-          errorCode: result.errorCode,
-          errorCategory: result.errorCategory,
-          errorSource: result.errorSource,
-        });
-        return;
-      }
-      res.json({
-        ok: true,
-        apiKey: result.apiKey,
-        alreadyRevoked: result.alreadyRevoked,
-      });
-    } catch (err) {
-      res.status(500).json({
-        error: sanitizeApiKeyError(err, 'Gagal mencabut API Key di database.'),
-        errorCode: 'API_KEY_REVOKE_ERROR',
-        errorCategory: 'database',
-        errorSource: 'backend',
-      });
-    }
-  });
-
-  const bulkDeleteApiKeysHandler = async (req: AuthedRequest, res: Response) => {
-    if (!ensureSuperAdminForApiKeys(req, res)) return;
-    const schema = z
-      .object({
-        ids: z.array(z.string().uuid()).max(200).optional(),
-        targetStatus: z.enum(['inactive', 'revoked', 'expired']).optional().default('inactive'),
-      })
-      .optional()
-      .default({ targetStatus: 'inactive' });
-
-    const parsed = schema.safeParse(req.body && Object.keys(req.body).length > 0 ? req.body : undefined);
-    if (!parsed.success) {
-      res.status(400).json({ error: 'Parameter penghapusan massal API Key tidak valid.' });
-      return;
-    }
-
-    try {
-      const result = await bulkDeleteInactiveWorkspaceApiKeys({
-        workspaceId: req.session!.workspaceId,
-        userAccessToken: extractUserTokenFromRequest(req),
-        requestedIds: parsed.data.ids,
-        targetStatus: parsed.data.targetStatus,
-      });
-      if (!result.ok) {
-        res.status(result.httpStatus).json({
-          error: result.error,
-          errorCode: result.errorCode,
-          errorCategory: result.errorCategory,
-          errorSource: result.errorSource,
-        });
-        return;
-      }
-      res.json({
-        ok: true,
-        deletedCount: result.deletedCount,
-        deletedIds: result.deletedIds,
-        skippedActiveCount: result.skippedActiveCount,
-      });
-    } catch (err) {
-      res.status(500).json({
-        error: sanitizeApiKeyError(err, 'Gagal menghapus massal API Key tidak aktif di database.'),
-        errorCode: 'API_KEY_BULK_DELETE_ERROR',
-        errorCategory: 'database',
-        errorSource: 'backend',
-      });
-    }
-  };
-
-  // Must be registered BEFORE DELETE /api-keys/:id so 'inactive' is never parsed as :id
-  router.delete('/api-keys/inactive', bulkDeleteApiKeysHandler);
-  router.post('/api-keys/bulk-delete', bulkDeleteApiKeysHandler);
-
-  router.delete('/api-keys/:id', async (req: AuthedRequest, res) => {
-    if (!ensureSuperAdminForApiKeys(req, res)) return;
-    const idCheck = uuidParamSchema.safeParse(req.params.id);
-    if (!idCheck.success) {
-      res.status(400).json({ error: 'ID API Key tidak valid.' });
-      return;
-    }
-
-    try {
-      const result = await deleteInactiveWorkspaceApiKey({
-        workspaceId: req.session!.workspaceId,
-        keyId: idCheck.data,
-        userAccessToken: extractUserTokenFromRequest(req),
-      });
-      if (!result.ok) {
-        res.status(result.httpStatus).json({
-          error: result.error,
-          errorCode: result.errorCode,
-          errorCategory: result.errorCategory,
-          errorSource: result.errorSource,
-        });
-        return;
-      }
-      res.json({
-        ok: true,
-        deletedId: result.deletedId,
-        name: result.name,
-      });
-    } catch (err) {
-      res.status(500).json({
-        error: sanitizeApiKeyError(err, 'Gagal menghapus permanen API Key di database.'),
-        errorCode: 'API_KEY_DELETE_ERROR',
-        errorCategory: 'database',
-        errorSource: 'backend',
-      });
-    }
+  router.post('/api-keys/:id/revoke', (req: AuthedRequest, res) => {
+    db.prepare(`UPDATE api_keys SET revoked_at = ? WHERE id = ? AND workspace_id = ?`).run(
+      nowIso(),
+      req.params.id,
+      req.session!.workspaceId
+    );
+    scheduleBackgroundSync(req.session!.workspaceId);
+    res.json({ ok: true });
   });
 
   // =========================================================================
   // WEBHOOKS
   // =========================================================================
-  router.get('/webhooks', async (req: AuthedRequest, res) => {
-    try {
-      const data = await listWebhooks(req.session!.workspaceId);
-      res.json({
-        endpoints: Array.isArray(data.endpoints) ? data.endpoints : [],
-        deliveries: Array.isArray(data.deliveries) ? data.deliveries : [],
-      });
-    } catch (err) {
-      sendRouteError(res, err, 'Gagal memuat daftar webhook dari Supabase.');
-    }
+  router.get('/webhooks', (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    const endpoints = db
+      .prepare(
+        `SELECT id, name, url, secret_masked, events_json, is_enabled, last_delivered_at, created_at
+         FROM webhook_endpoints WHERE workspace_id = ? ORDER BY created_at DESC`
+      )
+      .all(wsId);
+
+    const deliveries = db
+      .prepare(
+        `SELECT d.id, d.event_type, d.response_status, d.success, d.response_body, d.delivered_at,
+                e.name AS endpoint_name
+         FROM webhook_deliveries d
+         JOIN webhook_endpoints e ON e.id = d.webhook_endpoint_id
+         WHERE d.workspace_id = ?
+         ORDER BY d.delivered_at DESC LIMIT 40`
+      )
+      .all(wsId);
+
+    res.json({ endpoints, deliveries });
   });
 
   router.post('/webhooks', async (req: AuthedRequest, res) => {
@@ -3064,7 +2281,6 @@ export function createAppRouter(): express.Router {
       name: z.string().min(2).max(80),
       url: z.string().url(),
       events: z.array(z.string()).min(1),
-      isEnabled: z.boolean().optional(),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
@@ -3073,79 +2289,77 @@ export function createAppRouter(): express.Router {
     }
 
     try {
-      const created = await createWebhookEndpoint(req.session!.workspaceId, {
-        name: parsed.data.name,
-        url: parsed.data.url,
-        events: parsed.data.events,
-        isEnabled: parsed.data.isEnabled,
-      });
-      res.status(201).json(created);
+      await validateExternalUrl(parsed.data.url, false);
     } catch (err) {
-      if (err instanceof SupabasePersistenceError) {
-        sendRouteError(res, err, 'Gagal menyimpan endpoint webhook ke Supabase.');
-        return;
-      }
       res.status(400).json({ error: err instanceof Error ? err.message : 'URL webhook ditolak oleh keamanan.' });
-    }
-  });
-
-  router.patch('/webhooks/:id', async (req: AuthedRequest, res) => {
-    const schema = z.object({
-      name: z.string().min(2).max(80).optional(),
-      url: z.string().url().optional(),
-      events: z.array(z.string()).min(1).optional(),
-      isEnabled: z.boolean().optional(),
-      rotateSecret: z.boolean().optional(),
-    });
-    const parsed = schema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: 'Pembaruan konfigurasi webhook tidak valid.' });
       return;
     }
 
-    try {
-      const updated = await updateWebhookEndpoint(req.session!.workspaceId, req.params.id, {
-        name: parsed.data.name,
-        url: parsed.data.url,
-        events: parsed.data.events,
-        isEnabled: parsed.data.isEnabled,
-        rotateSecret: parsed.data.rotateSecret,
-      });
-      res.json({ ok: true, ...updated });
-    } catch (err) {
-      if (err instanceof SupabasePersistenceError) {
-        sendRouteError(res, err, 'Gagal memperbarui endpoint webhook di Supabase.');
-        return;
-      }
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Gagal memperbarui endpoint webhook.' });
-    }
+    const rawSecret = `whsec_${crypto.randomBytes(24).toString('hex')}`;
+    const id = newId();
+    const ts = nowIso();
+
+    db.prepare(
+      `INSERT INTO webhook_endpoints (
+        id, workspace_id, name, url, secret_encrypted, secret_masked, events_json, is_enabled, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
+    ).run(
+      id,
+      req.session!.workspaceId,
+      parsed.data.name,
+      parsed.data.url,
+      encryptSecret(rawSecret),
+      maskSecret(rawSecret),
+      JSON.stringify(parsed.data.events),
+      ts,
+      ts
+    );
+
+    scheduleBackgroundSync(req.session!.workspaceId);
+    res.status(201).json({ id, secretOnce: rawSecret });
   });
 
   router.post('/webhooks/:id/test', async (req: AuthedRequest, res) => {
-    try {
-      const result = await testWebhookEndpoint(req.session!.workspaceId, req.params.id);
-      res.json(result);
-    } catch (err) {
-      sendRouteError(res, err, 'Gagal mengirim webhook uji.');
+    const ep = db
+      .prepare(`SELECT * FROM webhook_endpoints WHERE id = ? AND workspace_id = ?`)
+      .get(req.params.id, req.session!.workspaceId) as
+      | {
+          id: string;
+          workspace_id: string;
+          name: string;
+          url: string;
+          secret_encrypted: string;
+          events_json: string;
+          is_enabled: number;
+        }
+      | undefined;
+
+    if (!ep) {
+      res.status(404).json({ error: 'Webhook tidak ditemukan.' });
+      return;
     }
+
+    const body = JSON.stringify({
+      id: newId(),
+      event: 'webhook.test',
+      created_at: nowIso(),
+      workspace_id: ep.workspace_id,
+      data: { message: 'Uji koneksi webhook dari ClipMedia' },
+    });
+
+    const result = await deliverSingleWebhook(ep, 'webhook.test', body);
+    scheduleBackgroundSync(req.session!.workspaceId);
+    res.json(result);
   });
 
-  router.post('/webhooks/deliveries/:deliveryId/retry', async (req: AuthedRequest, res) => {
-    try {
-      const result = await retryWebhookDelivery(req.session!.workspaceId, req.params.deliveryId);
-      res.json(result);
-    } catch (err) {
-      sendRouteError(res, err, 'Gagal mengirim ulang webhook.');
-    }
-  });
-
-  router.delete('/webhooks/:id', async (req: AuthedRequest, res) => {
-    try {
-      await deleteWebhookEndpoint(req.session!.workspaceId, req.params.id);
-      res.json({ ok: true });
-    } catch (err) {
-      sendRouteError(res, err, 'Gagal menghapus endpoint webhook di Supabase.');
-    }
+  router.delete('/webhooks/:id', (req: AuthedRequest, res) => {
+    db.prepare(`DELETE FROM webhook_endpoints WHERE id = ? AND workspace_id = ?`).run(
+      req.params.id,
+      req.session!.workspaceId
+    );
+    void deleteRemoteRecord('webhook_endpoints', 'id', req.params.id);
+    scheduleBackgroundSync(req.session!.workspaceId);
+    res.json({ ok: true });
   });
 
   // =========================================================================
@@ -3153,17 +2367,13 @@ export function createAppRouter(): express.Router {
   // =========================================================================
   router.get('/settings', (req: AuthedRequest, res) => {
     const wsId = req.session!.workspaceId;
-    const settings = ensureAppSettingsRow(wsId);
+    const settings = db.prepare(`SELECT * FROM app_settings WHERE workspace_id = ?`).get(wsId);
     const templates = db
       .prepare(`SELECT * FROM caption_templates WHERE workspace_id = ? ORDER BY created_at DESC`)
       .all(wsId);
-    const profileRow = db
-      .prepare(
-        `SELECT id, workspace_id, full_name, email, password_hash, role, is_super_admin, archived_at, created_at, updated_at
-         FROM profiles WHERE id = ?`
-      )
-      .get(req.session!.userId) as ProfileRecord | undefined;
-    const profile = profileRow ? toPublicProfile(profileRow) : null;
+    const profile = db
+      .prepare(`SELECT id, full_name, email, role, created_at FROM profiles WHERE id = ?`)
+      .get(req.session!.userId);
 
     const previewOrigin = getPreviewOrigin(req);
     const effectiveProductionUrl = getTrustedProductionUrl(wsId);
@@ -3209,19 +2419,16 @@ export function createAppRouter(): express.Router {
               ? 'Pemeriksaan sinkronisasi belum diuji karena koneksi ke database Supabase gagal.'
               : !supabase.secretKeyValidation.ok
               ? 'Pemeriksaan sinkronisasi belum diuji karena validasi secret key Supabase gagal.'
-              : 'Pemeriksaan sinkronisasi dilewati karena skema 22 tabel Supabase belum lengkap.',
+              : 'Pemeriksaan sinkronisasi dilewati karena skema 20 tabel Supabase belum lengkap.',
           };
 
     const encryptionKey = verifyTokenEncryptionKey();
     const infra = getInfraStatus();
 
     const adminCount = (
-      db
-        .prepare(
-          `SELECT COUNT(*) AS cnt FROM profiles
-           WHERE workspace_id = ? AND archived_at IS NULL AND role IN ('super_admin', 'admin')`
-        )
-        .get(wsId) as { cnt: number }
+      db.prepare(`SELECT COUNT(*) AS cnt FROM profiles WHERE workspace_id = ? AND role = 'admin'`).get(wsId) as {
+        cnt: number;
+      }
     ).cnt;
 
     const supabaseAuthUserCount = supabase.authService.adminApiReady
@@ -3238,11 +2445,8 @@ export function createAppRouter(): express.Router {
         .prepare(`SELECT COUNT(*) AS accounts_count FROM social_accounts WHERE workspace_id = ?`)
         .get(wsId) as { accounts_count: number };
       const keys = db
-        .prepare(
-          `SELECT COUNT(*) AS keys_count FROM api_keys
-           WHERE workspace_id = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)`
-        )
-        .get(wsId, nowIso()) as { keys_count: number };
+        .prepare(`SELECT COUNT(*) AS keys_count FROM api_keys WHERE workspace_id = ? AND revoked_at IS NULL`)
+        .get(wsId) as { keys_count: number };
       dashboardProbeOk = true;
       dashboardProbeMsg = `Statistik aktif (${counts.jobs_count} job, ${accs.accounts_count} akun, ${keys.keys_count} API key aktif).`;
     } catch (err) {
@@ -3258,11 +2462,8 @@ export function createAppRouter(): express.Router {
       hashAlgorithm: 'SHA-256 (64 hex)',
       activeKeysCount: (
         db
-          .prepare(
-            `SELECT COUNT(*) AS cnt FROM api_keys
-             WHERE workspace_id = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)`
-          )
-          .get(wsId, nowIso()) as { cnt: number }
+          .prepare(`SELECT COUNT(*) AS cnt FROM api_keys WHERE workspace_id = ? AND revoked_at IS NULL`)
+          .get(wsId) as { cnt: number }
       ).cnt,
     };
 
@@ -3285,12 +2486,12 @@ export function createAppRouter(): express.Router {
       },
       apiKeyReadiness,
       auth: {
-        superAdminConfigured: Boolean(getCanonicalSuperAdmin()),
+        adminPasscodeConfigured: infra.adminPasscodeConfigured,
         localAdminProfiles: adminCount,
         supabaseAuthReady: supabase.authService.ok,
         supabaseAuthUsers: supabaseAuthUserCount,
         conflictFree: true,
-        note: 'Autentikasi menggunakan Supabase Auth dengan otorisasi Super Admin berbasis database (tabel profiles & RLS). Secret key Supabase hanya dipakai di server.',
+        note: 'ADMIN_PASSCODE diverifikasi terpisah di server untuk sesi admin; secret key Supabase hanya dipakai di server lewat header apikey.',
       },
       r2CorsPolicy: buildR2CorsPolicy(corsOrigins),
     });
@@ -3307,7 +2508,7 @@ export function createAppRouter(): express.Router {
     });
   });
 
-  router.put('/settings', async (req: AuthedRequest, res) => {
+  router.put('/settings', (req: AuthedRequest, res) => {
     const schema = z.object({
       appName: z.string().min(1).max(60),
       productionUrl: z.string().max(300).nullable().optional(),
@@ -3359,15 +2560,11 @@ export function createAppRouter(): express.Router {
       nowIso(),
       wsId
     );
-    try {
-      await syncAfterWriteStrict(wsId);
-      res.json({ ok: true, productionUrl: normalizedProductionUrl });
-    } catch (err) {
-      sendRouteError(res, err, 'Gagal menyimpan pengaturan ke Supabase.');
-    }
+    scheduleBackgroundSync(wsId);
+    res.json({ ok: true, productionUrl: normalizedProductionUrl });
   });
 
-  router.post('/templates', async (req: AuthedRequest, res) => {
+  router.post('/templates', (req: AuthedRequest, res) => {
     const schema = z.object({
       name: z.string().min(1).max(80),
       captionBody: z.string().max(4000).default(''),
@@ -3395,29 +2592,18 @@ export function createAppRouter(): express.Router {
       ts,
       ts
     );
-    try {
-      await syncAfterWriteStrict(wsId);
-      res.status(201).json({ id });
-    } catch (err) {
-      sendRouteError(res, err, 'Gagal menyimpan template caption ke Supabase.');
-    }
+    scheduleBackgroundSync(wsId);
+    res.status(201).json({ id });
   });
 
-  router.delete('/templates/:id', async (req: AuthedRequest, res) => {
-    try {
-      db.prepare(`DELETE FROM caption_templates WHERE id = ? AND workspace_id = ?`).run(
-        req.params.id,
-        req.session!.workspaceId
-      );
-      await deleteRemoteRecordStrict('caption_templates', 'id', req.params.id, {
-        column: 'workspace_id',
-        value: req.session!.workspaceId,
-      });
-      await syncAfterWriteStrict(req.session!.workspaceId);
-      res.json({ ok: true });
-    } catch (err) {
-      sendRouteError(res, err, 'Gagal menghapus template caption di Supabase.');
-    }
+  router.delete('/templates/:id', (req: AuthedRequest, res) => {
+    db.prepare(`DELETE FROM caption_templates WHERE id = ? AND workspace_id = ?`).run(
+      req.params.id,
+      req.session!.workspaceId
+    );
+    void deleteRemoteRecord('caption_templates', 'id', req.params.id);
+    scheduleBackgroundSync(req.session!.workspaceId);
+    res.json({ ok: true });
   });
 
   return router;

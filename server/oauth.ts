@@ -3,12 +3,7 @@ import { db, getTrustedProductionUrl, newId, nowIso } from './db.ts';
 import type { PlatformType } from './db.ts';
 import { decryptSecret, encryptSecret, generatePkcePair } from './crypto.ts';
 import { normalizeTrustedProductionUrl } from './config.ts';
-import {
-  consumeOAuthStateRemote,
-  deleteRemoteRecordSafe,
-  persistOAuthStateRemote,
-  scheduleBackgroundSync,
-} from './sync.ts';
+import { scheduleBackgroundSync } from './sync.ts';
 
 export interface PlatformGuide {
   platform: PlatformType;
@@ -133,12 +128,12 @@ export function getDecryptedIntegrationCredentials(
   };
 }
 
-export async function createOAuthAuthorizationUrl(params: {
+export function createOAuthAuthorizationUrl(params: {
   workspaceId: string;
   platform: PlatformType;
   baseUrl: string;
   reconnectAccountId?: string | null;
-}): Promise<{ url: string; state: string; redirectUri: string }> {
+}): { url: string; state: string; redirectUri: string } {
   const trustedOrigin = normalizeTrustedProductionUrl(params.baseUrl);
   if (!trustedOrigin) {
     throw new Error('OAuth dinonaktifkan hingga URL Produksi yang valid dikonfigurasi di Pengaturan.');
@@ -152,7 +147,6 @@ export async function createOAuthAuthorizationUrl(params: {
   const state = crypto.randomBytes(24).toString('hex');
   const { codeVerifier, codeChallenge } = generatePkcePair();
   const redirectUri = `${trustedOrigin}/api/oauth/callback/${params.platform}`;
-  const createdAt = nowIso();
   const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
 
   db.prepare(
@@ -167,19 +161,8 @@ export async function createOAuthAuthorizationUrl(params: {
     redirectUri,
     params.reconnectAccountId ?? null,
     expiresAt,
-    createdAt
+    nowIso()
   );
-
-  await persistOAuthStateRemote({
-    state,
-    workspace_id: params.workspaceId,
-    platform: params.platform,
-    code_verifier: codeVerifier,
-    redirect_uri: redirectUri,
-    reconnect_account_id: params.reconnectAccountId ?? null,
-    expires_at: expiresAt,
-    created_at: createdAt,
-  });
 
   let authUrl = '';
   const guide = PLATFORM_GUIDES[params.platform];
@@ -250,32 +233,16 @@ export async function exchangeOAuthCallback(params: {
     return { ok: false, message: 'Parameter code atau state OAuth tidak lengkap.' };
   }
 
-  let stateRow = db
+  const stateRow = db
     .prepare(`SELECT * FROM oauth_states WHERE state = ? AND platform = ?`)
     .get(params.state, params.platform) as unknown as OAuthStateRow | undefined;
-
-  if (stateRow) {
-    // Single-use state deletion in both local SQLite and Supabase
-    db.prepare(`DELETE FROM oauth_states WHERE state = ?`).run(params.state);
-    await deleteRemoteRecordSafe('oauth_states', 'state', params.state);
-  } else {
-    const remoteState = await consumeOAuthStateRemote(params.state, params.platform);
-    if (remoteState) {
-      stateRow = {
-        state: remoteState.state,
-        workspace_id: remoteState.workspace_id,
-        platform: remoteState.platform as PlatformType,
-        code_verifier: remoteState.code_verifier,
-        redirect_uri: remoteState.redirect_uri,
-        reconnect_account_id: remoteState.reconnect_account_id,
-        expires_at: remoteState.expires_at,
-      };
-    }
-  }
 
   if (!stateRow) {
     return { ok: false, message: 'State OAuth tidak valid atau sudah digunakan.' };
   }
+
+  // Single-use state deletion
+  db.prepare(`DELETE FROM oauth_states WHERE state = ?`).run(params.state);
 
   if (new Date(stateRow.expires_at).getTime() < Date.now()) {
     return { ok: false, message: 'Sesi otorisasi OAuth telah kedaluwarsa. Silakan coba lagi.' };

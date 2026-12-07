@@ -53,23 +53,15 @@ export function sha256Hex(input: string | Buffer): string {
   return crypto.createHash('sha256').update(input).digest('hex');
 }
 
-export const SESSION_COOKIE_NAME = 'clipmedia_session';
-export const SB_REFRESH_COOKIE_NAME = 'clipmedia_sb_rt';
-export const SESSION_TTL_SECONDS = 60 * 60 * 24 * 7; // 7 days persistent session
-
 export interface SessionPayload {
   userId: string;
   workspaceId: string;
   email: string;
   role: string;
-  authProvider?: 'supabase' | 'local';
   exp: number;
 }
 
-export function signSessionToken(
-  payload: Omit<SessionPayload, 'exp'>,
-  ttlSeconds = SESSION_TTL_SECONDS
-): string {
+export function signSessionToken(payload: Omit<SessionPayload, 'exp'>, ttlSeconds = 60 * 60 * 24): string {
   const fullPayload: SessionPayload = {
     ...payload,
     exp: Math.floor(Date.now() / 1000) + ttlSeconds,
@@ -98,50 +90,6 @@ export function verifySessionToken(token: string): SessionPayload | null {
   } catch {
     return null;
   }
-}
-
-export function parseCookies(cookieHeader: string | undefined): Record<string, string> {
-  const result: Record<string, string> = {};
-  if (!cookieHeader) return result;
-  for (const part of cookieHeader.split(';')) {
-    const idx = part.indexOf('=');
-    if (idx <= 0) continue;
-    const key = part.slice(0, idx).trim();
-    const rawVal = part.slice(idx + 1).trim();
-    if (!key) continue;
-    try {
-      result[key] = decodeURIComponent(rawVal);
-    } catch {
-      result[key] = rawVal;
-    }
-  }
-  return result;
-}
-
-export function buildAuthCookieHeader(
-  name: string,
-  value: string,
-  options: { maxAgeSeconds: number; isHttps: boolean }
-): string {
-  const encoded = encodeURIComponent(value);
-  const parts = [
-    `${name}=${encoded}`,
-    'Path=/',
-    `Max-Age=${Math.max(0, Math.floor(options.maxAgeSeconds))}`,
-    'HttpOnly',
-  ];
-  if (options.isHttps) {
-    parts.push('Secure', 'SameSite=None', 'Partitioned');
-  } else {
-    parts.push('SameSite=Lax');
-  }
-  return parts.join('; ');
-}
-
-export function timingSafeStringMatch(a: string, b: string): boolean {
-  const aBuf = Buffer.from(sha256Hex(a), 'hex');
-  const bBuf = Buffer.from(sha256Hex(b), 'hex');
-  return crypto.timingSafeEqual(aBuf, bBuf);
 }
 
 export function signWebhookPayload(secret: string, body: string): string {
