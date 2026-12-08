@@ -10,6 +10,12 @@ import {
   sanitizeSupabaseErrorMessage,
 } from './supabase.ts';
 import { requireSupabaseAdminIfConfigured, SupabasePersistenceError } from './sync.ts';
+import {
+  discoverMetaManagedPages,
+  META_FACEBOOK_SCOPES,
+  META_INSTAGRAM_SCOPES,
+  MetaOAuthError,
+} from './metaOAuth.ts';
 
 function throwPostgrestError(
   err: { code?: string; message?: string; details?: string; hint?: string } | null | undefined,
@@ -1735,7 +1741,11 @@ export async function persistConnectedAccountAuthoritative(input: {
   const accountCreatedAt = existingAcc?.created_at || ts;
   const isDefault = Boolean(existingAcc?.is_default);
 
-  // Merge metadata cleanly, stripping any stale refresh lock fields
+  // Clear any stale in-flight refresh promise for this account so freshly reauthorized credentials
+  // can never be overwritten or raced by a pre-reauthorization refresh flight.
+  inFlightRefreshes.delete(accountId);
+
+  // Merge metadata cleanly, stripping any stale refresh lock or prior declined-permission error state
   const mergedMeta: Record<string, unknown> = {
     ...safeJsonObject(existingAcc?.metadata_json),
     ...input.metadata,
@@ -2108,53 +2118,40 @@ async function refreshMetaPageToken(params: {
   const userExpiresIn = Number(llData.expires_in || 5184000); // ~60 days
   const userTokenExpiresAt = new Date(Date.now() + userExpiresIn * 1000).toISOString();
 
-  // Step 2: Re-fetch managed Pages (and linked Instagram Business account) to obtain a fresh Page access token
-  const pagesResp = await fetch(
-    `https://graph.facebook.com/v21.0/me/accounts?fields=id,name,access_token,picture{url},instagram_business_account{id,username,name,profile_picture_url}&access_token=${encodeURIComponent(nextUserToken)}`,
-    { signal: AbortSignal.timeout(20_000) }
-  );
-  const pagesRaw = await pagesResp.text();
-  let pagesData: {
-    data?: Array<{
-      id: string;
-      name: string;
-      access_token?: string;
-      instagram_business_account?: { id: string; username?: string; name?: string };
-    }>;
-    error?: Record<string, unknown>;
-  } = {};
+  // Step 2: Re-fetch managed Pages with full pagination (and linked IG Professional account for Instagram)
+  let pages;
   try {
-    pagesData = JSON.parse(pagesRaw);
-  } catch {
-    // non-json
-  }
-
-  if (!pagesResp.ok) {
-    const classified = classifyPlatformApiError({
+    const discovered = await discoverMetaManagedPages({
       platform: params.platform,
-      httpStatus: pagesResp.status,
-      rawBody: pagesRaw,
-      parsedBody: pagesData as unknown as Record<string, unknown>,
-      stage: 'token_refresh',
+      workspaceId: params.account.workspace_id,
+      userToken: nextUserToken,
+      includeInstagramFields: params.platform === 'instagram',
     });
-    throw new PlatformTokenError({
-      message: classified.userMessage,
-      code: classified.errorCode,
-      kind: classified.kind === 'token_expired_or_invalid' ? 'reconnection_required' : classified.kind,
-      accountStatus: classified.kind === 'transient' ? null : classified.accountStatus || 'Reconnection Required',
-      retryable: classified.retryable,
-      actionRequired: !classified.retryable,
-      httpStatus: pagesResp.status,
-    });
+    pages = discovered.pages;
+  } catch (err) {
+    if (err instanceof MetaOAuthError) {
+      throw new PlatformTokenError({
+        message: err.message,
+        code: err.code,
+        kind:
+          err.accountStatus === 'Insufficient Permissions'
+            ? 'insufficient_permissions'
+            : 'reconnection_required',
+        accountStatus: err.accountStatus || 'Reconnection Required',
+        retryable: false,
+        actionRequired: true,
+        httpStatus: err.httpStatus,
+      });
+    }
+    throw err;
   }
 
-  const pages = pagesData.data || [];
   if (params.platform === 'facebook') {
     const targetPageId = String(params.metadata.pageId || params.account.platform_account_id);
     const matched = pages.find((p) => p.id === targetPageId);
-    if (!matched || !matched.access_token) {
+    if (!matched || !matched.accessToken) {
       throw new PlatformTokenError({
-        message: `Facebook Page (${params.account.display_name}) tidak lagi dapat diakses oleh akun Meta ini. Hubungkan ulang akun Facebook.`,
+        message: `Facebook Page (${params.account.display_name}) tidak lagi dapat diakses atau tidak mengembalikan Page Access Token. Hubungkan ulang akun Facebook dan pastikan Page dicentang pada dialog izin Meta.`,
         code: 'FACEBOOK_PAGE_ACCESS_LOST',
         kind: 'insufficient_permissions',
         accountStatus: 'Insufficient Permissions',
@@ -2163,12 +2160,14 @@ async function refreshMetaPageToken(params: {
       });
     }
     return {
-      accessToken: matched.access_token,
+      accessToken: matched.accessToken,
       refreshToken: nextUserToken,
       expiresAt: userTokenExpiresAt,
       refreshExpiresAt: userTokenExpiresAt,
       metadataPatch: {
         pageId: matched.id,
+        pageName: matched.name,
+        pageTasks: matched.tasks,
         tokenKind: 'page_access_token',
         authFlow: 'meta_graph_business',
         userTokenExpiresAt,
@@ -2176,16 +2175,16 @@ async function refreshMetaPageToken(params: {
     };
   }
 
-  // Instagram Reels via Meta Graph API (linked Facebook Page -> instagram_business_account)
+  // Instagram Reels via Meta Graph API (linked Facebook Page -> instagram_business_account / connected_instagram_account)
   const targetIgId = String(params.metadata.igUserId || params.account.platform_account_id);
   const targetLinkedPageId = params.metadata.linkedPageId ? String(params.metadata.linkedPageId) : null;
   const matchedPage =
-    pages.find((p) => p.instagram_business_account?.id === targetIgId) ||
+    pages.find((p) => p.instagramAccount?.id === targetIgId) ||
     (targetLinkedPageId
-      ? pages.find((p) => p.id === targetLinkedPageId && Boolean(p.instagram_business_account?.id))
+      ? pages.find((p) => p.id === targetLinkedPageId && Boolean(p.instagramAccount?.id))
       : undefined);
 
-  if (!matchedPage || !matchedPage.access_token || !matchedPage.instagram_business_account?.id) {
+  if (!matchedPage || !matchedPage.accessToken || !matchedPage.instagramAccount?.id) {
     throw new PlatformTokenError({
       message: `Akun Instagram Profesional (${params.account.display_name}) tidak lagi tertaut ke Facebook Page yang dapat diakses. Periksa tautan akun Profesional dan hubungkan ulang.`,
       code: 'INSTAGRAM_PROFESSIONAL_LINK_LOST',
@@ -2197,13 +2196,14 @@ async function refreshMetaPageToken(params: {
   }
 
   return {
-    accessToken: matchedPage.access_token,
+    accessToken: matchedPage.accessToken,
     refreshToken: nextUserToken,
     expiresAt: userTokenExpiresAt,
     refreshExpiresAt: userTokenExpiresAt,
     metadataPatch: {
-      igUserId: matchedPage.instagram_business_account.id,
+      igUserId: matchedPage.instagramAccount.id,
       linkedPageId: matchedPage.id,
+      linkedPageName: matchedPage.name,
       tokenKind: 'page_access_token',
       authFlow: 'meta_instagram_graph',
       userTokenExpiresAt,
@@ -3011,10 +3011,10 @@ export async function validateAccountConnection(socialAccountId: string): Promis
       if (latestCred?.refresh_token_encrypted) {
         const permCheck = await verifyMetaUserPermissions({
           userToken: decryptSecret(latestCred.refresh_token_encrypted),
-          required: ['pages_manage_posts', 'pages_show_list'],
+          required: [...META_FACEBOOK_SCOPES],
         });
         if (permCheck.checked && permCheck.missing.length > 0) {
-          const msg = `Izin Facebook berikut belum aktif: ${permCheck.missing.join(', ')}. Hubungkan ulang akun Facebook.`;
+          const msg = `Izin Facebook berikut belum aktif: ${permCheck.missing.join(', ')}. Klik "Hubungkan Ulang" dan pilih Edit Access pada dialog Meta.`;
           await updateAccountAuthStateAuthoritative({
             account: result.tokenCtx.account,
             status: 'Insufficient Permissions',
@@ -3081,10 +3081,10 @@ export async function validateAccountConnection(socialAccountId: string): Promis
     if (latestCred?.refresh_token_encrypted) {
       const permCheck = await verifyMetaUserPermissions({
         userToken: decryptSecret(latestCred.refresh_token_encrypted),
-        required: ['instagram_basic', 'instagram_content_publish'],
+        required: [...META_INSTAGRAM_SCOPES],
       });
       if (permCheck.checked && permCheck.missing.length > 0) {
-        const msg = `Izin Instagram berikut belum aktif: ${permCheck.missing.join(', ')}. Pastikan akun adalah Business/Creator dan hubungkan ulang.`;
+        const msg = `Izin Instagram berikut belum aktif: ${permCheck.missing.join(', ')}. Pastikan akun bertipe Profesional (Business/Creator), klik "Hubungkan Ulang", dan centang semua izin pada dialog Meta.`;
         await updateAccountAuthStateAuthoritative({
           account: result.tokenCtx.account,
           status: 'Insufficient Permissions',
@@ -3145,24 +3145,27 @@ export async function validateAccountConnection(socialAccountId: string): Promis
 async function verifyMetaUserPermissions(params: {
   userToken: string;
   required: string[];
-}): Promise<{ checked: boolean; missing: string[] }> {
+}): Promise<{ checked: boolean; missing: string[]; declined: string[] }> {
   try {
-    const r = await fetch(
-      `https://graph.facebook.com/v21.0/me/permissions?access_token=${encodeURIComponent(params.userToken)}`,
-      { signal: AbortSignal.timeout(10_000) }
-    );
-    if (!r.ok) return { checked: false, missing: [] };
+    const r = await fetch('https://graph.facebook.com/v21.0/me/permissions', {
+      headers: { Authorization: `Bearer ${params.userToken}` },
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!r.ok) return { checked: false, missing: [], declined: [] };
     const data = (await r.json()) as {
       data?: Array<{ permission?: string; status?: string }>;
     };
-    if (!Array.isArray(data.data)) return { checked: false, missing: [] };
+    if (!Array.isArray(data.data)) return { checked: false, missing: [], declined: [] };
     const granted = new Set(
       data.data.filter((p) => p.status === 'granted' && p.permission).map((p) => String(p.permission))
     );
+    const declined = data.data
+      .filter((p) => (p.status === 'declined' || p.status === 'expired') && p.permission)
+      .map((p) => String(p.permission));
     const missing = params.required.filter((req) => !granted.has(req));
-    return { checked: true, missing };
+    return { checked: true, missing, declined };
   } catch {
-    return { checked: false, missing: [] };
+    return { checked: false, missing: [], declined: [] };
   }
 }
 

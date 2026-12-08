@@ -261,6 +261,7 @@ export function IntegrationsPage({
         void loadAll();
       } else if (event.data?.type === 'OAUTH_AUTH_ERROR') {
         setError(event.data.message || 'Otorisasi OAuth gagal.');
+        void loadAll();
       }
     };
     window.addEventListener('message', onMessage);

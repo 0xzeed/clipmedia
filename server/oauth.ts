@@ -12,11 +12,25 @@ import {
   loadAuthoritativeIntegrationConfig,
   persistConnectedAccountAuthoritative,
   recomputeIntegrationSummaryStatus,
+  safeJsonObject,
   sanitizeProviderError,
   syncAuthoritativeOAuthStateFromSupabase,
   validateAccountConnection,
 } from './tokenManager.ts';
 import type { IntegrationConfigRecord } from './tokenManager.ts';
+import {
+  assertMetaRequiredPermissions,
+  buildEmptyMetaPagesError,
+  buildMetaAuthorizationUrl,
+  discoverLinkedInstagramAccounts,
+  discoverMetaManagedPages,
+  exchangeMetaAuthorizationCode,
+  inspectMetaUserTokenAndPermissions,
+  logMetaDiagnostic,
+  META_FACEBOOK_SCOPES,
+  META_INSTAGRAM_SCOPES,
+  MetaOAuthError,
+} from './metaOAuth.ts';
 
 export interface PlatformGuide {
   platform: PlatformType;
@@ -75,9 +89,9 @@ export const PLATFORM_GUIDES: Record<PlatformType, PlatformGuide> = {
     consoleUrl: 'https://developers.facebook.com/apps/',
     clientIdLabel: 'Meta App ID',
     clientSecretLabel: 'Meta App Secret',
-    requiredScopes: ['pages_show_list', 'pages_read_engagement', 'pages_manage_posts'],
+    requiredScopes: [...META_FACEBOOK_SCOPES],
     approvalNote:
-      'Memerlukan Halaman Facebook (Page) yang dikelola pengguna serta lolos Meta App Review untuk pengguna non-developer.',
+      'Memerlukan Halaman Facebook (Page) yang dikelola dengan akses penuh (Admin / Full Control) serta lolos Meta App Review untuk pengguna non-developer.',
     setupSteps: [
       'Buat aplikasi Business di Meta for Developers.',
       'Tambahkan produk Facebook Login for Business.',
@@ -92,7 +106,7 @@ export const PLATFORM_GUIDES: Record<PlatformType, PlatformGuide> = {
     consoleUrl: 'https://developers.facebook.com/apps/',
     clientIdLabel: 'Meta / Instagram App ID',
     clientSecretLabel: 'Meta / Instagram App Secret',
-    requiredScopes: ['instagram_basic', 'instagram_content_publish', 'pages_show_list'],
+    requiredScopes: [...META_INSTAGRAM_SCOPES],
     approvalNote:
       'Menggunakan Meta Graph API (Facebook Login for Business). Akun Instagram wajib bertipe Profesional (Business/Creator) yang tertaut ke Facebook Page.',
     setupSteps: [
@@ -222,17 +236,26 @@ export async function createOAuthAuthorizationUrl(params: {
     authUrl = `https://www.tiktok.com/v2/auth/authorize/?${q.toString()}`;
   } else {
     // Facebook Reels & Instagram Reels via Meta Graph API (Facebook Login for Business)
-    const q = new URLSearchParams({
-      client_id: clientId,
-      redirect_uri: redirectUri,
-      response_type: 'code',
-      scope: guide.requiredScopes.join(','),
+    // Always pass auth_type=rerequest & return_scopes=true so revoked Business Integration
+    // permissions or Page/Instagram granular asset selections are re-prompted cleanly.
+    const configMeta = safeJsonObject(config.config_metadata_json);
+    const loginConfigId =
+      typeof configMeta.login_config_id === 'string' && configMeta.login_config_id.trim()
+        ? configMeta.login_config_id.trim()
+        : null;
+    authUrl = buildMetaAuthorizationUrl({
+      clientId,
+      redirectUri,
       state,
+      platform: params.platform,
+      loginConfigId,
     });
-    if (params.reconnectAccountId) {
-      q.set('auth_type', 'rerequest');
-    }
-    authUrl = `https://www.facebook.com/v21.0/dialog/oauth?${q.toString()}`;
+    logMetaDiagnostic('info', 'Generated Meta OAuth authorization URL with auth_type=rerequest', {
+      stage: 'oauth_url',
+      platform: params.platform,
+      workspaceId: params.workspaceId,
+      note: params.reconnectAccountId ? 'reconnect_flow' : 'connect_flow',
+    });
   }
 
   return { url: authUrl, state, redirectUri };
@@ -248,25 +271,6 @@ interface OAuthStateRow {
   expires_at: string;
 }
 
-async function fetchMetaGrantedPermissions(userToken: string): Promise<string[]> {
-  try {
-    const resp = await fetch(
-      `https://graph.facebook.com/v21.0/me/permissions?access_token=${encodeURIComponent(userToken)}`,
-      { signal: AbortSignal.timeout(10_000) }
-    );
-    if (!resp.ok) return [];
-    const data = (await resp.json()) as {
-      data?: Array<{ permission?: string; status?: string }>;
-    };
-    if (!Array.isArray(data.data)) return [];
-    return data.data
-      .filter((p) => p.status === 'granted' && p.permission)
-      .map((p) => String(p.permission));
-  } catch {
-    return [];
-  }
-}
-
 export async function exchangeOAuthCallback(params: {
   platform: PlatformType;
   code?: string;
@@ -275,6 +279,20 @@ export async function exchangeOAuthCallback(params: {
   errorDescription?: string;
 }): Promise<{ ok: boolean; message: string; accountCount?: number }> {
   if (params.error) {
+    if (params.platform === 'facebook' || params.platform === 'instagram') {
+      logMetaDiagnostic('warn', 'Meta OAuth callback returned provider error', {
+        stage: 'callback_error',
+        platform: params.platform,
+        note: `${params.error}: ${params.errorDescription || ''}`,
+      });
+      if (params.error === 'access_denied') {
+        return {
+          ok: false,
+          message:
+            'Otorisasi Meta dibatalkan atau izin ditolak. Klik "Hubungkan Akun" lagi dan setujui semua izin serta pilih Facebook Page yang diinginkan.',
+        };
+      }
+    }
     return {
       ok: false,
       message: sanitizeProviderError(
@@ -470,131 +488,147 @@ export async function exchangeOAuthCallback(params: {
       connectedAccounts = 1;
     } else {
       // Facebook Reels & Instagram Reels via Meta Graph API (Facebook Login for Business)
-      const tokenUrl = new URL('https://graph.facebook.com/v21.0/oauth/access_token');
-      tokenUrl.searchParams.set('client_id', clientId);
-      tokenUrl.searchParams.set('client_secret', clientSecret);
-      tokenUrl.searchParams.set('redirect_uri', stateRow.redirect_uri);
-      tokenUrl.searchParams.set('code', params.code);
+      const metaPlatform = params.platform;
+      const { longLivedUserToken, userTokenExpiresAt, usedLongLivedExchange } =
+        await exchangeMetaAuthorizationCode({
+          platform: metaPlatform,
+          workspaceId: stateRow.workspace_id,
+          clientId,
+          clientSecret,
+          redirectUri: stateRow.redirect_uri,
+          code: params.code,
+        });
 
-      const tokenResp = await fetch(tokenUrl.toString(), { signal: AbortSignal.timeout(20_000) });
-      const tokenData = (await tokenResp.json()) as {
-        access_token?: string;
-        expires_in?: number;
-        error?: { message?: string };
-      };
-      if (!tokenResp.ok || !tokenData.access_token) {
-        throw new Error(
-          sanitizeProviderError(tokenData.error?.message, 'Gagal menukar token Meta Graph API.')
-        );
+      // Step 1: Audit token validity (/debug_token) and granted/declined/expired permissions (/me/permissions)
+      // BEFORE attempting /me/accounts so missing permissions or revoked assets are reported accurately.
+      const audit = await inspectMetaUserTokenAndPermissions({
+        platform: metaPlatform,
+        workspaceId: stateRow.workspace_id,
+        userToken: longLivedUserToken,
+        clientId,
+        clientSecret,
+      });
+
+      assertMetaRequiredPermissions({
+        platform: metaPlatform,
+        audit,
+      });
+
+      // Step 2: Paginated Facebook Page discovery (/me/accounts?limit=100 + paging.next + granular fallback).
+      // Only request instagram_business_account / connected_instagram_account on Instagram OAuth
+      // (or when instagram_basic is explicitly granted) so Facebook OAuth never fails on IG fields.
+      const includeInstagramFields =
+        metaPlatform === 'instagram' || audit.granted.includes('instagram_basic');
+      const { pages } = await discoverMetaManagedPages({
+        platform: metaPlatform,
+        workspaceId: stateRow.workspace_id,
+        userToken: longLivedUserToken,
+        includeInstagramFields,
+        granularPageTargetIds: audit.granularPageTargetIds,
+      });
+
+      if (!pages.length) {
+        throw buildEmptyMetaPagesError({
+          platform: metaPlatform,
+          audit,
+        });
       }
 
-      // Exchange short-lived user token for long-lived user token (~60 days)
-      const llUrl = new URL('https://graph.facebook.com/v21.0/oauth/access_token');
-      llUrl.searchParams.set('grant_type', 'fb_exchange_token');
-      llUrl.searchParams.set('client_id', clientId);
-      llUrl.searchParams.set('client_secret', clientSecret);
-      llUrl.searchParams.set('fb_exchange_token', tokenData.access_token);
-      const llResp = await fetch(llUrl.toString(), { signal: AbortSignal.timeout(20_000) });
-      const llData = (await llResp.json()) as { access_token?: string; expires_in?: number };
-      const longLivedUserToken = llData.access_token || tokenData.access_token;
-      const userExpiresIn = Number(llData.expires_in || tokenData.expires_in || 5184000);
-      const userTokenExpiresAt = new Date(Date.now() + userExpiresIn * 1000).toISOString();
-
-      const [pagesResp, grantedPerms] = await Promise.all([
-        fetch(
-          `https://graph.facebook.com/v21.0/me/accounts?fields=id,name,access_token,picture{url},instagram_business_account{id,username,name,profile_picture_url}&access_token=${encodeURIComponent(longLivedUserToken)}`,
-          { signal: AbortSignal.timeout(20_000) }
-        ),
-        fetchMetaGrantedPermissions(longLivedUserToken),
-      ]);
-
-      const pagesData = (await pagesResp.json()) as {
-        data?: Array<{
-          id: string;
-          name: string;
-          access_token?: string;
-          picture?: { data?: { url?: string } };
-          instagram_business_account?: {
-            id: string;
-            username?: string;
-            name?: string;
-            profile_picture_url?: string;
-          };
-        }>;
-        error?: { message?: string };
-      };
-      if (!pagesResp.ok) {
-        throw new Error(
-          sanitizeProviderError(pagesData.error?.message, 'Gagal mengambil daftar Facebook Page.')
-        );
-      }
-
-      const pages = pagesData.data || [];
-      if (params.platform === 'facebook') {
-        if (!pages.length) {
-          throw new Error('Tidak ditemukan Facebook Page yang dikelola akun ini.');
+      if (metaPlatform === 'facebook') {
+        const publishablePages = pages.filter((p) => Boolean(p.accessToken));
+        if (!publishablePages.length) {
+          throw new MetaOAuthError({
+            message: `Ditemukan ${pages.length} Facebook Page, tetapi Meta tidak mengembalikan Page Access Token. Pastikan akun Facebook Anda memiliki peran Admin / Full Control (CREATE_CONTENT / MANAGE) pada Page tersebut serta menyetujui izin pages_manage_posts dan pages_read_engagement.`,
+            code: 'FACEBOOK_PAGE_TOKEN_MISSING',
+            integrationStatus: 'Insufficient Permissions',
+            accountStatus: 'Insufficient Permissions',
+            httpStatus: 403,
+          });
         }
-        const scopeStr =
-          grantedPerms.length > 0 ? grantedPerms.join(',') : PLATFORM_GUIDES.facebook.requiredScopes.join(',');
 
-        for (const page of pages) {
-          const hasPageToken = Boolean(page.access_token);
+        const scopeStr =
+          audit.granted.length > 0
+            ? audit.granted.join(',')
+            : META_FACEBOOK_SCOPES.join(',');
+
+        for (const page of publishablePages) {
           await persistConnectedAccountAuthoritative({
             workspaceId: stateRow.workspace_id,
             platform: 'facebook',
             platformAccountId: page.id,
             username: page.name,
             displayName: page.name,
-            profilePictureUrl: page.picture?.data?.url || null,
-            // Store Page Access Token in access_token_encrypted AND encrypted long-lived User token in refresh_token_encrypted
-            accessToken: page.access_token || longLivedUserToken,
+            profilePictureUrl: page.profilePictureUrl,
+            // Store genuine Page Access Token in access_token_encrypted AND encrypted long-lived User token in refresh_token_encrypted
+            accessToken: page.accessToken!,
             refreshToken: longLivedUserToken,
             scope: scopeStr,
             expiresAt: userTokenExpiresAt,
             refreshExpiresAt: userTokenExpiresAt,
             metadata: {
               pageId: page.id,
-              tokenKind: hasPageToken ? 'page_access_token' : 'user_access_token',
+              pageName: page.name,
+              pageTasks: page.tasks,
+              tokenKind: 'page_access_token',
               authFlow: 'meta_graph_business',
+              usedLongLivedExchange,
               userTokenExpiresAt,
-              grantedPermissions: grantedPerms,
+              grantedPermissions: audit.granted,
+              declinedPermissions: audit.declined,
             },
             reconnectAccountId: stateRow.reconnect_account_id,
           });
           connectedAccounts++;
         }
       } else {
-        const igPages = pages.filter((p) => Boolean(p.instagram_business_account?.id));
-        if (!igPages.length) {
-          throw new Error(
-            'Tidak ditemukan akun Instagram Business/Creator yang tertaut ke Facebook Page.'
-          );
-        }
-        const scopeStr =
-          grantedPerms.length > 0 ? grantedPerms.join(',') : PLATFORM_GUIDES.instagram.requiredScopes.join(',');
+        // Instagram Reels: discover linked Instagram Professional (Business/Creator) accounts
+        // across authorized Pages (inline + connected_instagram_account + direct Page-token fallback)
+        const linkedAccounts = await discoverLinkedInstagramAccounts({
+          workspaceId: stateRow.workspace_id,
+          pages,
+          audit,
+        });
 
-        for (const page of igPages) {
-          const ig = page.instagram_business_account!;
-          const hasPageToken = Boolean(page.access_token);
+        const publishableIg = linkedAccounts.filter((item) => Boolean(item.page.accessToken));
+        if (!publishableIg.length) {
+          throw new MetaOAuthError({
+            message: `Ditemukan ${linkedAccounts.length} akun Instagram Profesional, tetapi Facebook Page tertaut tidak mengembalikan Page Access Token. Pastikan Anda memiliki akses Admin / Full Control pada Facebook Page tertaut dan hubungkan ulang.`,
+            code: 'INSTAGRAM_PAGE_TOKEN_MISSING',
+            integrationStatus: 'Insufficient Permissions',
+            accountStatus: 'Insufficient Permissions',
+            httpStatus: 403,
+          });
+        }
+
+        const scopeStr =
+          audit.granted.length > 0
+            ? audit.granted.join(',')
+            : META_INSTAGRAM_SCOPES.join(',');
+
+        for (const { page, instagram } of publishableIg) {
           await persistConnectedAccountAuthoritative({
             workspaceId: stateRow.workspace_id,
             platform: 'instagram',
-            platformAccountId: ig.id,
-            username: ig.username || ig.id,
-            displayName: ig.name || ig.username || 'Instagram Business',
-            profilePictureUrl: ig.profile_picture_url || null,
-            accessToken: page.access_token || longLivedUserToken,
+            platformAccountId: instagram.id,
+            username: instagram.username || instagram.id,
+            displayName: instagram.name || instagram.username || 'Instagram Professional',
+            profilePictureUrl: instagram.profilePictureUrl,
+            accessToken: page.accessToken!,
             refreshToken: longLivedUserToken,
             scope: scopeStr,
             expiresAt: userTokenExpiresAt,
             refreshExpiresAt: userTokenExpiresAt,
             metadata: {
-              igUserId: ig.id,
+              igUserId: instagram.id,
               linkedPageId: page.id,
-              tokenKind: hasPageToken ? 'page_access_token' : 'user_access_token',
+              linkedPageName: page.name,
+              discoverySource: instagram.source,
+              tokenKind: 'page_access_token',
               authFlow: 'meta_instagram_graph',
+              usedLongLivedExchange,
               userTokenExpiresAt,
-              grantedPermissions: grantedPerms,
+              grantedPermissions: audit.granted,
+              declinedPermissions: audit.declined,
             },
             reconnectAccountId: stateRow.reconnect_account_id,
           });
@@ -616,9 +650,10 @@ export async function exchangeOAuthCallback(params: {
     };
   } catch (err) {
     const message = sanitizeProviderError(err, 'Pertukaran token OAuth gagal.');
+    const errorStatus = err instanceof MetaOAuthError ? err.integrationStatus : 'Error';
     await recomputeIntegrationSummaryStatus(stateRow.workspace_id, params.platform, {
       lastError: message,
-      overrideStatus: 'Error',
+      overrideStatus: errorStatus,
     }).catch(() => undefined);
     return { ok: false, message };
   }
