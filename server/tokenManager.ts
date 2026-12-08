@@ -22,6 +22,14 @@ import {
   MetaOAuthError,
 } from './metaOAuth.ts';
 import type { DiscoveredMetaPage } from './metaOAuth.ts';
+import {
+  buildTikTokCapabilitySummaryIndonesian,
+  buildTikTokUserInfoFields,
+  evaluateTikTokScopeCapabilities,
+  formatTikTokEndpointError,
+  TIKTOK_OAUTH_TOKEN_URL,
+  TIKTOK_USER_INFO_URL,
+} from './tiktokOAuth.ts';
 
 function throwPostgrestError(
   err: { code?: string; message?: string; details?: string; hint?: string } | null | undefined,
@@ -2020,7 +2028,7 @@ async function refreshTikTokToken(params: {
     });
   }
 
-  const resp = await fetch('https://open.tiktokapis.com/v2/oauth/token/', {
+  const resp = await fetch(TIKTOK_OAUTH_TOKEN_URL, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({
@@ -2048,8 +2056,19 @@ async function refreshTikTokToken(params: {
       parsedBody: data,
       stage: 'token_refresh',
     });
+    const errObj =
+      data.error && typeof data.error === 'object' ? (data.error as Record<string, unknown>) : null;
+    const errCode =
+      (typeof errObj?.code === 'string' && errObj.code) ||
+      (typeof data.error === 'string' && data.error) ||
+      null;
     throw new PlatformTokenError({
-      message: classified.userMessage,
+      message: formatTikTokEndpointError({
+        endpoint: 'POST /v2/oauth/token/ (refresh_token)',
+        httpStatus: resp.status,
+        errorCode: errCode,
+        providerMessage: classified.userMessage,
+      }),
       code: classified.errorCode,
       kind: classified.kind,
       accountStatus: classified.accountStatus || 'Reconnection Required',
@@ -2067,12 +2086,23 @@ async function refreshTikTokToken(params: {
       ? new Date(Date.now() + refreshExpiresIn * 1000).toISOString()
       : params.refreshExpiresAt;
 
+  const refreshedScopeRaw = typeof data.scope === 'string' && data.scope.trim() ? data.scope.trim() : null;
+  const scopeAudit = refreshedScopeRaw ? evaluateTikTokScopeCapabilities(refreshedScopeRaw) : null;
+
   return {
     accessToken: String(data.access_token),
     refreshToken: typeof data.refresh_token === 'string' && data.refresh_token ? data.refresh_token : null,
     expiresAt,
     refreshExpiresAt,
-    scope: typeof data.scope === 'string' && data.scope ? data.scope : null,
+    scope: scopeAudit ? scopeAudit.rawScopeString : null,
+    metadataPatch: scopeAudit
+      ? {
+          grantedScopes: scopeAudit.grantedScopes,
+          tiktokCapabilities: scopeAudit.capabilities,
+          missingRecommendedScopes: scopeAudit.missingRecommendedScopes,
+          refreshExpiresAt,
+        }
+      : { refreshExpiresAt },
   };
 }
 
@@ -3040,13 +3070,28 @@ export async function validateAccountConnection(socialAccountId: string): Promis
     }
 
     if (platform === 'tiktok') {
-      const result = await executeWithPlatformAuth<{ displayName: string }>({
+      const initialScopeAudit = evaluateTikTokScopeCapabilities(bundle.credential?.scope || '');
+      const result = await executeWithPlatformAuth<{ displayName: string; profileFetched: boolean }>({
         socialAccountId,
         platform: 'tiktok',
         stage: 'api_call',
         execute: async (ctx) => {
+          const currentAudit = evaluateTikTokScopeCapabilities(ctx.scope || '');
+          // If user.info.basic was explicitly omitted during OAuth, do not fail connection validation over optional profile lookup
+          if (currentAudit.grantedScopes.length > 0 && !currentAudit.capabilities.canReadBasicProfile) {
+            return {
+              ok: true,
+              data: {
+                displayName: account.display_name,
+                profileFetched: false,
+              },
+            };
+          }
+
+          const allowedFields = buildTikTokUserInfoFields(currentAudit.grantedScopes);
+          const fieldsParam = allowedFields.join(',');
           const r = await fetch(
-            'https://open.tiktokapis.com/v2/user/info/?fields=open_id,display_name,username,avatar_url',
+            `${TIKTOK_USER_INFO_URL}?fields=${encodeURIComponent(fieldsParam)}`,
             {
               headers: { Authorization: `Bearer ${ctx.accessToken}` },
               signal: AbortSignal.timeout(15_000),
@@ -3063,7 +3108,29 @@ export async function validateAccountConnection(socialAccountId: string): Promis
             parsed?.error && typeof parsed.error === 'object' ? (parsed.error as Record<string, unknown>) : null;
           const errCode = typeof errObj?.code === 'string' ? errObj.code.toLowerCase() : '';
           if (!r.ok || (errCode && errCode !== 'ok')) {
-            return { ok: false, httpStatus: r.status, rawBody: raw, parsedBody: parsed };
+            const detailedMsg = formatTikTokEndpointError({
+              endpoint: `GET /v2/user/info/ (fields=${fieldsParam})`,
+              httpStatus: r.status,
+              errorCode: errCode || null,
+              providerMessage: typeof errObj?.message === 'string' ? errObj.message : raw,
+              expectedScopes: allowedFields.includes('username')
+                ? ['user.info.basic', 'user.info.profile']
+                : ['user.info.basic'],
+              grantedScopes: currentAudit.grantedScopes,
+            });
+            return {
+              ok: false,
+              httpStatus: r.status,
+              rawBody: raw,
+              parsedBody: {
+                ...(parsed || {}),
+                error: {
+                  ...(errObj || {}),
+                  code: errCode || `http_${r.status}`,
+                  message: detailedMsg,
+                },
+              },
+            };
           }
           const user = ((parsed?.data as Record<string, unknown> | undefined)?.user || {}) as Record<
             string,
@@ -3073,33 +3140,29 @@ export async function validateAccountConnection(socialAccountId: string): Promis
             ok: true,
             data: {
               displayName: String(user.display_name || user.username || account.display_name),
+              profileFetched: true,
             },
           };
         },
       });
 
-      const grantedScope = result.tokenCtx.scope || '';
-      if (grantedScope && !grantedScope.includes('video.publish') && !grantedScope.includes('video.upload')) {
-        const msg = 'Scope publikasi video TikTok (video.publish / video.upload) belum diberikan. Hubungkan ulang akun TikTok.';
-        await updateAccountAuthStateAuthoritative({
-          account: result.tokenCtx.account,
-          status: 'Insufficient Permissions',
-          lastError: msg,
-        });
-        return {
-          ok: false,
-          status: 'Insufficient Permissions',
-          refreshed: result.tokenCtx.refreshed,
-          message: msg,
-          accountName: account.display_name,
-        };
-      }
+      const finalScopeAudit = evaluateTikTokScopeCapabilities(
+        result.tokenCtx.scope || initialScopeAudit.rawScopeString
+      );
+      const capabilitySummary = buildTikTokCapabilitySummaryIndonesian(finalScopeAudit);
 
+      // Account connection remains Connected even when video.publish/video.upload are absent;
+      // capabilities are tracked separately in metadata so publishing/uploading enforces exact scopes.
       await updateAccountAuthStateAuthoritative({
         account: result.tokenCtx.account,
         status: 'Connected',
         lastError: null,
         lastSyncedAt: nowIso(),
+        metadataPatch: {
+          grantedScopes: finalScopeAudit.grantedScopes,
+          tiktokCapabilities: finalScopeAudit.capabilities,
+          missingRecommendedScopes: finalScopeAudit.missingRecommendedScopes,
+        },
       });
 
       return {
@@ -3107,8 +3170,8 @@ export async function validateAccountConnection(socialAccountId: string): Promis
         status: 'Connected',
         refreshed: result.tokenCtx.refreshed,
         message: result.tokenCtx.refreshed
-          ? `Token TikTok berhasil diperbarui otomatis dan koneksi terverifikasi untuk ${result.data.displayName}.`
-          : `Koneksi TikTok Content Posting API terverifikasi untuk ${result.data.displayName}.`,
+          ? `Token TikTok berhasil diperbarui otomatis dan koneksi terverifikasi untuk ${result.data.displayName}. ${capabilitySummary}`
+          : `Koneksi TikTok terverifikasi aktif untuk ${result.data.displayName}. ${capabilitySummary}`,
         accountName: result.data.displayName,
       };
     }

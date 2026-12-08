@@ -44,6 +44,15 @@ import type {
   MetaPlatform,
   SafeMetaPageSummary,
 } from './metaOAuth.ts';
+import {
+  buildTikTokCapabilitySummaryIndonesian,
+  evaluateTikTokScopeCapabilities,
+  fetchTikTokBasicProfile,
+  formatTikTokEndpointError,
+  inferTikTokCredentialMode,
+  TIKTOK_OAUTH_TOKEN_URL,
+  TIKTOK_REQUESTED_SCOPES,
+} from './tiktokOAuth.ts';
 
 export interface PlatformGuide {
   platform: PlatformType;
@@ -85,7 +94,7 @@ export const PLATFORM_GUIDES: Record<PlatformType, PlatformGuide> = {
     consoleUrl: 'https://developers.tiktok.com/apps/',
     clientIdLabel: 'TikTok Client Key',
     clientSecretLabel: 'TikTok Client Secret',
-    requiredScopes: ['user.info.basic', 'video.publish', 'video.upload'],
+    requiredScopes: [...TIKTOK_REQUESTED_SCOPES],
     approvalNote:
       'Publikasi publik membutuhkan persetujuan TikTok App Review untuk Content Posting API. Mode Sandbox hanya mendukung posting privat.',
     setupSteps: [
@@ -805,7 +814,7 @@ export async function exchangeOAuthCallback(params: {
         connectedAccounts++;
       }
     } else if (params.platform === 'tiktok') {
-      const tokenResp = await fetch('https://open.tiktokapis.com/v2/oauth/token/', {
+      const tokenResp = await fetch(TIKTOK_OAUTH_TOKEN_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: new URLSearchParams({
@@ -818,64 +827,112 @@ export async function exchangeOAuthCallback(params: {
         }),
         signal: AbortSignal.timeout(20_000),
       });
-      const tokenData = (await tokenResp.json()) as Record<string, unknown>;
-      if (!tokenResp.ok || !tokenData.access_token) {
+      const tokenRaw = await tokenResp.text();
+      let tokenData: Record<string, unknown> = {};
+      try {
+        tokenData = JSON.parse(tokenRaw) as Record<string, unknown>;
+      } catch {
+        // non-json
+      }
+      const tokenErrObj =
+        tokenData.error && typeof tokenData.error === 'object'
+          ? (tokenData.error as Record<string, unknown>)
+          : null;
+      const tokenErrCode =
+        (typeof tokenErrObj?.code === 'string' && tokenErrObj.code) ||
+        (typeof tokenData.error === 'string' && tokenData.error) ||
+        null;
+      const tokenErrMsg =
+        (typeof tokenErrObj?.message === 'string' && tokenErrObj.message) ||
+        (typeof tokenData.error_description === 'string' && tokenData.error_description) ||
+        (typeof tokenData.message === 'string' && tokenData.message) ||
+        null;
+
+      if (!tokenResp.ok || typeof tokenData.access_token !== 'string' || !tokenData.access_token) {
         throw new Error(
-          sanitizeProviderError(
-            tokenData.error_description || tokenData.message,
-            'Gagal menukar token TikTok.'
-          )
+          formatTikTokEndpointError({
+            endpoint: 'POST /v2/oauth/token/',
+            httpStatus: tokenResp.status,
+            errorCode: tokenErrCode,
+            providerMessage: tokenErrMsg || tokenRaw,
+          })
         );
       }
-      const accessToken = String(tokenData.access_token);
-      const refreshToken = typeof tokenData.refresh_token === 'string' && tokenData.refresh_token
-        ? tokenData.refresh_token
-        : null;
+
+      const accessToken = tokenData.access_token;
+      const refreshToken =
+        typeof tokenData.refresh_token === 'string' && tokenData.refresh_token
+          ? tokenData.refresh_token
+          : null;
       const expiresIn = Number(tokenData.expires_in || 86400);
       const expiresAt = new Date(Date.now() + expiresIn * 1000).toISOString();
       const refreshExpiresIn = Number(tokenData.refresh_expires_in || 0);
       const refreshExpiresAt =
         refreshExpiresIn > 0 ? new Date(Date.now() + refreshExpiresIn * 1000).toISOString() : null;
-      const grantedScope = String(tokenData.scope || PLATFORM_GUIDES.tiktok.requiredScopes.join(','));
 
-      const userResp = await fetch(
-        'https://open.tiktokapis.com/v2/user/info/?fields=open_id,union_id,avatar_url,display_name,username',
-        {
-          headers: { Authorization: `Bearer ${accessToken}` },
-          signal: AbortSignal.timeout(15_000),
-        }
-      );
-      const userData = (await userResp.json()) as {
-        data?: { user?: { open_id?: string; display_name?: string; username?: string; avatar_url?: string } };
-        error?: { code?: string; message?: string };
-      };
-      const user = userData.data?.user;
-      if (!userResp.ok || !user?.open_id) {
-        throw new Error(
-          sanitizeProviderError(userData.error?.message, 'Gagal mengambil profil pengguna TikTok.')
-        );
+      // Validate the ACTUAL granted scopes returned during token exchange (never fabricate ungranted scopes)
+      const scopeAudit = evaluateTikTokScopeCapabilities(tokenData.scope);
+      const tokenOpenId =
+        typeof tokenData.open_id === 'string' && tokenData.open_id.trim()
+          ? tokenData.open_id.trim()
+          : null;
+
+      // Fetch basic profile strictly using scope-authorized fields (open_id,union_id,avatar_url,display_name).
+      // Never request username/bio/stats unless user.info.profile / user.info.stats was actually granted!
+      const profileResult = await fetchTikTokBasicProfile({
+        accessToken,
+        grantedScopes: scopeAudit.grantedScopes,
+        fallbackOpenId: tokenOpenId,
+        requireUserInfoSuccess: false,
+      });
+
+      if (!profileResult.ok) {
+        throw new Error(profileResult.message);
       }
+
+      const profile = profileResult.profile;
+      const credentialMode = inferTikTokCredentialMode(clientId);
 
       await persistConnectedAccountAuthoritative({
         workspaceId: stateRow.workspace_id,
         platform: 'tiktok',
-        platformAccountId: user.open_id,
-        username: user.username || user.open_id,
-        displayName: user.display_name || user.username || 'Akun TikTok',
-        profilePictureUrl: user.avatar_url || null,
+        platformAccountId: profile.openId,
+        username: profile.username || profile.displayName || profile.openId,
+        displayName: profile.displayName,
+        profilePictureUrl: profile.avatarUrl,
         accessToken,
         refreshToken,
-        scope: grantedScope,
+        scope: scopeAudit.rawScopeString,
         expiresAt,
         refreshExpiresAt,
         metadata: {
-          openId: user.open_id,
+          openId: profile.openId,
+          unionId: profile.unionId,
           authFlow: 'tiktok_v2',
+          credentialMode,
+          grantedScopes: scopeAudit.grantedScopes,
+          tiktokCapabilities: scopeAudit.capabilities,
+          missingRecommendedScopes: scopeAudit.missingRecommendedScopes,
+          profileFetched: profile.profileFetched,
+          profileWarning: profile.profileWarning,
           refreshExpiresAt,
         },
         reconnectAccountId: stateRow.reconnect_account_id,
       });
       connectedAccounts = 1;
+
+      await recomputeIntegrationSummaryStatus(stateRow.workspace_id, 'tiktok', {
+        lastTestedAt: ts,
+        lastError: null,
+        overrideStatus: 'Connected',
+      });
+
+      const capabilitySummary = buildTikTokCapabilitySummaryIndonesian(scopeAudit);
+      return {
+        ok: true,
+        message: `1 akun TikTok (${profile.displayName}) berhasil dihubungkan dan disimpan ke Supabase. ${capabilitySummary}`,
+        accountCount: 1,
+      };
     } else {
       // Facebook Reels & Instagram Reels via Meta Graph API (Multi-Tier Page Discovery)
       const metaPlatform = params.platform;

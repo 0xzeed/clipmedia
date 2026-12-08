@@ -9,6 +9,13 @@ import {
   updateAccountAuthStateAuthoritative,
 } from '../tokenManager.ts';
 import type { ValidTokenContext } from '../tokenManager.ts';
+import {
+  evaluateTikTokScopeCapabilities,
+  formatTikTokEndpointError,
+  TIKTOK_DIRECT_PUBLISH_INIT_URL,
+  TIKTOK_INBOX_UPLOAD_INIT_URL,
+  TIKTOK_PUBLISH_STATUS_URL,
+} from '../tiktokOAuth.ts';
 
 export interface PublishJobRow {
   id: string;
@@ -318,33 +325,81 @@ export async function publishToOfficialPlatform(job: PublishJobRow): Promise<Ada
       const totalChunkCount = sizeBytes <= maxSingleChunkBytes ? 1 : Math.floor(sizeBytes / chunkSize);
 
       // Pre-commit video/init wrapped in executeWithPlatformAuth
-      const initResult = await executeWithPlatformAuth<{ publishId: string; uploadUrl: string }>({
+      // Separate Direct Publishing (video.publish -> /v2/post/publish/video/init/) from
+      // Upload-to-TikTok / Draft Inbox (video.upload -> /v2/post/publish/inbox/video/init/).
+      const initResult = await executeWithPlatformAuth<{
+        publishId: string;
+        uploadUrl: string;
+        mode: 'direct_publish' | 'inbox_upload';
+      }>({
         socialAccountId: job.social_account_id,
         platform: 'tiktok',
         stage: 'publish',
         allowRetryAfterRefresh: true,
         execute: async (ctx) => {
-          const initResp = await fetch('https://open.tiktokapis.com/v2/post/publish/video/init/', {
+          const scopeAudit = evaluateTikTokScopeCapabilities(ctx.scope || '');
+          const hasExplicitScopes = scopeAudit.grantedScopes.length > 0;
+          const canDirect = !hasExplicitScopes || scopeAudit.capabilities.canDirectPublish;
+          const canInbox = scopeAudit.capabilities.canUploadToTikTok;
+
+          if (!canDirect && !canInbox) {
+            const msg = formatTikTokEndpointError({
+              endpoint: 'POST /v2/post/publish/video/init/ & POST /v2/post/publish/inbox/video/init/',
+              httpStatus: 403,
+              errorCode: 'scope_not_authorized',
+              expectedScopes: ['video.publish', 'video.upload'],
+              grantedScopes: scopeAudit.grantedScopes,
+            });
+            return {
+              ok: false,
+              httpStatus: 403,
+              rawBody: msg,
+              parsedBody: { error: { code: 'scope_not_authorized', message: msg } },
+            };
+          }
+
+          const mode: 'direct_publish' | 'inbox_upload' = canDirect ? 'direct_publish' : 'inbox_upload';
+          const endpointUrl =
+            mode === 'direct_publish' ? TIKTOK_DIRECT_PUBLISH_INIT_URL : TIKTOK_INBOX_UPLOAD_INIT_URL;
+          const endpointLabel =
+            mode === 'direct_publish'
+              ? 'POST /v2/post/publish/video/init/'
+              : 'POST /v2/post/publish/inbox/video/init/';
+          const requiredScope = mode === 'direct_publish' ? 'video.publish' : 'video.upload';
+
+          const requestBody =
+            mode === 'direct_publish'
+              ? {
+                  post_info: {
+                    title: [title, fullDescription].filter(Boolean).join(' — ').slice(0, 2200),
+                    privacy_level: privacyMap[target.privacy_status] || 'SELF_ONLY',
+                    disable_duet: false,
+                    disable_comment: false,
+                    disable_stitch: false,
+                  },
+                  source_info: {
+                    source: 'FILE_UPLOAD',
+                    video_size: sizeBytes,
+                    chunk_size: chunkSize,
+                    total_chunk_count: totalChunkCount,
+                  },
+                }
+              : {
+                  source_info: {
+                    source: 'FILE_UPLOAD',
+                    video_size: sizeBytes,
+                    chunk_size: chunkSize,
+                    total_chunk_count: totalChunkCount,
+                  },
+                };
+
+          const initResp = await fetch(endpointUrl, {
             method: 'POST',
             headers: {
               Authorization: `Bearer ${ctx.accessToken}`,
               'Content-Type': 'application/json; charset=UTF-8',
             },
-            body: JSON.stringify({
-              post_info: {
-                title: [title, fullDescription].filter(Boolean).join(' — ').slice(0, 2200),
-                privacy_level: privacyMap[target.privacy_status] || 'SELF_ONLY',
-                disable_duet: false,
-                disable_comment: false,
-                disable_stitch: false,
-              },
-              source_info: {
-                source: 'FILE_UPLOAD',
-                video_size: sizeBytes,
-                chunk_size: chunkSize,
-                total_chunk_count: totalChunkCount,
-              },
-            }),
+            body: JSON.stringify(requestBody),
             signal: AbortSignal.timeout(20_000),
           });
 
@@ -367,11 +422,26 @@ export async function publishToOfficialPlatform(job: PublishJobRow): Promise<Ada
             !initJson.data?.publish_id ||
             !initJson.data.upload_url.startsWith('https://')
           ) {
+            const detailedMsg = formatTikTokEndpointError({
+              endpoint: endpointLabel,
+              httpStatus: initResp.status,
+              errorCode: errCode || null,
+              providerMessage: initJson.error?.message || rawBody,
+              expectedScopes: [requiredScope],
+              grantedScopes: scopeAudit.grantedScopes,
+            });
             return {
               ok: false,
               httpStatus: initResp.status,
               rawBody,
-              parsedBody: initJson as unknown as Record<string, unknown>,
+              parsedBody: {
+                ...(initJson as unknown as Record<string, unknown>),
+                error: {
+                  ...(initJson.error || {}),
+                  code: errCode || `http_${initResp.status}`,
+                  message: detailedMsg,
+                },
+              },
             };
           }
 
@@ -380,6 +450,7 @@ export async function publishToOfficialPlatform(job: PublishJobRow): Promise<Ada
             data: {
               publishId: initJson.data.publish_id,
               uploadUrl: initJson.data.upload_url,
+              mode,
             },
           };
         },
@@ -387,6 +458,14 @@ export async function publishToOfficialPlatform(job: PublishJobRow): Promise<Ada
 
       if (initResult.tokenCtx.refreshed) {
         appendJobLog(job.workspace_id, job.id, 'info', 'Token OAuth TikTok diperbarui otomatis sebelum unggah.');
+      }
+      if (initResult.data.mode === 'inbox_upload') {
+        appendJobLog(
+          job.workspace_id,
+          job.id,
+          'info',
+          'Mengunggah video ke Draf/Inbox TikTok (mode video.upload karena scope video.publish tidak aktif).'
+        );
       }
 
       db.prepare(`UPDATE publish_jobs SET progress_pct = 50, status = 'Processing', updated_at = ? WHERE id = ?`).run(
@@ -423,7 +502,7 @@ export async function publishToOfficialPlatform(job: PublishJobRow): Promise<Ada
 
       // Status check uses the already validated token
       const publishId = initResult.data.publishId;
-      const statusResp = await fetch('https://open.tiktokapis.com/v2/post/publish/status/fetch/', {
+      const statusResp = await fetch(TIKTOK_PUBLISH_STATUS_URL, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${initResult.tokenCtx.accessToken}`,
