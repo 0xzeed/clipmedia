@@ -81,7 +81,10 @@ create table if not exists public.integration_configs (
       'Configured',
       'Authorization Required',
       'Connected',
+      'Refreshing Token',
       'Token Expired',
+      'Reconnection Required',
+      'Insufficient Permissions',
       'Approval Required',
       'Disabled',
       'Error'
@@ -110,7 +113,16 @@ create table if not exists public.social_accounts (
   display_name text not null,
   profile_picture_url text,
   connection_status text not null default 'Connected' check (
-    connection_status in ('Connected', 'Token Expired', 'Disconnected', 'Approval Required', 'Error')
+    connection_status in (
+      'Connected',
+      'Refreshing Token',
+      'Token Expired',
+      'Reconnection Required',
+      'Insufficient Permissions',
+      'Disconnected',
+      'Approval Required',
+      'Error'
+    )
   ),
   is_default boolean not null default false,
   token_expires_at timestamptz,
@@ -140,6 +152,7 @@ create table if not exists public.oauth_credentials (
 );
 
 create index if not exists idx_oauth_credentials_ws on public.oauth_credentials (workspace_id);
+create index if not exists idx_oauth_credentials_expires_at on public.oauth_credentials (expires_at) where expires_at is not null;
 
 create table if not exists public.oauth_states (
   state text primary key,

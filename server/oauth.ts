@@ -1,14 +1,22 @@
 import crypto from 'node:crypto';
-import { db, getTrustedProductionUrl, newId, nowIso } from './db.ts';
+import { db, getTrustedProductionUrl, nowIso } from './db.ts';
 import type { PlatformType } from './db.ts';
-import { decryptSecret, encryptSecret, generatePkcePair } from './crypto.ts';
+import { decryptSecret, generatePkcePair } from './crypto.ts';
 import { normalizeTrustedProductionUrl } from './config.ts';
 import {
   consumeOAuthStateRemote,
   deleteRemoteRecordSafe,
   persistOAuthStateRemote,
-  scheduleBackgroundSync,
 } from './sync.ts';
+import {
+  loadAuthoritativeIntegrationConfig,
+  persistConnectedAccountAuthoritative,
+  recomputeIntegrationSummaryStatus,
+  sanitizeProviderError,
+  syncAuthoritativeOAuthStateFromSupabase,
+  validateAccountConnection,
+} from './tokenManager.ts';
+import type { IntegrationConfigRecord } from './tokenManager.ts';
 
 export interface PlatformGuide {
   platform: PlatformType;
@@ -86,7 +94,7 @@ export const PLATFORM_GUIDES: Record<PlatformType, PlatformGuide> = {
     clientSecretLabel: 'Meta / Instagram App Secret',
     requiredScopes: ['instagram_basic', 'instagram_content_publish', 'pages_show_list'],
     approvalNote:
-      'Akun Instagram wajib bertipe Business atau Creator dan tertaut ke Facebook Page. Memerlukan Meta App Review untuk akses publik.',
+      'Menggunakan Meta Graph API (Facebook Login for Business). Akun Instagram wajib bertipe Profesional (Business/Creator) yang tertaut ke Facebook Page.',
     setupSteps: [
       'Pastikan akun Instagram adalah akun Profesional (Business/Creator) yang tertaut ke Facebook Page.',
       'Aktifkan Instagram Graph API di Meta for Developers.',
@@ -96,23 +104,7 @@ export const PLATFORM_GUIDES: Record<PlatformType, PlatformGuide> = {
   },
 };
 
-export interface IntegrationConfigRow {
-  id: string;
-  workspace_id: string;
-  platform: PlatformType;
-  client_id_encrypted: string | null;
-  client_secret_encrypted: string | null;
-  client_id_masked: string | null;
-  client_secret_masked: string | null;
-  is_enabled: number;
-  status: string;
-  scopes_json: string;
-  config_metadata_json: string;
-  last_tested_at: string | null;
-  last_error: string | null;
-  created_at: string;
-  updated_at: string;
-}
+export type IntegrationConfigRow = IntegrationConfigRecord;
 
 export function getDecryptedIntegrationCredentials(
   workspaceId: string,
@@ -133,6 +125,21 @@ export function getDecryptedIntegrationCredentials(
   };
 }
 
+export async function getAuthoritativeDecryptedIntegrationCredentials(
+  workspaceId: string,
+  platform: PlatformType
+): Promise<{ clientId: string; clientSecret: string; config: IntegrationConfigRow }> {
+  const row = await loadAuthoritativeIntegrationConfig(workspaceId, platform);
+  if (!row || !row.client_id_encrypted || !row.client_secret_encrypted) {
+    throw new Error(`Integrasi ${PLATFORM_GUIDES[platform].label} belum dikonfigurasi.`);
+  }
+  return {
+    clientId: decryptSecret(row.client_id_encrypted),
+    clientSecret: decryptSecret(row.client_secret_encrypted),
+    config: row,
+  };
+}
+
 export async function createOAuthAuthorizationUrl(params: {
   workspaceId: string;
   platform: PlatformType;
@@ -144,7 +151,10 @@ export async function createOAuthAuthorizationUrl(params: {
     throw new Error('OAuth dinonaktifkan hingga URL Produksi yang valid dikonfigurasi di Pengaturan.');
   }
 
-  const { clientId, config } = getDecryptedIntegrationCredentials(params.workspaceId, params.platform);
+  const { clientId, config } = await getAuthoritativeDecryptedIntegrationCredentials(
+    params.workspaceId,
+    params.platform
+  );
   if (!config.is_enabled) {
     throw new Error(`Integrasi ${PLATFORM_GUIDES[params.platform].label} sedang dinonaktifkan.`);
   }
@@ -155,8 +165,20 @@ export async function createOAuthAuthorizationUrl(params: {
   const createdAt = nowIso();
   const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
 
+  // Persist strictly to Supabase FIRST (when configured) so cross-instance serverless callbacks always find the state
+  await persistOAuthStateRemote({
+    state,
+    workspace_id: params.workspaceId,
+    platform: params.platform,
+    code_verifier: codeVerifier,
+    redirect_uri: redirectUri,
+    reconnect_account_id: params.reconnectAccountId ?? null,
+    expires_at: expiresAt,
+    created_at: createdAt,
+  });
+
   db.prepare(
-    `INSERT INTO oauth_states (
+    `INSERT OR REPLACE INTO oauth_states (
       state, workspace_id, platform, code_verifier, redirect_uri, reconnect_account_id, expires_at, created_at
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
@@ -169,17 +191,6 @@ export async function createOAuthAuthorizationUrl(params: {
     expiresAt,
     createdAt
   );
-
-  await persistOAuthStateRemote({
-    state,
-    workspace_id: params.workspaceId,
-    platform: params.platform,
-    code_verifier: codeVerifier,
-    redirect_uri: redirectUri,
-    reconnect_account_id: params.reconnectAccountId ?? null,
-    expires_at: expiresAt,
-    created_at: createdAt,
-  });
 
   let authUrl = '';
   const guide = PLATFORM_GUIDES[params.platform];
@@ -210,6 +221,7 @@ export async function createOAuthAuthorizationUrl(params: {
     });
     authUrl = `https://www.tiktok.com/v2/auth/authorize/?${q.toString()}`;
   } else {
+    // Facebook Reels & Instagram Reels via Meta Graph API (Facebook Login for Business)
     const q = new URLSearchParams({
       client_id: clientId,
       redirect_uri: redirectUri,
@@ -217,6 +229,9 @@ export async function createOAuthAuthorizationUrl(params: {
       scope: guide.requiredScopes.join(','),
       state,
     });
+    if (params.reconnectAccountId) {
+      q.set('auth_type', 'rerequest');
+    }
     authUrl = `https://www.facebook.com/v21.0/dialog/oauth?${q.toString()}`;
   }
 
@@ -233,6 +248,25 @@ interface OAuthStateRow {
   expires_at: string;
 }
 
+async function fetchMetaGrantedPermissions(userToken: string): Promise<string[]> {
+  try {
+    const resp = await fetch(
+      `https://graph.facebook.com/v21.0/me/permissions?access_token=${encodeURIComponent(userToken)}`,
+      { signal: AbortSignal.timeout(10_000) }
+    );
+    if (!resp.ok) return [];
+    const data = (await resp.json()) as {
+      data?: Array<{ permission?: string; status?: string }>;
+    };
+    if (!Array.isArray(data.data)) return [];
+    return data.data
+      .filter((p) => p.status === 'granted' && p.permission)
+      .map((p) => String(p.permission));
+  } catch {
+    return [];
+  }
+}
+
 export async function exchangeOAuthCallback(params: {
   platform: PlatformType;
   code?: string;
@@ -243,33 +277,36 @@ export async function exchangeOAuthCallback(params: {
   if (params.error) {
     return {
       ok: false,
-      message: params.errorDescription || `Otorisasi ditolak oleh penyedia (${params.error}).`,
+      message: sanitizeProviderError(
+        params.errorDescription || `Otorisasi ditolak oleh penyedia (${params.error}).`
+      ),
     };
   }
   if (!params.code || !params.state) {
     return { ok: false, message: 'Parameter code atau state OAuth tidak lengkap.' };
   }
 
-  let stateRow = db
-    .prepare(`SELECT * FROM oauth_states WHERE state = ? AND platform = ?`)
-    .get(params.state, params.platform) as unknown as OAuthStateRow | undefined;
-
-  if (stateRow) {
-    // Single-use state deletion in both local SQLite and Supabase
+  // Consume single-use OAuth state authoritatively from Supabase first (with local SQLite fallback)
+  let stateRow: OAuthStateRow | undefined;
+  const remoteState = await consumeOAuthStateRemote(params.state, params.platform);
+  if (remoteState) {
     db.prepare(`DELETE FROM oauth_states WHERE state = ?`).run(params.state);
-    await deleteRemoteRecordSafe('oauth_states', 'state', params.state);
+    stateRow = {
+      state: remoteState.state,
+      workspace_id: remoteState.workspace_id,
+      platform: remoteState.platform as PlatformType,
+      code_verifier: remoteState.code_verifier,
+      redirect_uri: remoteState.redirect_uri,
+      reconnect_account_id: remoteState.reconnect_account_id,
+      expires_at: remoteState.expires_at,
+    };
   } else {
-    const remoteState = await consumeOAuthStateRemote(params.state, params.platform);
-    if (remoteState) {
-      stateRow = {
-        state: remoteState.state,
-        workspace_id: remoteState.workspace_id,
-        platform: remoteState.platform as PlatformType,
-        code_verifier: remoteState.code_verifier,
-        redirect_uri: remoteState.redirect_uri,
-        reconnect_account_id: remoteState.reconnect_account_id,
-        expires_at: remoteState.expires_at,
-      };
+    stateRow = db
+      .prepare(`SELECT * FROM oauth_states WHERE state = ? AND platform = ?`)
+      .get(params.state, params.platform) as unknown as OAuthStateRow | undefined;
+    if (stateRow) {
+      db.prepare(`DELETE FROM oauth_states WHERE state = ?`).run(params.state);
+      await deleteRemoteRecordSafe('oauth_states', 'state', params.state);
     }
   }
 
@@ -282,7 +319,7 @@ export async function exchangeOAuthCallback(params: {
   }
 
   try {
-    const { clientId, clientSecret } = getDecryptedIntegrationCredentials(
+    const { clientId, clientSecret } = await getAuthoritativeDecryptedIntegrationCredentials(
       stateRow.workspace_id,
       params.platform
     );
@@ -301,20 +338,26 @@ export async function exchangeOAuthCallback(params: {
           grant_type: 'authorization_code',
           code_verifier: stateRow.code_verifier,
         }),
+        signal: AbortSignal.timeout(20_000),
       });
       const tokenData = (await tokenResp.json()) as Record<string, unknown>;
       if (!tokenResp.ok || !tokenData.access_token) {
-        throw new Error(String(tokenData.error_description || tokenData.error || 'Gagal menukar token Google.'));
+        throw new Error(
+          sanitizeProviderError(tokenData.error_description || tokenData.error, 'Gagal menukar token Google.')
+        );
       }
       const accessToken = String(tokenData.access_token);
-      const refreshToken = tokenData.refresh_token ? String(tokenData.refresh_token) : null;
+      const refreshToken = typeof tokenData.refresh_token === 'string' && tokenData.refresh_token
+        ? tokenData.refresh_token
+        : null;
       const expiresIn = Number(tokenData.expires_in || 3600);
       const expiresAt = new Date(Date.now() + expiresIn * 1000).toISOString();
+      const grantedScope = String(tokenData.scope || PLATFORM_GUIDES.youtube.requiredScopes.join(' '));
 
-      const chResp = await fetch(
-        'https://www.googleapis.com/youtube/v3/channels?part=snippet&mine=true',
-        { headers: { Authorization: `Bearer ${accessToken}` } }
-      );
+      const chResp = await fetch('https://www.googleapis.com/youtube/v3/channels?part=snippet&mine=true', {
+        headers: { Authorization: `Bearer ${accessToken}` },
+        signal: AbortSignal.timeout(15_000),
+      });
       const chData = (await chResp.json()) as {
         items?: Array<{
           id: string;
@@ -323,7 +366,9 @@ export async function exchangeOAuthCallback(params: {
         error?: { message?: string };
       };
       if (!chResp.ok) {
-        throw new Error(chData.error?.message || 'Gagal mengambil profil channel YouTube.');
+        throw new Error(
+          sanitizeProviderError(chData.error?.message, 'Gagal mengambil profil channel YouTube.')
+        );
       }
       const items = chData.items || [];
       if (!items.length) {
@@ -331,7 +376,7 @@ export async function exchangeOAuthCallback(params: {
       }
 
       for (const ch of items) {
-        upsertConnectedAccount({
+        await persistConnectedAccountAuthoritative({
           workspaceId: stateRow.workspace_id,
           platform: 'youtube',
           platformAccountId: ch.id,
@@ -340,9 +385,14 @@ export async function exchangeOAuthCallback(params: {
           profilePictureUrl: ch.snippet?.thumbnails?.default?.url || null,
           accessToken,
           refreshToken,
-          scope: String(tokenData.scope || ''),
+          scope: grantedScope,
           expiresAt,
-          metadata: { channelId: ch.id },
+          metadata: {
+            channelId: ch.id,
+            authFlow: 'google_oauth2',
+            hasRefreshToken: Boolean(refreshToken),
+          },
+          reconnectAccountId: stateRow.reconnect_account_id,
         });
         connectedAccounts++;
       }
@@ -358,29 +408,47 @@ export async function exchangeOAuthCallback(params: {
           redirect_uri: stateRow.redirect_uri,
           code_verifier: stateRow.code_verifier,
         }),
+        signal: AbortSignal.timeout(20_000),
       });
       const tokenData = (await tokenResp.json()) as Record<string, unknown>;
       if (!tokenResp.ok || !tokenData.access_token) {
-        throw new Error(String(tokenData.error_description || tokenData.message || 'Gagal menukar token TikTok.'));
+        throw new Error(
+          sanitizeProviderError(
+            tokenData.error_description || tokenData.message,
+            'Gagal menukar token TikTok.'
+          )
+        );
       }
       const accessToken = String(tokenData.access_token);
-      const refreshToken = tokenData.refresh_token ? String(tokenData.refresh_token) : null;
-      const expiresAt = new Date(Date.now() + Number(tokenData.expires_in || 86400) * 1000).toISOString();
+      const refreshToken = typeof tokenData.refresh_token === 'string' && tokenData.refresh_token
+        ? tokenData.refresh_token
+        : null;
+      const expiresIn = Number(tokenData.expires_in || 86400);
+      const expiresAt = new Date(Date.now() + expiresIn * 1000).toISOString();
+      const refreshExpiresIn = Number(tokenData.refresh_expires_in || 0);
+      const refreshExpiresAt =
+        refreshExpiresIn > 0 ? new Date(Date.now() + refreshExpiresIn * 1000).toISOString() : null;
+      const grantedScope = String(tokenData.scope || PLATFORM_GUIDES.tiktok.requiredScopes.join(','));
 
       const userResp = await fetch(
         'https://open.tiktokapis.com/v2/user/info/?fields=open_id,union_id,avatar_url,display_name,username',
-        { headers: { Authorization: `Bearer ${accessToken}` } }
+        {
+          headers: { Authorization: `Bearer ${accessToken}` },
+          signal: AbortSignal.timeout(15_000),
+        }
       );
       const userData = (await userResp.json()) as {
         data?: { user?: { open_id?: string; display_name?: string; username?: string; avatar_url?: string } };
-        error?: { message?: string };
+        error?: { code?: string; message?: string };
       };
       const user = userData.data?.user;
-      if (!user?.open_id) {
-        throw new Error(userData.error?.message || 'Gagal mengambil profil pengguna TikTok.');
+      if (!userResp.ok || !user?.open_id) {
+        throw new Error(
+          sanitizeProviderError(userData.error?.message, 'Gagal mengambil profil pengguna TikTok.')
+        );
       }
 
-      upsertConnectedAccount({
+      await persistConnectedAccountAuthoritative({
         workspaceId: stateRow.workspace_id,
         platform: 'tiktok',
         platformAccountId: user.open_id,
@@ -389,49 +457,62 @@ export async function exchangeOAuthCallback(params: {
         profilePictureUrl: user.avatar_url || null,
         accessToken,
         refreshToken,
-        scope: String(tokenData.scope || ''),
+        scope: grantedScope,
         expiresAt,
-        metadata: { openId: user.open_id },
+        refreshExpiresAt,
+        metadata: {
+          openId: user.open_id,
+          authFlow: 'tiktok_v2',
+          refreshExpiresAt,
+        },
+        reconnectAccountId: stateRow.reconnect_account_id,
       });
       connectedAccounts = 1;
     } else {
-      // Facebook & Instagram via Meta Graph API
+      // Facebook Reels & Instagram Reels via Meta Graph API (Facebook Login for Business)
       const tokenUrl = new URL('https://graph.facebook.com/v21.0/oauth/access_token');
       tokenUrl.searchParams.set('client_id', clientId);
       tokenUrl.searchParams.set('client_secret', clientSecret);
       tokenUrl.searchParams.set('redirect_uri', stateRow.redirect_uri);
       tokenUrl.searchParams.set('code', params.code);
 
-      const tokenResp = await fetch(tokenUrl.toString());
+      const tokenResp = await fetch(tokenUrl.toString(), { signal: AbortSignal.timeout(20_000) });
       const tokenData = (await tokenResp.json()) as {
         access_token?: string;
         expires_in?: number;
         error?: { message?: string };
       };
       if (!tokenResp.ok || !tokenData.access_token) {
-        throw new Error(tokenData.error?.message || 'Gagal menukar token Meta Graph API.');
+        throw new Error(
+          sanitizeProviderError(tokenData.error?.message, 'Gagal menukar token Meta Graph API.')
+        );
       }
 
-      // Exchange for long-lived user token
+      // Exchange short-lived user token for long-lived user token (~60 days)
       const llUrl = new URL('https://graph.facebook.com/v21.0/oauth/access_token');
       llUrl.searchParams.set('grant_type', 'fb_exchange_token');
       llUrl.searchParams.set('client_id', clientId);
       llUrl.searchParams.set('client_secret', clientSecret);
       llUrl.searchParams.set('fb_exchange_token', tokenData.access_token);
-      const llResp = await fetch(llUrl.toString());
+      const llResp = await fetch(llUrl.toString(), { signal: AbortSignal.timeout(20_000) });
       const llData = (await llResp.json()) as { access_token?: string; expires_in?: number };
-      const userToken = llData.access_token || tokenData.access_token;
-      const expiresIn = llData.expires_in || tokenData.expires_in || 5184000;
-      const expiresAt = new Date(Date.now() + expiresIn * 1000).toISOString();
+      const longLivedUserToken = llData.access_token || tokenData.access_token;
+      const userExpiresIn = Number(llData.expires_in || tokenData.expires_in || 5184000);
+      const userTokenExpiresAt = new Date(Date.now() + userExpiresIn * 1000).toISOString();
 
-      const pagesResp = await fetch(
-        `https://graph.facebook.com/v21.0/me/accounts?fields=id,name,access_token,picture{url},instagram_business_account{id,username,name,profile_picture_url}&access_token=${encodeURIComponent(userToken)}`
-      );
+      const [pagesResp, grantedPerms] = await Promise.all([
+        fetch(
+          `https://graph.facebook.com/v21.0/me/accounts?fields=id,name,access_token,picture{url},instagram_business_account{id,username,name,profile_picture_url}&access_token=${encodeURIComponent(longLivedUserToken)}`,
+          { signal: AbortSignal.timeout(20_000) }
+        ),
+        fetchMetaGrantedPermissions(longLivedUserToken),
+      ]);
+
       const pagesData = (await pagesResp.json()) as {
         data?: Array<{
           id: string;
           name: string;
-          access_token: string;
+          access_token?: string;
           picture?: { data?: { url?: string } };
           instagram_business_account?: {
             id: string;
@@ -443,7 +524,9 @@ export async function exchangeOAuthCallback(params: {
         error?: { message?: string };
       };
       if (!pagesResp.ok) {
-        throw new Error(pagesData.error?.message || 'Gagal mengambil daftar Facebook Page.');
+        throw new Error(
+          sanitizeProviderError(pagesData.error?.message, 'Gagal mengambil daftar Facebook Page.')
+        );
       }
 
       const pages = pagesData.data || [];
@@ -451,19 +534,32 @@ export async function exchangeOAuthCallback(params: {
         if (!pages.length) {
           throw new Error('Tidak ditemukan Facebook Page yang dikelola akun ini.');
         }
+        const scopeStr =
+          grantedPerms.length > 0 ? grantedPerms.join(',') : PLATFORM_GUIDES.facebook.requiredScopes.join(',');
+
         for (const page of pages) {
-          upsertConnectedAccount({
+          const hasPageToken = Boolean(page.access_token);
+          await persistConnectedAccountAuthoritative({
             workspaceId: stateRow.workspace_id,
             platform: 'facebook',
             platformAccountId: page.id,
             username: page.name,
             displayName: page.name,
             profilePictureUrl: page.picture?.data?.url || null,
-            accessToken: page.access_token || userToken,
-            refreshToken: null,
-            scope: PLATFORM_GUIDES.facebook.requiredScopes.join(','),
-            expiresAt,
-            metadata: { pageId: page.id },
+            // Store Page Access Token in access_token_encrypted AND encrypted long-lived User token in refresh_token_encrypted
+            accessToken: page.access_token || longLivedUserToken,
+            refreshToken: longLivedUserToken,
+            scope: scopeStr,
+            expiresAt: userTokenExpiresAt,
+            refreshExpiresAt: userTokenExpiresAt,
+            metadata: {
+              pageId: page.id,
+              tokenKind: hasPageToken ? 'page_access_token' : 'user_access_token',
+              authFlow: 'meta_graph_business',
+              userTokenExpiresAt,
+              grantedPermissions: grantedPerms,
+            },
+            reconnectAccountId: stateRow.reconnect_account_id,
           });
           connectedAccounts++;
         }
@@ -474,132 +570,57 @@ export async function exchangeOAuthCallback(params: {
             'Tidak ditemukan akun Instagram Business/Creator yang tertaut ke Facebook Page.'
           );
         }
+        const scopeStr =
+          grantedPerms.length > 0 ? grantedPerms.join(',') : PLATFORM_GUIDES.instagram.requiredScopes.join(',');
+
         for (const page of igPages) {
           const ig = page.instagram_business_account!;
-          upsertConnectedAccount({
+          const hasPageToken = Boolean(page.access_token);
+          await persistConnectedAccountAuthoritative({
             workspaceId: stateRow.workspace_id,
             platform: 'instagram',
             platformAccountId: ig.id,
             username: ig.username || ig.id,
             displayName: ig.name || ig.username || 'Instagram Business',
             profilePictureUrl: ig.profile_picture_url || null,
-            accessToken: page.access_token || userToken,
-            refreshToken: null,
-            scope: PLATFORM_GUIDES.instagram.requiredScopes.join(','),
-            expiresAt,
-            metadata: { igUserId: ig.id, linkedPageId: page.id },
+            accessToken: page.access_token || longLivedUserToken,
+            refreshToken: longLivedUserToken,
+            scope: scopeStr,
+            expiresAt: userTokenExpiresAt,
+            refreshExpiresAt: userTokenExpiresAt,
+            metadata: {
+              igUserId: ig.id,
+              linkedPageId: page.id,
+              tokenKind: hasPageToken ? 'page_access_token' : 'user_access_token',
+              authFlow: 'meta_instagram_graph',
+              userTokenExpiresAt,
+              grantedPermissions: grantedPerms,
+            },
+            reconnectAccountId: stateRow.reconnect_account_id,
           });
           connectedAccounts++;
         }
       }
     }
 
-    db.prepare(
-      `UPDATE integration_configs
-       SET status = 'Connected', last_error = NULL, last_tested_at = ?, updated_at = ?
-       WHERE workspace_id = ? AND platform = ?`
-    ).run(ts, ts, stateRow.workspace_id, params.platform);
-    scheduleBackgroundSync(stateRow.workspace_id);
+    await recomputeIntegrationSummaryStatus(stateRow.workspace_id, params.platform, {
+      lastTestedAt: ts,
+      lastError: null,
+      overrideStatus: 'Connected',
+    });
 
     return {
       ok: true,
-      message: `${connectedAccounts} akun ${PLATFORM_GUIDES[params.platform].label} berhasil dihubungkan.`,
+      message: `${connectedAccounts} akun ${PLATFORM_GUIDES[params.platform].label} berhasil dihubungkan dan disimpan ke Supabase.`,
       accountCount: connectedAccounts,
     };
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Pertukaran token OAuth gagal.';
-    db.prepare(
-      `UPDATE integration_configs SET status = 'Error', last_error = ?, updated_at = ? WHERE workspace_id = ? AND platform = ?`
-    ).run(message, nowIso(), stateRow.workspace_id, params.platform);
-    scheduleBackgroundSync(stateRow.workspace_id);
+    const message = sanitizeProviderError(err, 'Pertukaran token OAuth gagal.');
+    await recomputeIntegrationSummaryStatus(stateRow.workspace_id, params.platform, {
+      lastError: message,
+      overrideStatus: 'Error',
+    }).catch(() => undefined);
     return { ok: false, message };
-  }
-}
-
-function upsertConnectedAccount(input: {
-  workspaceId: string;
-  platform: PlatformType;
-  platformAccountId: string;
-  username: string;
-  displayName: string;
-  profilePictureUrl: string | null;
-  accessToken: string;
-  refreshToken: string | null;
-  scope: string;
-  expiresAt: string;
-  metadata: Record<string, unknown>;
-}): void {
-  const ts = nowIso();
-  const existing = db
-    .prepare(
-      `SELECT id FROM social_accounts WHERE workspace_id = ? AND platform = ? AND platform_account_id = ?`
-    )
-    .get(input.workspaceId, input.platform, input.platformAccountId) as { id: string } | undefined;
-
-  const accountId = existing?.id || newId();
-  if (existing) {
-    db.prepare(
-      `UPDATE social_accounts
-       SET username = ?, display_name = ?, profile_picture_url = ?, connection_status = 'Connected',
-           token_expires_at = ?, last_synced_at = ?, last_error = NULL, metadata_json = ?, updated_at = ?
-       WHERE id = ?`
-    ).run(
-      input.username,
-      input.displayName,
-      input.profilePictureUrl,
-      input.expiresAt,
-      ts,
-      JSON.stringify(input.metadata),
-      ts,
-      accountId
-    );
-  } else {
-    db.prepare(
-      `INSERT INTO social_accounts (
-        id, workspace_id, platform, platform_account_id, username, display_name,
-        profile_picture_url, connection_status, is_default, token_expires_at,
-        last_synced_at, metadata_json, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'Connected', 0, ?, ?, ?, ?, ?)`
-    ).run(
-      accountId,
-      input.workspaceId,
-      input.platform,
-      input.platformAccountId,
-      input.username,
-      input.displayName,
-      input.profilePictureUrl,
-      input.expiresAt,
-      ts,
-      JSON.stringify(input.metadata),
-      ts,
-      ts
-    );
-  }
-
-  const accessEnc = encryptSecret(input.accessToken);
-  const refreshEnc = input.refreshToken ? encryptSecret(input.refreshToken) : null;
-  const existingCred = db
-    .prepare(`SELECT id FROM oauth_credentials WHERE social_account_id = ?`)
-    .get(accountId) as { id: string } | undefined;
-
-  if (existingCred) {
-    db.prepare(
-      `UPDATE oauth_credentials
-       SET access_token_encrypted = ?,
-           refresh_token_encrypted = COALESCE(?, refresh_token_encrypted),
-           scope = ?,
-           expires_at = ?,
-           rotated_at = ?,
-           updated_at = ?
-       WHERE social_account_id = ?`
-    ).run(accessEnc, refreshEnc, input.scope, input.expiresAt, ts, ts, accountId);
-  } else {
-    db.prepare(
-      `INSERT INTO oauth_credentials (
-        id, workspace_id, social_account_id, access_token_encrypted, refresh_token_encrypted,
-        token_type, scope, expires_at, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, 'Bearer', ?, ?, ?, ?)`
-    ).run(newId(), input.workspaceId, accountId, accessEnc, refreshEnc, input.scope, input.expiresAt, ts, ts);
   }
 }
 
@@ -618,7 +639,13 @@ export async function testIntegrationConnection(
       };
     }
 
-    const { clientId, clientSecret, config } = getDecryptedIntegrationCredentials(workspaceId, platform);
+    // Pull authoritative OAuth state from Supabase before testing
+    const synced = await syncAuthoritativeOAuthStateFromSupabase(workspaceId);
+    const { clientId, clientSecret, config } = await getAuthoritativeDecryptedIntegrationCredentials(
+      workspaceId,
+      platform
+    );
+
     if (!config.is_enabled) {
       return {
         ok: false,
@@ -627,112 +654,95 @@ export async function testIntegrationConnection(
       };
     }
 
-    // Check if there are connected social accounts for this platform to test real token validity
-    const accounts = db
-      .prepare(`SELECT * FROM social_accounts WHERE workspace_id = ? AND platform = ?`)
-      .all(workspaceId, platform) as Array<{ id: string; display_name: string }>;
+    // If connected accounts exist, validate real API access (with proactive & reactive token refresh)
+    const platformAccounts = synced.accounts.filter((a) => a.platform === platform);
+    if (platformAccounts.length > 0) {
+      const results = [];
+      for (const acc of platformAccounts) {
+        results.push(await validateAccountConnection(acc.id));
+      }
 
-    if (accounts.length > 0) {
-      const cred = db
-        .prepare(`SELECT access_token_encrypted FROM oauth_credentials WHERE social_account_id = ?`)
-        .get(accounts[0].id) as { access_token_encrypted: string } | undefined;
+      const validResults = results.filter((r) => r.ok);
+      const failedResults = results.filter((r) => !r.ok);
+      const anyRefreshed = validResults.some((r) => r.refreshed);
 
-      if (cred) {
-        const accessToken = decryptSecret(cred.access_token_encrypted);
-        if (platform === 'youtube') {
-          const r = await fetch(
-            'https://www.googleapis.com/youtube/v3/channels?part=id&mine=true',
-            { headers: { Authorization: `Bearer ${accessToken}` } }
-          );
-          if (!r.ok) {
-            const body = await r.text();
-            throw new Error(`YouTube API merespons ${r.status}: ${body.slice(0, 160)}`);
-          }
-          db.prepare(
-            `UPDATE integration_configs SET status = 'Connected', last_tested_at = ?, last_error = NULL, updated_at = ? WHERE id = ?`
-          ).run(ts, ts, config.id);
-          return {
-            ok: true,
-            status: 'Connected',
-            message: `Koneksi YouTube Data API v3 terverifikasi untuk ${accounts[0].display_name}.`,
-          };
-        }
+      const summary = await recomputeIntegrationSummaryStatus(workspaceId, platform, {
+        lastTestedAt: ts,
+        lastError: failedResults.length > 0 ? failedResults[0].message : null,
+      });
 
-        if (platform === 'tiktok') {
-          const r = await fetch(
-            'https://open.tiktokapis.com/v2/user/info/?fields=open_id',
-            { headers: { Authorization: `Bearer ${accessToken}` } }
-          );
-          if (!r.ok) {
-            const body = await r.text();
-            throw new Error(`TikTok API merespons ${r.status}: ${body.slice(0, 160)}`);
-          }
-          db.prepare(
-            `UPDATE integration_configs SET status = 'Connected', last_tested_at = ?, last_error = NULL, updated_at = ? WHERE id = ?`
-          ).run(ts, ts, config.id);
-          return {
-            ok: true,
-            status: 'Connected',
-            message: `Koneksi TikTok Content Posting API terverifikasi untuk ${accounts[0].display_name}.`,
-          };
-        }
-
-        const r = await fetch(
-          `https://graph.facebook.com/v21.0/me?access_token=${encodeURIComponent(accessToken)}`
-        );
-        if (!r.ok) {
-          const body = await r.text();
-          throw new Error(`Meta Graph API merespons ${r.status}: ${body.slice(0, 160)}`);
-        }
-        db.prepare(
-          `UPDATE integration_configs SET status = 'Connected', last_tested_at = ?, last_error = NULL, updated_at = ? WHERE id = ?`
-        ).run(ts, ts, config.id);
+      if (validResults.length === results.length) {
+        const names = validResults.map((r) => r.accountName).filter(Boolean).join(', ');
         return {
           ok: true,
-          status: 'Connected',
-          message: `Koneksi Meta Graph API terverifikasi untuk ${accounts[0].display_name}.`,
+          status: summary?.status || 'Connected',
+          message: anyRefreshed
+            ? `Token ${PLATFORM_GUIDES[platform].label} diperbarui otomatis dan ${validResults.length} akun terverifikasi (${names}).`
+            : `Koneksi ${PLATFORM_GUIDES[platform].apiName} terverifikasi aktif untuk ${names || `${validResults.length} akun`}.`,
         };
       }
-    }
 
-    // No connected account yet — validate credentials against provider endpoint where supported
-    if (platform === 'facebook' || platform === 'instagram') {
-      const appTokenResp = await fetch(
-        `https://graph.facebook.com/oauth/access_token?client_id=${encodeURIComponent(clientId)}&client_secret=${encodeURIComponent(clientSecret)}&grant_type=client_credentials`
-      );
-      const appTokenData = (await appTokenResp.json()) as { access_token?: string; error?: { message?: string } };
-      if (!appTokenResp.ok || !appTokenData.access_token) {
-        throw new Error(appTokenData.error?.message || 'Kredensial App ID / App Secret Meta tidak valid.');
+      if (validResults.length > 0) {
+        return {
+          ok: true,
+          status: summary?.status || 'Connected',
+          message: `${validResults.length} akun aktif, namun ${failedResults.length} akun memerlukan tindakan: ${failedResults[0].message}`,
+        };
       }
-      db.prepare(
-        `UPDATE integration_configs SET status = 'Authorization Required', last_tested_at = ?, last_error = NULL, updated_at = ? WHERE id = ?`
-      ).run(ts, ts, config.id);
+
       return {
-        ok: true,
-        status: 'Authorization Required',
-        message: 'App ID & App Secret Meta valid. Silakan hubungkan akun melalui tombol Hubungkan Akun.',
+        ok: false,
+        status: failedResults[0]?.status || summary?.status || 'Error',
+        message: failedResults[0]?.message || `Koneksi akun ${PLATFORM_GUIDES[platform].label} gagal diverifikasi.`,
       };
     }
 
-    // For YouTube & TikTok, client credentials are verified during interactive OAuth; validate format cleanly
+    // No connected accounts yet — validate OAuth application credentials where supported
+    if (platform === 'facebook' || platform === 'instagram') {
+      const appTokenResp = await fetch(
+        `https://graph.facebook.com/oauth/access_token?client_id=${encodeURIComponent(clientId)}&client_secret=${encodeURIComponent(clientSecret)}&grant_type=client_credentials`,
+        { signal: AbortSignal.timeout(15_000) }
+      );
+      const appTokenData = (await appTokenResp.json()) as { access_token?: string; error?: { message?: string } };
+      if (!appTokenResp.ok || !appTokenData.access_token) {
+        throw new Error(
+          sanitizeProviderError(appTokenData.error?.message, 'Kredensial App ID / App Secret Meta tidak valid.')
+        );
+      }
+      await recomputeIntegrationSummaryStatus(workspaceId, platform, {
+        lastTestedAt: ts,
+        lastError: null,
+        overrideStatus: 'Configured',
+      });
+      return {
+        ok: true,
+        status: 'Configured',
+        message: 'App ID & App Secret Meta valid. Klik "Hubungkan Akun" untuk mengotorisasi akun via OAuth.',
+      };
+    }
+
     if (clientId.length < 8 || clientSecret.length < 8) {
       throw new Error('Panjang Client ID atau Client Secret tampak tidak valid.');
     }
 
-    db.prepare(
-      `UPDATE integration_configs SET status = 'Authorization Required', last_tested_at = ?, last_error = NULL, updated_at = ? WHERE id = ?`
-    ).run(ts, ts, config.id);
+    await recomputeIntegrationSummaryStatus(workspaceId, platform, {
+      lastTestedAt: ts,
+      lastError: null,
+      overrideStatus: 'Configured',
+    });
     return {
       ok: true,
-      status: 'Authorization Required',
+      status: 'Configured',
       message:
-        'Format kredensial tersimpan valid. Klik Hubungkan Akun untuk memverifikasi OAuth 2.0 langsung dengan penyedia.',
+        'Format kredensial tersimpan valid. Klik "Hubungkan Akun" untuk memverifikasi OAuth 2.0 langsung dengan penyedia.',
     };
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Pengujian koneksi gagal.';
-    db.prepare(
-      `UPDATE integration_configs SET status = 'Error', last_tested_at = ?, last_error = ?, updated_at = ? WHERE workspace_id = ? AND platform = ?`
-    ).run(ts, message, ts, workspaceId, platform);
+    const message = sanitizeProviderError(err, 'Pengujian koneksi gagal.');
+    await recomputeIntegrationSummaryStatus(workspaceId, platform, {
+      lastTestedAt: ts,
+      lastError: message,
+      overrideStatus: 'Error',
+    }).catch(() => undefined);
     return { ok: false, status: 'Error', message };
   }
 }

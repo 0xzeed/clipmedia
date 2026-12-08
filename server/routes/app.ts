@@ -92,6 +92,15 @@ import {
   TelegramValidationError,
   testTelegramConnection,
 } from '../telegram.ts';
+import {
+  isAccountQueueEligible,
+  persistIntegrationConfigAuthoritative,
+  recomputeIntegrationSummaryStatus,
+  resolveEffectiveAccountStatus,
+  resolveEffectiveIntegrationStatus,
+  syncAuthoritativeOAuthStateFromSupabase,
+  validateAccountConnection,
+} from '../tokenManager.ts';
 
 interface AuthedRequest extends Request {
   session?: SessionPayload;
@@ -1086,8 +1095,9 @@ export function createAppRouter(): express.Router {
   router.use(requireAuth);
 
   // Dashboard summary (100% real DB stats)
-  router.get('/dashboard', (req: AuthedRequest, res) => {
+  router.get('/dashboard', async (req: AuthedRequest, res) => {
     const wsId = req.session!.workspaceId;
+    await syncAuthoritativeOAuthStateFromSupabase(wsId).catch(() => undefined);
 
     const counts = db
       .prepare(
@@ -1105,13 +1115,15 @@ export function createAppRouter(): express.Router {
       failed_count: number | null;
     };
 
-    const accountStats = db
-      .prepare(
-        `SELECT COUNT(*) AS total,
-                SUM(CASE WHEN connection_status = 'Connected' THEN 1 ELSE 0 END) AS connected
-         FROM social_accounts WHERE workspace_id = ?`
-      )
-      .get(wsId) as { total: number; connected: number | null };
+    const rawAccounts = db
+      .prepare(`SELECT connection_status, metadata_json FROM social_accounts WHERE workspace_id = ?`)
+      .all(wsId) as Array<{ connection_status: string; metadata_json: string }>;
+    const accountStats = {
+      total: rawAccounts.length,
+      connected: rawAccounts.filter(
+        (a) => resolveEffectiveAccountStatus(a.connection_status, a.metadata_json) === 'Connected'
+      ).length,
+    };
 
     const storageStats = db
       .prepare(
@@ -1157,9 +1169,14 @@ export function createAppRouter(): express.Router {
       .prepare(`SELECT created_at, path, status_code FROM api_activity_logs WHERE workspace_id = ? ORDER BY created_at DESC LIMIT 1`)
       .get(wsId) || null;
 
-    const integrations = db
-      .prepare(`SELECT platform, status, is_enabled FROM integration_configs WHERE workspace_id = ?`)
-      .all(wsId);
+    const rawIntegrations = db
+      .prepare(`SELECT platform, status, is_enabled, config_metadata_json FROM integration_configs WHERE workspace_id = ?`)
+      .all(wsId) as Array<{ platform: string; status: string; is_enabled: number; config_metadata_json: string }>;
+    const integrations = rawIntegrations.map((i) => ({
+      platform: i.platform,
+      status: resolveEffectiveIntegrationStatus(i.status, i.config_metadata_json),
+      is_enabled: i.is_enabled,
+    }));
 
     res.json({
       stats: {
@@ -1534,13 +1551,17 @@ export function createAppRouter(): express.Router {
         return;
       }
 
+      // Pull authoritative OAuth state from Supabase before validating targets
+      await syncAuthoritativeOAuthStateFromSupabase(wsId).catch(() => undefined);
+
       // Verify platform integrations are configured & enabled unless saving as Draft
       if (scheduleMode !== 'draft') {
         for (const acc of accounts) {
           const cfg = db
-            .prepare(`SELECT is_enabled, status FROM integration_configs WHERE workspace_id = ? AND platform = ?`)
-            .get(wsId, acc.platform) as { is_enabled: number; status: string } | undefined;
-          if (!cfg || cfg.status === 'Not Configured' || !cfg.is_enabled) {
+            .prepare(`SELECT is_enabled, status, config_metadata_json FROM integration_configs WHERE workspace_id = ? AND platform = ?`)
+            .get(wsId, acc.platform) as { is_enabled: number; status: string; config_metadata_json: string } | undefined;
+          const effCfgStatus = cfg ? resolveEffectiveIntegrationStatus(cfg.status, cfg.config_metadata_json) : 'Not Configured';
+          if (!cfg || effCfgStatus === 'Not Configured' || !cfg.is_enabled) {
             res.status(400).json({
               error: `Integrasi platform ${acc.platform} belum dikonfigurasi atau sedang dinonaktifkan.`,
             });
@@ -1908,28 +1929,32 @@ export function createAppRouter(): express.Router {
       return;
     }
 
+    await syncAuthoritativeOAuthStateFromSupabase(wsId).catch(() => undefined);
+
     const targets = db
       .prepare(
-        `SELECT pt.platform, sa.connection_status, sa.display_name
+        `SELECT pt.platform, sa.connection_status, sa.metadata_json, sa.display_name
          FROM post_targets pt
          JOIN social_accounts sa ON sa.id = pt.social_account_id
          WHERE pt.post_id = ?`
       )
-      .all(post.id) as Array<{ platform: string; connection_status: string; display_name: string }>;
+      .all(post.id) as Array<{ platform: string; connection_status: string; metadata_json: string; display_name: string }>;
 
     for (const t of targets) {
       const cfg = db
-        .prepare(`SELECT is_enabled, status FROM integration_configs WHERE workspace_id = ? AND platform = ?`)
-        .get(wsId, t.platform) as { is_enabled: number; status: string } | undefined;
-      if (!cfg || cfg.status === 'Not Configured' || !cfg.is_enabled) {
+        .prepare(`SELECT is_enabled, status, config_metadata_json FROM integration_configs WHERE workspace_id = ? AND platform = ?`)
+        .get(wsId, t.platform) as { is_enabled: number; status: string; config_metadata_json: string } | undefined;
+      const effCfgStatus = cfg ? resolveEffectiveIntegrationStatus(cfg.status, cfg.config_metadata_json) : 'Not Configured';
+      if (!cfg || effCfgStatus === 'Not Configured' || !cfg.is_enabled) {
         res.status(400).json({
           error: `Integrasi platform ${t.platform} belum dikonfigurasi atau dinonaktifkan.`,
         });
         return;
       }
-      if (t.connection_status !== 'Connected') {
+      const eligibility = isAccountQueueEligible(t.connection_status, t.metadata_json);
+      if (!eligibility.eligible) {
         res.status(400).json({
-          error: `Akun ${t.display_name} (${t.platform}) belum terhubung atau memerlukan otorisasi ulang.`,
+          error: `Akun ${t.display_name} (${t.platform}) berstatus ${eligibility.effectiveStatus}. Hubungkan ulang atau perbaiki izin akun terlebih dahulu.`,
         });
         return;
       }
@@ -2288,15 +2313,37 @@ export function createAppRouter(): express.Router {
   // =========================================================================
   // SOCIAL ACCOUNTS & GROUPS
   // =========================================================================
-  router.get('/accounts', (req: AuthedRequest, res) => {
+  router.get('/accounts', async (req: AuthedRequest, res) => {
     const wsId = req.session!.workspaceId;
-    const accounts = db
+    try {
+      await syncAuthoritativeOAuthStateFromSupabase(wsId);
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal memuat akun media sosial dari Supabase.');
+      return;
+    }
+
+    const rawAccounts = db
       .prepare(
         `SELECT id, platform, platform_account_id, username, display_name, profile_picture_url,
-                connection_status, is_default, token_expires_at, last_synced_at, last_error, created_at
+                connection_status, is_default, token_expires_at, last_synced_at, last_error, metadata_json, created_at
          FROM social_accounts WHERE workspace_id = ? ORDER BY created_at DESC`
       )
-      .all(wsId);
+      .all(wsId) as Array<Record<string, unknown>>;
+
+    const accounts = rawAccounts.map((a) => ({
+      id: a.id,
+      platform: a.platform,
+      platform_account_id: a.platform_account_id,
+      username: a.username,
+      display_name: a.display_name,
+      profile_picture_url: a.profile_picture_url,
+      connection_status: resolveEffectiveAccountStatus(String(a.connection_status || 'Error'), a.metadata_json),
+      is_default: a.is_default,
+      token_expires_at: a.token_expires_at,
+      last_synced_at: a.last_synced_at,
+      last_error: a.last_error,
+      created_at: a.created_at,
+    }));
 
     const groups = db
       .prepare(`SELECT * FROM account_groups WHERE workspace_id = ? ORDER BY created_at DESC`)
@@ -2319,8 +2366,27 @@ export function createAppRouter(): express.Router {
     });
   });
 
+  router.post('/accounts/:id/test', async (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    try {
+      await syncAuthoritativeOAuthStateFromSupabase(wsId);
+      const acc = db
+        .prepare(`SELECT id FROM social_accounts WHERE id = ? AND workspace_id = ?`)
+        .get(req.params.id, wsId) as { id: string } | undefined;
+      if (!acc) {
+        res.status(404).json({ error: 'Akun media sosial tidak ditemukan.' });
+        return;
+      }
+      const result = await validateAccountConnection(acc.id);
+      res.json(result);
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal memverifikasi koneksi akun media sosial.');
+    }
+  });
+
   router.post('/accounts/:id/default', async (req: AuthedRequest, res) => {
     const wsId = req.session!.workspaceId;
+    await syncAuthoritativeOAuthStateFromSupabase(wsId).catch(() => undefined);
     const acc = db
       .prepare(`SELECT id, is_default FROM social_accounts WHERE id = ? AND workspace_id = ?`)
       .get(req.params.id, wsId) as { id: string; is_default: number } | undefined;
@@ -2343,9 +2409,10 @@ export function createAppRouter(): express.Router {
 
   router.delete('/accounts/:id', async (req: AuthedRequest, res) => {
     const wsId = req.session!.workspaceId;
+    await syncAuthoritativeOAuthStateFromSupabase(wsId).catch(() => undefined);
     const acc = db
       .prepare(`SELECT id, platform, display_name FROM social_accounts WHERE id = ? AND workspace_id = ?`)
-      .get(req.params.id, wsId) as { id: string; platform: string; display_name: string } | undefined;
+      .get(req.params.id, wsId) as { id: string; platform: PlatformType; display_name: string } | undefined;
 
     if (!acc) {
       res.status(404).json({ error: 'Akun tidak ditemukan.' });
@@ -2353,23 +2420,10 @@ export function createAppRouter(): express.Router {
     }
 
     try {
+      await deleteRemoteRecordStrict('social_accounts', 'id', acc.id, { column: 'workspace_id', value: wsId });
       db.prepare(`DELETE FROM social_accounts WHERE id = ? AND workspace_id = ?`).run(acc.id, wsId);
 
-      // Update integration status if no remaining connected accounts for that platform
-      const remaining = (
-        db
-          .prepare(`SELECT COUNT(*) AS cnt FROM social_accounts WHERE workspace_id = ? AND platform = ?`)
-          .get(wsId, acc.platform) as { cnt: number }
-      ).cnt;
-
-      if (remaining === 0) {
-        db.prepare(
-          `UPDATE integration_configs
-           SET status = CASE WHEN client_id_encrypted IS NOT NULL AND is_enabled = 1 THEN 'Authorization Required' ELSE status END,
-               updated_at = ?
-           WHERE workspace_id = ? AND platform = ?`
-        ).run(nowIso(), wsId, acc.platform);
-      }
+      await recomputeIntegrationSummaryStatus(wsId, acc.platform);
 
       await dispatchWebhookEvent(wsId, 'account.disconnected', {
         account_id: acc.id,
@@ -2377,8 +2431,6 @@ export function createAppRouter(): express.Router {
         display_name: acc.display_name,
       });
 
-      await deleteRemoteRecordStrict('social_accounts', 'id', acc.id, { column: 'workspace_id', value: wsId });
-      await syncAfterWriteStrict(wsId);
       res.json({ ok: true });
     } catch (err) {
       sendRouteError(res, err, 'Gagal menghapus akun sosial di Supabase.');
@@ -2445,8 +2497,14 @@ export function createAppRouter(): express.Router {
   // =========================================================================
   // DYNAMIC INTEGRATIONS (AES-256-GCM ENCRYPTED, NEVER EXPOSE SECRETS)
   // =========================================================================
-  router.get('/integrations', (req: AuthedRequest, res) => {
+  router.get('/integrations', async (req: AuthedRequest, res) => {
     const wsId = req.session!.workspaceId;
+    try {
+      await syncAuthoritativeOAuthStateFromSupabase(wsId);
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal memuat konfigurasi integrasi dari Supabase.');
+      return;
+    }
     ensureDefaultIntegrationRows(wsId);
     const productionUrl = getTrustedProductionUrl(wsId);
     const oauthReady = Boolean(productionUrl);
@@ -2455,7 +2513,7 @@ export function createAppRouter(): express.Router {
     const rows = db
       .prepare(
         `SELECT id, platform, client_id_masked, client_secret_masked, is_enabled, status,
-                scopes_json, last_tested_at, last_error, updated_at
+                scopes_json, config_metadata_json, last_tested_at, last_error, updated_at
          FROM integration_configs WHERE workspace_id = ?`
       )
       .all(wsId) as Array<{
@@ -2466,21 +2524,24 @@ export function createAppRouter(): express.Router {
       is_enabled: number;
       status: string;
       scopes_json: string;
+      config_metadata_json: string;
       last_tested_at: string | null;
       last_error: string | null;
       updated_at: string;
     }>;
 
+    const allAccs = db
+      .prepare(`SELECT platform, connection_status, metadata_json FROM social_accounts WHERE workspace_id = ?`)
+      .all(wsId) as Array<{ platform: PlatformType; connection_status: string; metadata_json: string }>;
+
     const integrations = PLATFORMS.map((p) => {
       const row = rows.find((r) => r.platform === p);
       const guide = PLATFORM_GUIDES[p];
-      const connectedCount = (
-        db
-          .prepare(
-            `SELECT COUNT(*) AS cnt FROM social_accounts WHERE workspace_id = ? AND platform = ? AND connection_status = 'Connected'`
-          )
-          .get(wsId, p) as { cnt: number }
-      ).cnt;
+      const connectedCount = allAccs.filter(
+        (a) =>
+          a.platform === p &&
+          resolveEffectiveAccountStatus(a.connection_status, a.metadata_json) === 'Connected'
+      ).length;
 
       return {
         platform: p,
@@ -2497,7 +2558,7 @@ export function createAppRouter(): express.Router {
         clientIdMasked: row?.client_id_masked || '',
         clientSecretMasked: row?.client_secret_masked || '',
         isEnabled: Boolean(row?.is_enabled),
-        status: row?.status || 'Not Configured',
+        status: row ? resolveEffectiveIntegrationStatus(row.status, row.config_metadata_json) : 'Not Configured',
         connectedAccounts: connectedCount,
         lastTestedAt: row?.last_tested_at || null,
         lastError: row?.last_error || null,
@@ -2706,69 +2767,21 @@ export function createAppRouter(): express.Router {
     }
 
     const wsId = req.session!.workspaceId;
-    ensureDefaultIntegrationRows(wsId);
-    const existing = db
-      .prepare(`SELECT * FROM integration_configs WHERE workspace_id = ? AND platform = ?`)
-      .get(wsId, platform) as {
-      client_id_encrypted: string | null;
-      client_secret_encrypted: string | null;
-      is_enabled: number;
-      status: string;
-    };
-
-    const ts = nowIso();
-    const newClientIdEnc = parsed.data.clientId ? encryptSecret(parsed.data.clientId.trim()) : existing.client_id_encrypted;
-    const newSecretEnc = parsed.data.clientSecret
-      ? encryptSecret(parsed.data.clientSecret.trim())
-      : existing.client_secret_encrypted;
-    const newClientIdMasked = parsed.data.clientId ? maskSecret(parsed.data.clientId) : undefined;
-    const newSecretMasked = parsed.data.clientSecret ? maskSecret(parsed.data.clientSecret) : undefined;
-    const isEnabled = parsed.data.isEnabled !== undefined ? (parsed.data.isEnabled ? 1 : 0) : existing.is_enabled;
-
-    const hasCreds = Boolean(newClientIdEnc && newSecretEnc);
-    const connectedCount = (
-      db
-        .prepare(`SELECT COUNT(*) AS cnt FROM social_accounts WHERE workspace_id = ? AND platform = ? AND connection_status = 'Connected'`)
-        .get(wsId, platform) as { cnt: number }
-    ).cnt;
-
-    let nextStatus = 'Not Configured';
-    if (!hasCreds) {
-      nextStatus = 'Not Configured';
-    } else if (!isEnabled) {
-      nextStatus = 'Disabled';
-    } else if (connectedCount > 0) {
-      nextStatus = 'Connected';
-    } else {
-      nextStatus = 'Authorization Required';
-    }
-
-    db.prepare(
-      `UPDATE integration_configs
-       SET client_id_encrypted = ?,
-           client_secret_encrypted = ?,
-           client_id_masked = COALESCE(?, client_id_masked),
-           client_secret_masked = COALESCE(?, client_secret_masked),
-           is_enabled = ?,
-           status = ?,
-           last_error = NULL,
-           updated_at = ?
-       WHERE workspace_id = ? AND platform = ?`
-    ).run(
-      newClientIdEnc,
-      newSecretEnc,
-      newClientIdMasked ?? null,
-      newSecretMasked ?? null,
-      isEnabled,
-      nextStatus,
-      ts,
-      wsId,
-      platform
-    );
-
     try {
-      await syncAfterWriteStrict(wsId);
-      res.json({ ok: true, status: nextStatus });
+      const saved = await persistIntegrationConfigAuthoritative({
+        workspaceId: wsId,
+        platform,
+        clientIdEncrypted: parsed.data.clientId ? encryptSecret(parsed.data.clientId.trim()) : undefined,
+        clientSecretEncrypted: parsed.data.clientSecret ? encryptSecret(parsed.data.clientSecret.trim()) : undefined,
+        clientIdMasked: parsed.data.clientId ? maskSecret(parsed.data.clientId) : undefined,
+        clientSecretMasked: parsed.data.clientSecret ? maskSecret(parsed.data.clientSecret) : undefined,
+        isEnabled: parsed.data.isEnabled,
+        requiredScopes: PLATFORM_GUIDES[platform].requiredScopes,
+      });
+      res.json({
+        ok: true,
+        status: resolveEffectiveIntegrationStatus(saved.status, saved.config_metadata_json),
+      });
     } catch (err) {
       sendRouteError(res, err, 'Gagal menyimpan konfigurasi integrasi ke Supabase.');
     }
@@ -2782,7 +2795,6 @@ export function createAppRouter(): express.Router {
     }
     try {
       const result = await testIntegrationConnection(req.session!.workspaceId, platform);
-      await syncAfterWriteStrict(req.session!.workspaceId);
       res.json(result);
     } catch (err) {
       sendRouteError(res, err, 'Gagal menguji koneksi integrasi platform.');
@@ -2812,6 +2824,10 @@ export function createAppRouter(): express.Router {
       });
       res.json(result);
     } catch (err) {
+      if (err instanceof SupabasePersistenceError) {
+        sendRouteError(res, err, 'Gagal menyimpan state OAuth ke Supabase.');
+        return;
+      }
       res.status(400).json({ error: err instanceof Error ? err.message : 'Gagal membuat URL OAuth.' });
     }
   });

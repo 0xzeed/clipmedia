@@ -199,63 +199,219 @@ export async function syncWorkspaceToSupabase(workspaceId?: string): Promise<Sup
       }
     }
 
-    // 3. Integration configs
+    const toEpochMs = (iso: unknown): number => {
+      if (typeof iso !== 'string' || !iso) return 0;
+      const ms = new Date(iso).getTime();
+      return Number.isFinite(ms) ? ms : 0;
+    };
+
+    const isCheckViolation = (err: unknown): boolean => {
+      if (!err || typeof err !== 'object') return false;
+      const code = (err as { code?: string }).code;
+      const msg = String((err as { message?: string }).message || '');
+      return code === '23514' || /violates check constraint/i.test(msg);
+    };
+
+    const legacyIntegrationStatus = (status: string): string => {
+      if (status === 'Refreshing Token') return 'Connected';
+      if (status === 'Reconnection Required') return 'Token Expired';
+      if (status === 'Insufficient Permissions') return 'Approval Required';
+      return status;
+    };
+
+    const legacyAccountStatus = (status: string): string => {
+      if (status === 'Refreshing Token') return 'Connected';
+      if (status === 'Reconnection Required') return 'Token Expired';
+      if (status === 'Insufficient Permissions') return 'Approval Required';
+      return status;
+    };
+
+    // 3. Integration configs — SAFE merge (conflict target: workspace_id,platform; never overwrite valid remote creds with empty local defaults)
     const intRows = db
       .prepare(`SELECT * FROM integration_configs ${wsFilter}`)
       .all(...wsArgs) as Array<Record<string, unknown>>;
-    await upsertBatch(
-      'integration_configs',
-      intRows.map((r) => ({
-        id: r.id,
-        workspace_id: r.workspace_id,
-        platform: r.platform,
-        client_id_encrypted: r.client_id_encrypted ?? null,
-        client_secret_encrypted: r.client_secret_encrypted ?? null,
-        client_id_masked: r.client_id_masked ?? null,
-        client_secret_masked: r.client_secret_masked ?? null,
-        is_enabled: Boolean(r.is_enabled),
-        status: r.status,
-        scopes: safeJsonParse<string[]>(r.scopes_json as string, []),
-        config_metadata: safeJsonParse<Record<string, unknown>>(r.config_metadata_json as string, {}),
-        last_tested_at: r.last_tested_at ?? null,
-        last_error: r.last_error ?? null,
-        created_at: r.created_at,
-        updated_at: r.updated_at,
-      })),
-      'id'
-    );
+    if (!intRows.length) {
+      syncedCounts.integration_configs = 0;
+    } else {
+      let remoteIntQuery = admin.from('integration_configs').select('id,workspace_id,platform,client_id_encrypted,client_secret_encrypted,updated_at');
+      if (workspaceId) remoteIntQuery = remoteIntQuery.eq('workspace_id', workspaceId);
+      const { data: remoteInts } = await remoteIntQuery;
+      const remoteIntMap = new Map<string, Record<string, unknown>>();
+      for (const ri of (remoteInts || []) as Array<Record<string, unknown>>) {
+        remoteIntMap.set(`${ri.workspace_id}:${ri.platform}`, ri);
+      }
 
-    // 4. Social accounts
+      const safeIntPayloads: Record<string, unknown>[] = [];
+      for (const r of intRows) {
+        const key = `${r.workspace_id}:${r.platform}`;
+        const remote = remoteIntMap.get(key);
+        const localHasCreds = Boolean(r.client_id_encrypted && r.client_secret_encrypted);
+        const remoteHasCreds = Boolean(remote?.client_id_encrypted && remote?.client_secret_encrypted);
+
+        // NEVER overwrite configured remote integration credentials with an empty local default row
+        if (remoteHasCreds && !localHasCreds) {
+          continue;
+        }
+        // Skip pushing stale local row when remote is strictly newer
+        if (remote && toEpochMs(remote.updated_at) > toEpochMs(r.updated_at)) {
+          continue;
+        }
+
+        const resolvedId = remote?.id ? String(remote.id) : String(r.id);
+        const metaObj = safeJsonParse<Record<string, unknown>>(r.config_metadata_json as string, {});
+        safeIntPayloads.push({
+          id: resolvedId,
+          workspace_id: r.workspace_id,
+          platform: r.platform,
+          client_id_encrypted: r.client_id_encrypted ?? null,
+          client_secret_encrypted: r.client_secret_encrypted ?? null,
+          client_id_masked: r.client_id_masked ?? null,
+          client_secret_masked: r.client_secret_masked ?? null,
+          is_enabled: Boolean(r.is_enabled),
+          status: r.status,
+          scopes: safeJsonParse<string[]>(r.scopes_json as string, []),
+          config_metadata: { ...metaObj, auth_status: r.status },
+          last_tested_at: r.last_tested_at ?? null,
+          last_error: r.last_error ?? null,
+          created_at: r.created_at,
+          updated_at: r.updated_at,
+        });
+      }
+
+      if (!safeIntPayloads.length) {
+        syncedCounts.integration_configs = 0;
+      } else {
+        const { error: intErr } = await admin
+          .from('integration_configs')
+          .upsert(safeIntPayloads, { onConflict: 'workspace_id,platform' });
+        if (intErr && isCheckViolation(intErr)) {
+          const fallbackPayloads = safeIntPayloads.map((p) => ({
+            ...p,
+            status: legacyIntegrationStatus(String(p.status || 'Not Configured')),
+          }));
+          await upsertBatch('integration_configs', fallbackPayloads, 'workspace_id,platform');
+        } else if (intErr) {
+          errors.push(`integration_configs: ${sanitizeSupabaseErrorMessage(intErr.message)}`);
+          syncedCounts.integration_configs = 0;
+        } else {
+          syncedCounts.integration_configs = safeIntPayloads.length;
+        }
+      }
+    }
+
+    // 4. Social accounts — SAFE merge (conflict target: workspace_id,platform,platform_account_id; preserve remote IDs & newer states)
     const accRows = db
       .prepare(`SELECT * FROM social_accounts ${wsFilter}`)
       .all(...wsArgs) as Array<Record<string, unknown>>;
-    await upsertBatch(
-      'social_accounts',
-      accRows.map((r) => ({
-        id: r.id,
-        workspace_id: r.workspace_id,
-        platform: r.platform,
-        platform_account_id: r.platform_account_id,
-        username: r.username ?? null,
-        display_name: r.display_name,
-        profile_picture_url: r.profile_picture_url ?? null,
-        connection_status: r.connection_status,
-        is_default: Boolean(r.is_default),
-        token_expires_at: r.token_expires_at ?? null,
-        last_synced_at: r.last_synced_at ?? null,
-        last_error: r.last_error ?? null,
-        metadata: safeJsonParse<Record<string, unknown>>(r.metadata_json as string, {}),
-        created_at: r.created_at,
-        updated_at: r.updated_at,
-      })),
-      'id'
-    );
+    const localToRemoteAccountId = new Map<string, string>();
+    if (!accRows.length) {
+      syncedCounts.social_accounts = 0;
+    } else {
+      let remoteAccQuery = admin
+        .from('social_accounts')
+        .select('id,workspace_id,platform,platform_account_id,updated_at');
+      if (workspaceId) remoteAccQuery = remoteAccQuery.eq('workspace_id', workspaceId);
+      const { data: remoteAccs } = await remoteAccQuery;
+      const remoteAccMap = new Map<string, Record<string, unknown>>();
+      for (const ra of (remoteAccs || []) as Array<Record<string, unknown>>) {
+        remoteAccMap.set(`${ra.workspace_id}:${ra.platform}:${ra.platform_account_id}`, ra);
+      }
 
-    // 5. OAuth credentials & states
+      const safeAccPayloads: Record<string, unknown>[] = [];
+      for (const r of accRows) {
+        const key = `${r.workspace_id}:${r.platform}:${r.platform_account_id}`;
+        const remote = remoteAccMap.get(key);
+        const resolvedId = remote?.id ? String(remote.id) : String(r.id);
+        localToRemoteAccountId.set(String(r.id), resolvedId);
+
+        if (remote && toEpochMs(remote.updated_at) > toEpochMs(r.updated_at)) {
+          continue;
+        }
+
+        const metaObj = safeJsonParse<Record<string, unknown>>(r.metadata_json as string, {});
+        safeAccPayloads.push({
+          id: resolvedId,
+          workspace_id: r.workspace_id,
+          platform: r.platform,
+          platform_account_id: r.platform_account_id,
+          username: r.username ?? null,
+          display_name: r.display_name,
+          profile_picture_url: r.profile_picture_url ?? null,
+          connection_status: r.connection_status,
+          is_default: Boolean(r.is_default),
+          token_expires_at: r.token_expires_at ?? null,
+          last_synced_at: r.last_synced_at ?? null,
+          last_error: r.last_error ?? null,
+          metadata: { ...metaObj, auth_status: r.connection_status },
+          created_at: r.created_at,
+          updated_at: r.updated_at,
+        });
+      }
+
+      if (!safeAccPayloads.length) {
+        syncedCounts.social_accounts = 0;
+      } else {
+        const { error: accErr } = await admin
+          .from('social_accounts')
+          .upsert(safeAccPayloads, { onConflict: 'workspace_id,platform,platform_account_id' });
+        if (accErr && isCheckViolation(accErr)) {
+          const fallbackPayloads = safeAccPayloads.map((p) => ({
+            ...p,
+            connection_status: legacyAccountStatus(String(p.connection_status || 'Connected')),
+          }));
+          await upsertBatch('social_accounts', fallbackPayloads, 'workspace_id,platform,platform_account_id');
+        } else if (accErr) {
+          errors.push(`social_accounts: ${sanitizeSupabaseErrorMessage(accErr.message)}`);
+          syncedCounts.social_accounts = 0;
+        } else {
+          syncedCounts.social_accounts = safeAccPayloads.length;
+        }
+      }
+    }
+
+    // 5. OAuth credentials & states — SAFE merge (conflict target: social_account_id; NEVER overwrite newer rotated tokens or discard valid refresh tokens)
     const oauthCreds = db
       .prepare(`SELECT * FROM oauth_credentials ${wsFilter}`)
       .all(...wsArgs) as Array<Record<string, unknown>>;
-    await upsertBatch('oauth_credentials', oauthCreds, 'id');
+    if (!oauthCreds.length) {
+      syncedCounts.oauth_credentials = 0;
+    } else {
+      let remoteCredQuery = admin
+        .from('oauth_credentials')
+        .select('id,social_account_id,refresh_token_encrypted,rotated_at,updated_at');
+      if (workspaceId) remoteCredQuery = remoteCredQuery.eq('workspace_id', workspaceId);
+      const { data: remoteCreds } = await remoteCredQuery;
+      const remoteCredMap = new Map<string, Record<string, unknown>>();
+      for (const rc of (remoteCreds || []) as Array<Record<string, unknown>>) {
+        remoteCredMap.set(String(rc.social_account_id), rc);
+      }
+
+      const safeCredPayloads: Record<string, unknown>[] = [];
+      for (const c of oauthCreds) {
+        const resolvedAccountId =
+          localToRemoteAccountId.get(String(c.social_account_id)) || String(c.social_account_id);
+        const remote = remoteCredMap.get(resolvedAccountId);
+        if (remote) {
+          const remoteRecency = Math.max(toEpochMs(remote.rotated_at), toEpochMs(remote.updated_at));
+          const localRecency = Math.max(toEpochMs(c.rotated_at), toEpochMs(c.updated_at));
+          // NEVER overwrite a newer rotated credential in Supabase with a stale local SQLite copy
+          if (remoteRecency > localRecency) {
+            continue;
+          }
+        }
+
+        safeCredPayloads.push({
+          ...c,
+          id: remote?.id ? String(remote.id) : c.id,
+          social_account_id: resolvedAccountId,
+          // NEVER wipe a valid remote encrypted refresh token with null
+          refresh_token_encrypted:
+            c.refresh_token_encrypted ?? (remote?.refresh_token_encrypted as string | null) ?? null,
+        });
+      }
+
+      await upsertBatch('oauth_credentials', safeCredPayloads, 'social_account_id');
+    }
 
     const oauthStates = db
       .prepare(`SELECT * FROM oauth_states ${wsFilter}`)
@@ -760,12 +916,22 @@ export interface RemoteOAuthStateRow {
 }
 
 export async function persistOAuthStateRemote(row: RemoteOAuthStateRow): Promise<void> {
-  const admin = createSupabaseAdminClient();
+  const admin = requireSupabaseAdminIfConfigured();
   if (!admin) return;
-  try {
-    await admin.from('oauth_states').upsert([row], { onConflict: 'state' });
-  } catch {
-    // Non-blocking fallback when Supabase is unreachable
+  const { error } = await admin.from('oauth_states').upsert([row], { onConflict: 'state' });
+  if (error) {
+    const pub = getSupabasePublicConfig();
+    const classified = classifyPostgrestError(
+      error,
+      pub.projectHost,
+      'menyimpan state OAuth ke tabel public.oauth_states'
+    );
+    throw new SupabasePersistenceError({
+      httpStatus: classified.httpStatus,
+      errorCode: classified.errorCode,
+      errorCategory: classified.errorCategory,
+      message: classified.error,
+    });
   }
 }
 
@@ -922,6 +1088,11 @@ export async function hydrateFromSupabase(): Promise<{
       }
 
       for (const c of integrationConfigs) {
+        db.prepare(`DELETE FROM integration_configs WHERE workspace_id = ? AND platform = ? AND id != ?`).run(
+          c.workspace_id as string,
+          c.platform as string,
+          c.id as string
+        );
         db.prepare(
           `INSERT OR REPLACE INTO integration_configs (
             id, workspace_id, platform, client_id_encrypted, client_secret_encrypted,
@@ -947,7 +1118,12 @@ export async function hydrateFromSupabase(): Promise<{
         );
       }
 
+      const hydratedAccountIds = new Set<string>();
       for (const a of socialAccounts) {
+        hydratedAccountIds.add(String(a.id));
+        db.prepare(
+          `DELETE FROM social_accounts WHERE workspace_id = ? AND platform = ? AND platform_account_id = ? AND id != ?`
+        ).run(a.workspace_id as string, a.platform as string, a.platform_account_id as string, a.id as string);
         db.prepare(
           `INSERT OR REPLACE INTO social_accounts (
             id, workspace_id, platform, platform_account_id, username, display_name,
@@ -974,6 +1150,10 @@ export async function hydrateFromSupabase(): Promise<{
       }
 
       for (const oc of oauthCreds) {
+        db.prepare(`DELETE FROM oauth_credentials WHERE social_account_id = ? AND id != ?`).run(
+          oc.social_account_id as string,
+          oc.id as string
+        );
         db.prepare(
           `INSERT OR REPLACE INTO oauth_credentials (
             id, workspace_id, social_account_id, access_token_encrypted, refresh_token_encrypted,

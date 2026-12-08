@@ -12,6 +12,7 @@ import { dispatchWebhookEvent } from '../webhooks.ts';
 import { processPendingQueue } from '../queue.ts';
 import {
   flushPendingSync,
+  hydrateFromSupabase,
   recordApiActivityLogInSupabase,
   scheduleBackgroundSync,
   syncAfterWrite,
@@ -19,6 +20,12 @@ import {
   verifyApiKeyFromSupabase,
 } from '../sync.ts';
 import { notifyTelegramPublishingScheduled, notifyTelegramVideoReceived } from '../telegram.ts';
+import {
+  isAccountQueueEligible,
+  resolveEffectiveAccountStatus,
+  resolveEffectiveIntegrationStatus,
+  syncAuthoritativeOAuthStateFromSupabase,
+} from '../tokenManager.ts';
 
 interface ApiKeyRow {
   id: string;
@@ -169,6 +176,16 @@ function requireApiKey(permission?: string) {
       await touchApiKeyLastUsedInSupabase(keyRow.id, usedAt).catch(() => undefined);
     } else {
       void touchApiKeyLastUsedInSupabase(keyRow.id, usedAt);
+    }
+
+    // On cold serverless containers, hydrate workspace data if not yet loaded locally
+    if (getInfraStatus().supabaseConfigured) {
+      const wsExistsLocally = db
+        .prepare(`SELECT id FROM workspaces WHERE id = ? LIMIT 1`)
+        .get(keyRow.workspace_id);
+      if (!wsExistsLocally) {
+        await hydrateFromSupabase().catch(() => undefined);
+      }
     }
 
     req.apiKey = keyRow;
@@ -628,6 +645,9 @@ export function createV1Router(): express.Router {
       }
     }
 
+    // Pull authoritative OAuth state from Supabase before checking accounts & integrations
+    await syncAuthoritativeOAuthStateFromSupabase(workspaceId).catch(() => undefined);
+
     const accounts = db
       .prepare(
         `SELECT * FROM social_accounts WHERE workspace_id = ? AND id IN (${Array.from(accountIdSet)
@@ -639,6 +659,7 @@ export function createV1Router(): express.Router {
       platform: string;
       display_name: string;
       connection_status: string;
+      metadata_json: string;
     }>;
 
     if (!accounts.length) {
@@ -649,17 +670,19 @@ export function createV1Router(): express.Router {
     // Verify platform authorization and connection consent before automatic distribution
     for (const acc of accounts) {
       const cfg = db
-        .prepare(`SELECT is_enabled, status FROM integration_configs WHERE workspace_id = ? AND platform = ?`)
-        .get(workspaceId, acc.platform) as { is_enabled: number; status: string } | undefined;
-      if (!cfg || cfg.status === 'Not Configured' || !cfg.is_enabled) {
+        .prepare(`SELECT is_enabled, status, config_metadata_json FROM integration_configs WHERE workspace_id = ? AND platform = ?`)
+        .get(workspaceId, acc.platform) as { is_enabled: number; status: string; config_metadata_json: string } | undefined;
+      const effCfgStatus = cfg ? resolveEffectiveIntegrationStatus(cfg.status, cfg.config_metadata_json) : 'Not Configured';
+      if (!cfg || effCfgStatus === 'Not Configured' || !cfg.is_enabled) {
         res.status(400).json({
           error: `Integrasi platform ${acc.platform} belum dikonfigurasi atau dinonaktifkan.`,
         });
         return;
       }
-      if (acc.connection_status !== 'Connected') {
+      const eligibility = isAccountQueueEligible(acc.connection_status, acc.metadata_json);
+      if (!eligibility.eligible) {
         res.status(400).json({
-          error: `Akun ${acc.platform} berstatus ${acc.connection_status}. Otorisasi ulang diperlukan sebelum publikasi otomatis.`,
+          error: `Akun ${acc.display_name} (${acc.platform}) berstatus ${eligibility.effectiveStatus}. Otorisasi ulang diperlukan sebelum publikasi otomatis.`,
         });
         return;
       }
@@ -809,13 +832,24 @@ export function createV1Router(): express.Router {
     await createJobsForAgent(req, res, 'scheduled', parsed.data);
   });
 
-  router.get('/accounts', requireApiKey('accounts:read'), (req: AuthedApiRequest, res) => {
-    const accounts = db
+  router.get('/accounts', requireApiKey('accounts:read'), async (req: AuthedApiRequest, res) => {
+    await syncAuthoritativeOAuthStateFromSupabase(req.apiKey!.workspace_id).catch(() => undefined);
+    const rawAccounts = db
       .prepare(
-        `SELECT id, platform, platform_account_id, username, display_name, connection_status, is_default, token_expires_at
+        `SELECT id, platform, platform_account_id, username, display_name, connection_status, is_default, token_expires_at, metadata_json
          FROM social_accounts WHERE workspace_id = ? ORDER BY created_at DESC`
       )
-      .all(req.apiKey!.workspace_id);
+      .all(req.apiKey!.workspace_id) as Array<Record<string, unknown>>;
+    const accounts = rawAccounts.map((a) => ({
+      id: a.id,
+      platform: a.platform,
+      platform_account_id: a.platform_account_id,
+      username: a.username,
+      display_name: a.display_name,
+      connection_status: resolveEffectiveAccountStatus(String(a.connection_status || 'Error'), a.metadata_json),
+      is_default: a.is_default,
+      token_expires_at: a.token_expires_at,
+    }));
     res.json({ accounts });
   });
 
@@ -900,6 +934,7 @@ export function createV1Router(): express.Router {
       return;
     }
     if (IS_SERVERLESS) {
+      await syncAuthoritativeOAuthStateFromSupabase(req.apiKey!.workspace_id).catch(() => undefined);
       await processPendingQueue('muse-retry', 3).catch(() => undefined);
       await flushPendingSync(req.apiKey!.workspace_id).catch(() => undefined);
     } else {

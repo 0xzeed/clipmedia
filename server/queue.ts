@@ -1,9 +1,9 @@
-import { db, newId, nowIso } from './db.ts';
+import { db, IS_SERVERLESS, newId, nowIso } from './db.ts';
 import { appendJobLog, PublishAdapterError, publishToOfficialPlatform } from './adapters/publisher.ts';
 import type { PublishJobRow } from './adapters/publisher.ts';
 import { deleteStoredObject } from './storage.ts';
 import { dispatchWebhookEvent } from './webhooks.ts';
-import { scheduleBackgroundSync } from './sync.ts';
+import { scheduleBackgroundSync, syncAfterWrite } from './sync.ts';
 import {
   notifyTelegramBatchSummary,
   notifyTelegramPublishingFailed,
@@ -125,7 +125,7 @@ export async function processPendingQueue(
 
       published++;
       await evaluatePostCompletionAndCleanup(job.workspace_id, job.post_id, job.media_asset_id);
-      scheduleBackgroundSync(job.workspace_id);
+      await syncAfterWrite(job.workspace_id);
     } catch (err) {
       const finishIso = nowIso();
       const durationMs = Date.now() - startMs;
@@ -173,7 +173,7 @@ export async function processPendingQueue(
 
       appendJobLog(job.workspace_id, job.id, 'error', errMsg, { errCode, nextStatus, nextRetryAt });
 
-      // Retain media for failed jobs (default 7 days)
+      // Preserve media, scheduled posts, and jobs for manual retry after auth recovery/reconnection
       if (nextStatus === 'Failed' || nextStatus === 'Action Required') {
         const failedRetention = settings?.failed_retention_hours ?? 168;
         const newExpiry = new Date(Date.now() + failedRetention * 3600 * 1000).toISOString();
@@ -195,13 +195,17 @@ export async function processPendingQueue(
         failed++;
         await evaluatePostCompletionAndCleanup(job.workspace_id, job.post_id, job.media_asset_id);
       }
-      scheduleBackgroundSync(job.workspace_id);
+      await syncAfterWrite(job.workspace_id);
     }
   }
 
   const cleanedMedia = await cleanupExpiredMedia();
   if (Number(staleRes.changes || 0) > 0 || cleanedMedia > 0) {
-    scheduleBackgroundSync();
+    if (IS_SERVERLESS) {
+      await syncAfterWrite();
+    } else {
+      scheduleBackgroundSync();
+    }
   }
   return {
     claimed: candidates.length,

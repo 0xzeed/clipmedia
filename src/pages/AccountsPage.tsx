@@ -3,7 +3,9 @@ import {
   AlertTriangle,
   FolderPlus,
   Link2,
+  Loader2,
   RefreshCw,
+  ShieldCheck,
   Star,
   Trash2,
   Unlink,
@@ -28,6 +30,7 @@ export function AccountsPage({
   const [groupMemberIds, setGroupMemberIds] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [testingAccountId, setTestingAccountId] = useState<string | null>(null);
 
   const load = async () => {
     setLoading(true);
@@ -90,6 +93,28 @@ export function AccountsPage({
       await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal mengubah status akun default.');
+    }
+  };
+
+  const handleTestAccount = async (accountId: string) => {
+    setError(null);
+    setNotice(null);
+    setTestingAccountId(accountId);
+    try {
+      const res = await apiRequest<{ ok: boolean; status: string; message: string; refreshed?: boolean }>(
+        `/api/accounts/${accountId}/test`,
+        { method: 'POST' }
+      );
+      if (res.ok) {
+        setNotice(res.message || 'Koneksi akun terverifikasi aktif.');
+      } else {
+        setError(res.message || 'Verifikasi koneksi akun gagal.');
+      }
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Gagal memeriksa koneksi akun.');
+    } finally {
+      setTestingAccountId(null);
     }
   };
 
@@ -236,13 +261,31 @@ export function AccountsPage({
                     </div>
                     <p className="text-xs text-zinc-500 dark:text-zinc-400 truncate">
                       {platformLabel(acc.platform)} · @{acc.username || acc.platform_account_id} · Kedaluwarsa:{' '}
-                      {formatDateId(acc.token_expires_at, timezone)}
+                      {acc.token_expires_at ? formatDateId(acc.token_expires_at, timezone) : 'Tidak dibatasi / jangka panjang'}
                     </p>
+                    {acc.last_error && acc.connection_status !== 'Connected' && (
+                      <p className="text-xs text-orange-700 dark:text-orange-400 mt-0.5 line-clamp-2">
+                        {acc.last_error}
+                      </p>
+                    )}
                   </div>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
                   <StatusIndicator status={acc.connection_status} />
+                  <button
+                    type="button"
+                    disabled={testingAccountId === acc.id}
+                    onClick={() => void handleTestAccount(acc.id)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs rounded-lg border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-50"
+                  >
+                    {testingAccountId === acc.id ? (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    ) : (
+                      <ShieldCheck className="w-3 h-3" />
+                    )}
+                    <span>Periksa</span>
+                  </button>
                   <button
                     type="button"
                     onClick={() => void handleToggleDefault(acc.id)}

@@ -71,7 +71,10 @@ const STATUS_LABEL_ID: Record<string, string> = {
   Configured: 'Terkonfigurasi',
   'Authorization Required': 'Perlu Otorisasi',
   Connected: 'Terhubung',
+  'Refreshing Token': 'Memperbarui Token',
   'Token Expired': 'Token Kedaluwarsa',
+  'Reconnection Required': 'Perlu Hubungkan Ulang',
+  'Insufficient Permissions': 'Izin Tidak Mencukupi',
   'Approval Required': 'Perlu Persetujuan',
   Disabled: 'Dinonaktifkan',
   Error: 'Galat',
@@ -103,7 +106,7 @@ export function StatusIndicator({ status }: { status: string }) {
       </span>
     );
   }
-  if (status === 'Uploading' || status === 'Processing') {
+  if (status === 'Uploading' || status === 'Processing' || status === 'Refreshing Token') {
     return (
       <span className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-700 dark:text-amber-400 whitespace-nowrap">
         <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin" />
@@ -119,7 +122,14 @@ export function StatusIndicator({ status }: { status: string }) {
       </span>
     );
   }
-  if (status === 'Action Required' || status === 'Token Expired' || status === 'Approval Required' || status === 'Partial') {
+  if (
+    status === 'Action Required' ||
+    status === 'Token Expired' ||
+    status === 'Reconnection Required' ||
+    status === 'Insufficient Permissions' ||
+    status === 'Approval Required' ||
+    status === 'Partial'
+  ) {
     return (
       <span className="inline-flex items-center gap-1.5 text-xs font-medium text-orange-700 dark:text-orange-400 whitespace-nowrap">
         <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
