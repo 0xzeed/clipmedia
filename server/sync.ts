@@ -957,6 +957,35 @@ export async function consumeOAuthStateRemote(
   }
 }
 
+export async function loadOAuthStateRemote(
+  state: string,
+  platform?: string
+): Promise<RemoteOAuthStateRow | null> {
+  const admin = createSupabaseAdminClient();
+  if (!admin) return null;
+  try {
+    let query = admin.from('oauth_states').select('*').eq('state', state);
+    if (platform) {
+      query = query.eq('platform', platform);
+    }
+    const { data, error } = await query.maybeSingle();
+    if (error || !data) return null;
+    return data as RemoteOAuthStateRow;
+  } catch {
+    return null;
+  }
+}
+
+export async function deleteOAuthStateRemote(state: string): Promise<void> {
+  const admin = createSupabaseAdminClient();
+  if (!admin) return;
+  try {
+    await admin.from('oauth_states').delete().eq('state', state);
+  } catch {
+    // Non-fatal remote cleanup
+  }
+}
+
 export async function hydrateFromSupabase(): Promise<{
   hydrated: boolean;
   workspacesLoaded: number;

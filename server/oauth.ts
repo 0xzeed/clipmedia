@@ -1,14 +1,17 @@
 import crypto from 'node:crypto';
 import { db, getTrustedProductionUrl, nowIso } from './db.ts';
 import type { PlatformType } from './db.ts';
-import { decryptSecret, generatePkcePair } from './crypto.ts';
+import { decryptSecret, encryptSecret, generatePkcePair } from './crypto.ts';
 import { normalizeTrustedProductionUrl } from './config.ts';
 import {
   consumeOAuthStateRemote,
+  deleteOAuthStateRemote,
   deleteRemoteRecordSafe,
+  loadOAuthStateRemote,
   persistOAuthStateRemote,
 } from './sync.ts';
 import {
+  loadAuthoritativeAccountBundle,
   loadAuthoritativeIntegrationConfig,
   persistConnectedAccountAuthoritative,
   recomputeIntegrationSummaryStatus,
@@ -20,16 +23,26 @@ import {
 import type { IntegrationConfigRecord } from './tokenManager.ts';
 import {
   assertMetaRequiredPermissions,
-  buildEmptyMetaPagesError,
   buildMetaAuthorizationUrl,
   discoverLinkedInstagramAccounts,
   discoverMetaManagedPages,
+  discoverSingleMetaPageDirect,
   exchangeMetaAuthorizationCode,
   inspectMetaUserTokenAndPermissions,
   logMetaDiagnostic,
   META_FACEBOOK_SCOPES,
   META_INSTAGRAM_SCOPES,
+  META_MESSAGES,
   MetaOAuthError,
+  toSafeMetaPageSummary,
+  validateFacebookPageId,
+} from './metaOAuth.ts';
+import type {
+  DiscoveredMetaPage,
+  MetaDiscoveryMethod,
+  MetaPermissionAndTokenAudit,
+  MetaPlatform,
+  SafeMetaPageSummary,
 } from './metaOAuth.ts';
 
 export interface PlatformGuide {
@@ -120,6 +133,244 @@ export const PLATFORM_GUIDES: Record<PlatformType, PlatformGuide> = {
 
 export type IntegrationConfigRow = IntegrationConfigRecord;
 
+const META_SESSION_PREFIX = 'meta_session:';
+const META_SESSION_TTL_MS = 15 * 60 * 1000;
+
+interface MetaDiscoverySessionPayload {
+  version: 1;
+  kind: 'meta_discovery_session';
+  workspaceId: string;
+  userId: string | null;
+  platform: MetaPlatform;
+  longLivedUserToken: string;
+  userTokenExpiresAt: string;
+  usedLongLivedExchange: boolean;
+  grantedPermissions: string[];
+  declinedPermissions: string[];
+  expiredPermissions: string[];
+  granularPageTargetIds: string[] | null;
+  granularIgTargetIds: string[] | null;
+  reconnectAccountId: string | null;
+  discoverySteps: string[];
+  candidatePages: DiscoveredMetaPage[];
+}
+
+function encodeMetaOAuthStateVerifier(codeVerifier: string, initiatedByUserId?: string | null): string {
+  if (!initiatedByUserId) return codeVerifier;
+  return JSON.stringify({ v: 1, pkce: codeVerifier, userId: initiatedByUserId });
+}
+
+function decodeMetaOAuthStateUserId(rawCodeVerifier: string): string | null {
+  if (!rawCodeVerifier || !rawCodeVerifier.startsWith('{')) return null;
+  try {
+    const parsed = JSON.parse(rawCodeVerifier) as Record<string, unknown>;
+    return typeof parsed.userId === 'string' && parsed.userId.trim() ? parsed.userId.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+async function saveMetaDiscoverySession(
+  payload: MetaDiscoverySessionPayload,
+  existingSessionId?: string | null
+): Promise<string> {
+  const sessionId =
+    existingSessionId && existingSessionId.startsWith(META_SESSION_PREFIX)
+      ? existingSessionId
+      : `${META_SESSION_PREFIX}${crypto.randomBytes(24).toString('hex')}`;
+  const createdAt = nowIso();
+  const expiresAt = new Date(Date.now() + META_SESSION_TTL_MS).toISOString();
+  const encryptedPayload = encryptSecret(JSON.stringify(payload));
+
+  await persistOAuthStateRemote({
+    state: sessionId,
+    workspace_id: payload.workspaceId,
+    platform: payload.platform,
+    code_verifier: encryptedPayload,
+    redirect_uri: 'meta://discovery-session',
+    reconnect_account_id: payload.reconnectAccountId ?? null,
+    expires_at: expiresAt,
+    created_at: createdAt,
+  });
+
+  db.prepare(
+    `INSERT OR REPLACE INTO oauth_states (
+      state, workspace_id, platform, code_verifier, redirect_uri, reconnect_account_id, expires_at, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    sessionId,
+    payload.workspaceId,
+    payload.platform,
+    encryptedPayload,
+    'meta://discovery-session',
+    payload.reconnectAccountId ?? null,
+    expiresAt,
+    createdAt
+  );
+
+  return sessionId;
+}
+
+async function deleteMetaDiscoverySession(sessionId: string): Promise<void> {
+  db.prepare(`DELETE FROM oauth_states WHERE state = ?`).run(sessionId);
+  await deleteOAuthStateRemote(sessionId);
+}
+
+async function loadMetaDiscoverySession(params: {
+  sessionId: string;
+  workspaceId: string;
+  userId: string;
+}): Promise<MetaDiscoverySessionPayload> {
+  const cleanId = params.sessionId.trim();
+  if (!cleanId.startsWith(META_SESSION_PREFIX) || cleanId.length < META_SESSION_PREFIX.length + 16) {
+    throw new MetaOAuthError({
+      message: `${META_MESSAGES.REAUTH_REQUIRED} Sesi otorisasi Meta tidak valid.`,
+      code: 'META_SESSION_INVALID',
+      integrationStatus: 'Reconnection Required',
+      httpStatus: 401,
+    });
+  }
+
+  let row: OAuthStateRow | undefined;
+  const remote = await loadOAuthStateRemote(cleanId);
+  if (remote) {
+    row = {
+      state: remote.state,
+      workspace_id: remote.workspace_id,
+      platform: remote.platform as PlatformType,
+      code_verifier: remote.code_verifier,
+      redirect_uri: remote.redirect_uri,
+      reconnect_account_id: remote.reconnect_account_id,
+      expires_at: remote.expires_at,
+    };
+  } else {
+    row = db
+      .prepare(`SELECT * FROM oauth_states WHERE state = ?`)
+      .get(cleanId) as unknown as OAuthStateRow | undefined;
+  }
+
+  if (!row) {
+    throw new MetaOAuthError({
+      message: `${META_MESSAGES.REAUTH_REQUIRED} Sesi otorisasi Meta sementara tidak ditemukan atau sudah digunakan. Klik "Hubungkan Akun" lagi.`,
+      code: 'META_SESSION_NOT_FOUND',
+      integrationStatus: 'Reconnection Required',
+      httpStatus: 401,
+    });
+  }
+
+  if (row.workspace_id !== params.workspaceId) {
+    throw new MetaOAuthError({
+      message: 'Akses sesi otorisasi Meta ditolak (workspace tidak cocok).',
+      code: 'META_SESSION_WORKSPACE_MISMATCH',
+      integrationStatus: 'Error',
+      httpStatus: 403,
+    });
+  }
+
+  if (new Date(row.expires_at).getTime() < Date.now()) {
+    await deleteMetaDiscoverySession(cleanId);
+    throw new MetaOAuthError({
+      message: `${META_MESSAGES.REAUTH_REQUIRED} Sesi otorisasi Meta sementara telah kedaluwarsa (15 menit). Klik "Hubungkan Akun" lagi.`,
+      code: 'META_SESSION_EXPIRED',
+      integrationStatus: 'Reconnection Required',
+      httpStatus: 401,
+    });
+  }
+
+  let payload: MetaDiscoverySessionPayload;
+  try {
+    const decrypted = decryptSecret(row.code_verifier);
+    payload = JSON.parse(decrypted) as MetaDiscoverySessionPayload;
+  } catch {
+    await deleteMetaDiscoverySession(cleanId);
+    throw new MetaOAuthError({
+      message: `${META_MESSAGES.REAUTH_REQUIRED} Sesi otorisasi Meta tidak dapat didekripsi. Klik "Hubungkan Akun" lagi.`,
+      code: 'META_SESSION_CORRUPT',
+      integrationStatus: 'Reconnection Required',
+      httpStatus: 401,
+    });
+  }
+
+  if (payload.kind !== 'meta_discovery_session' || payload.workspaceId !== params.workspaceId) {
+    throw new MetaOAuthError({
+      message: 'Sesi otorisasi Meta tidak valid untuk workspace ini.',
+      code: 'META_SESSION_INVALID_PAYLOAD',
+      integrationStatus: 'Error',
+      httpStatus: 403,
+    });
+  }
+
+  if (payload.userId && payload.userId !== params.userId) {
+    throw new MetaOAuthError({
+      message: 'Sesi otorisasi Meta hanya dapat digunakan oleh Super Admin yang memulainya.',
+      code: 'META_SESSION_USER_MISMATCH',
+      integrationStatus: 'Error',
+      httpStatus: 403,
+    });
+  }
+
+  return payload;
+}
+
+/**
+ * Reuses a valid, server-stored Meta long-lived User Access Token from an already-connected
+ * Facebook or Instagram account in the SAME workspace so users can discover another Page ID or
+ * connect a linked Instagram Professional account without unnecessary repeated OAuth dialogs
+ * (while strictly re-verifying token validity & required Meta permissions via Graph API!).
+ */
+async function resolveExistingWorkspaceMetaUserToken(params: {
+  workspaceId: string;
+  platform: MetaPlatform;
+}): Promise<{
+  longLivedUserToken: string;
+  userTokenExpiresAt: string;
+  audit: MetaPermissionAndTokenAudit;
+} | null> {
+  const { clientId, clientSecret } = await getAuthoritativeDecryptedIntegrationCredentials(
+    params.workspaceId,
+    params.platform
+  );
+
+  const synced = await syncAuthoritativeOAuthStateFromSupabase(params.workspaceId);
+  const metaAccounts = synced.accounts.filter(
+    (a) => a.platform === 'facebook' || a.platform === 'instagram'
+  );
+
+  for (const acc of metaAccounts) {
+    const bundle = await loadAuthoritativeAccountBundle(acc.id);
+    if (!bundle.credential?.refresh_token_encrypted) continue;
+    try {
+      const candidateUserToken = decryptSecret(bundle.credential.refresh_token_encrypted);
+      if (!candidateUserToken) continue;
+
+      const audit = await inspectMetaUserTokenAndPermissions({
+        platform: params.platform,
+        workspaceId: params.workspaceId,
+        userToken: candidateUserToken,
+        clientId,
+        clientSecret,
+      });
+
+      const meta = safeJsonObject(acc.metadata_json);
+      const userTokenExpiresAt =
+        (typeof meta.userTokenExpiresAt === 'string' && meta.userTokenExpiresAt) ||
+        bundle.credential.refresh_expires_at ||
+        bundle.credential.expires_at ||
+        new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+
+      return {
+        longLivedUserToken: candidateUserToken,
+        userTokenExpiresAt,
+        audit,
+      };
+    } catch {
+      // Try next stored Meta credential if one is expired/revoked
+    }
+  }
+
+  return null;
+}
+
 export function getDecryptedIntegrationCredentials(
   workspaceId: string,
   platform: PlatformType
@@ -159,6 +410,7 @@ export async function createOAuthAuthorizationUrl(params: {
   platform: PlatformType;
   baseUrl: string;
   reconnectAccountId?: string | null;
+  initiatedByUserId?: string | null;
 }): Promise<{ url: string; state: string; redirectUri: string }> {
   const trustedOrigin = normalizeTrustedProductionUrl(params.baseUrl);
   if (!trustedOrigin) {
@@ -175,6 +427,10 @@ export async function createOAuthAuthorizationUrl(params: {
 
   const state = crypto.randomBytes(24).toString('hex');
   const { codeVerifier, codeChallenge } = generatePkcePair();
+  const storedVerifier =
+    params.platform === 'facebook' || params.platform === 'instagram'
+      ? encodeMetaOAuthStateVerifier(codeVerifier, params.initiatedByUserId)
+      : codeVerifier;
   const redirectUri = `${trustedOrigin}/api/oauth/callback/${params.platform}`;
   const createdAt = nowIso();
   const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
@@ -184,7 +440,7 @@ export async function createOAuthAuthorizationUrl(params: {
     state,
     workspace_id: params.workspaceId,
     platform: params.platform,
-    code_verifier: codeVerifier,
+    code_verifier: storedVerifier,
     redirect_uri: redirectUri,
     reconnect_account_id: params.reconnectAccountId ?? null,
     expires_at: expiresAt,
@@ -199,7 +455,7 @@ export async function createOAuthAuthorizationUrl(params: {
     state,
     params.workspaceId,
     params.platform,
-    codeVerifier,
+    storedVerifier,
     redirectUri,
     params.reconnectAccountId ?? null,
     expiresAt,
@@ -236,8 +492,6 @@ export async function createOAuthAuthorizationUrl(params: {
     authUrl = `https://www.tiktok.com/v2/auth/authorize/?${q.toString()}`;
   } else {
     // Facebook Reels & Instagram Reels via Meta Graph API (Facebook Login for Business)
-    // Always pass auth_type=rerequest & return_scopes=true so revoked Business Integration
-    // permissions or Page/Instagram granular asset selections are re-prompted cleanly.
     const configMeta = safeJsonObject(config.config_metadata_json);
     const loginConfigId =
       typeof configMeta.login_config_id === 'string' && configMeta.login_config_id.trim()
@@ -271,13 +525,144 @@ interface OAuthStateRow {
   expires_at: string;
 }
 
+export interface OAuthCallbackResult {
+  ok: boolean;
+  message: string;
+  accountCount?: number;
+  requiresPageSelection?: boolean;
+  requiresManualPageId?: boolean;
+  metaSessionId?: string;
+  candidatePages?: SafeMetaPageSummary[];
+  discoverySteps?: string[];
+  discoveryMethod?: MetaDiscoveryMethod;
+}
+
+async function persistDiscoveredFacebookPage(params: {
+  workspaceId: string;
+  page: DiscoveredMetaPage;
+  longLivedUserToken: string;
+  userTokenExpiresAt: string;
+  usedLongLivedExchange: boolean;
+  grantedPermissions: string[];
+  declinedPermissions: string[];
+  reconnectAccountId?: string | null;
+}): Promise<void> {
+  if (!params.page.accessToken) {
+    throw new MetaOAuthError({
+      message: `${META_MESSAGES.PAGE_TOKEN_MISSING} Pastikan akun Facebook Anda memiliki peran Admin / Full Control pada Page ${params.page.name}.`,
+      code: 'FACEBOOK_PAGE_TOKEN_MISSING',
+      integrationStatus: 'Insufficient Permissions',
+      accountStatus: 'Insufficient Permissions',
+      httpStatus: 403,
+    });
+  }
+
+  const scopeStr =
+    params.grantedPermissions.length > 0
+      ? params.grantedPermissions.join(',')
+      : META_FACEBOOK_SCOPES.join(',');
+
+  await persistConnectedAccountAuthoritative({
+    workspaceId: params.workspaceId,
+    platform: 'facebook',
+    platformAccountId: params.page.id,
+    username: params.page.name,
+    displayName: params.page.name,
+    profilePictureUrl: params.page.profilePictureUrl,
+    accessToken: params.page.accessToken,
+    refreshToken: params.longLivedUserToken,
+    scope: scopeStr,
+    expiresAt: params.userTokenExpiresAt,
+    refreshExpiresAt: params.userTokenExpiresAt,
+    metadata: {
+      pageId: params.page.id,
+      pageName: params.page.name,
+      pageTasks: params.page.tasks,
+      discoveryMethod: params.page.discoveryMethod,
+      linkedInstagramId: params.page.instagramAccount?.id || null,
+      linkedInstagramUsername: params.page.instagramAccount?.username || null,
+      tokenKind: 'page_access_token',
+      authFlow: 'meta_graph_business',
+      usedLongLivedExchange: params.usedLongLivedExchange,
+      userTokenExpiresAt: params.userTokenExpiresAt,
+      grantedPermissions: params.grantedPermissions,
+      declinedPermissions: params.declinedPermissions,
+    },
+    reconnectAccountId: params.reconnectAccountId ?? null,
+  });
+}
+
+async function persistDiscoveredInstagramAccount(params: {
+  workspaceId: string;
+  page: DiscoveredMetaPage;
+  longLivedUserToken: string;
+  userTokenExpiresAt: string;
+  usedLongLivedExchange: boolean;
+  grantedPermissions: string[];
+  declinedPermissions: string[];
+  reconnectAccountId?: string | null;
+}): Promise<void> {
+  const ig = params.page.instagramAccount;
+  if (!ig?.id) {
+    throw new MetaOAuthError({
+      message: `${META_MESSAGES.INSTAGRAM_NOT_LINKED} Halaman ${params.page.name} belum terhubung ke akun Instagram Profesional.`,
+      code: 'META_NO_LINKED_INSTAGRAM_PROFESSIONAL',
+      integrationStatus: 'Insufficient Permissions',
+      accountStatus: 'Insufficient Permissions',
+      httpStatus: 400,
+    });
+  }
+  if (!params.page.accessToken) {
+    throw new MetaOAuthError({
+      message: `${META_MESSAGES.PAGE_TOKEN_MISSING} Facebook Page tertaut (${params.page.name}) tidak mengembalikan Page Access Token.`,
+      code: 'INSTAGRAM_PAGE_TOKEN_MISSING',
+      integrationStatus: 'Insufficient Permissions',
+      accountStatus: 'Insufficient Permissions',
+      httpStatus: 403,
+    });
+  }
+
+  const scopeStr =
+    params.grantedPermissions.length > 0
+      ? params.grantedPermissions.join(',')
+      : META_INSTAGRAM_SCOPES.join(',');
+
+  await persistConnectedAccountAuthoritative({
+    workspaceId: params.workspaceId,
+    platform: 'instagram',
+    platformAccountId: ig.id,
+    username: ig.username || ig.id,
+    displayName: ig.name || ig.username || 'Instagram Professional',
+    profilePictureUrl: ig.profilePictureUrl,
+    accessToken: params.page.accessToken,
+    refreshToken: params.longLivedUserToken,
+    scope: scopeStr,
+    expiresAt: params.userTokenExpiresAt,
+    refreshExpiresAt: params.userTokenExpiresAt,
+    metadata: {
+      igUserId: ig.id,
+      linkedPageId: params.page.id,
+      linkedPageName: params.page.name,
+      discoverySource: ig.source,
+      discoveryMethod: params.page.discoveryMethod,
+      tokenKind: 'page_access_token',
+      authFlow: 'meta_instagram_graph',
+      usedLongLivedExchange: params.usedLongLivedExchange,
+      userTokenExpiresAt: params.userTokenExpiresAt,
+      grantedPermissions: params.grantedPermissions,
+      declinedPermissions: params.declinedPermissions,
+    },
+    reconnectAccountId: params.reconnectAccountId ?? null,
+  });
+}
+
 export async function exchangeOAuthCallback(params: {
   platform: PlatformType;
   code?: string;
   state?: string;
   error?: string;
   errorDescription?: string;
-}): Promise<{ ok: boolean; message: string; accountCount?: number }> {
+}): Promise<OAuthCallbackResult> {
   if (params.error) {
     if (params.platform === 'facebook' || params.platform === 'instagram') {
       logMetaDiagnostic('warn', 'Meta OAuth callback returned provider error', {
@@ -302,6 +687,11 @@ export async function exchangeOAuthCallback(params: {
   }
   if (!params.code || !params.state) {
     return { ok: false, message: 'Parameter code atau state OAuth tidak lengkap.' };
+  }
+
+  // Reject discovery session tokens passed to OAuth callback
+  if (params.state.startsWith(META_SESSION_PREFIX)) {
+    return { ok: false, message: 'State OAuth tidak valid.' };
   }
 
   // Consume single-use OAuth state authoritatively from Supabase first (with local SQLite fallback)
@@ -487,8 +877,10 @@ export async function exchangeOAuthCallback(params: {
       });
       connectedAccounts = 1;
     } else {
-      // Facebook Reels & Instagram Reels via Meta Graph API (Facebook Login for Business)
+      // Facebook Reels & Instagram Reels via Meta Graph API (Multi-Tier Page Discovery)
       const metaPlatform = params.platform;
+      const initiatedByUserId = decodeMetaOAuthStateUserId(stateRow.code_verifier);
+
       const { longLivedUserToken, userTokenExpiresAt, usedLongLivedExchange } =
         await exchangeMetaAuthorizationCode({
           platform: metaPlatform,
@@ -500,7 +892,6 @@ export async function exchangeOAuthCallback(params: {
         });
 
       // Step 1: Audit token validity (/debug_token) and granted/declined/expired permissions (/me/permissions)
-      // BEFORE attempting /me/accounts so missing permissions or revoked assets are reported accurately.
       const audit = await inspectMetaUserTokenAndPermissions({
         platform: metaPlatform,
         workspaceId: stateRow.workspace_id,
@@ -514,31 +905,67 @@ export async function exchangeOAuthCallback(params: {
         audit,
       });
 
-      // Step 2: Paginated Facebook Page discovery (/me/accounts?limit=100 + paging.next + granular fallback).
-      // Only request instagram_business_account / connected_instagram_account on Instagram OAuth
-      // (or when instagram_basic is explicitly granted) so Facebook OAuth never fails on IG fields.
+      // Step 2: Primary `/me/accounts` + Automatic Granular Scope Fallback
       const includeInstagramFields =
         metaPlatform === 'instagram' || audit.granted.includes('instagram_basic');
-      const { pages } = await discoverMetaManagedPages({
+      const discovery = await discoverMetaManagedPages({
         platform: metaPlatform,
         workspaceId: stateRow.workspace_id,
         userToken: longLivedUserToken,
         includeInstagramFields,
         granularPageTargetIds: audit.granularPageTargetIds,
+        validateDirectPageTokens: true,
       });
 
-      if (!pages.length) {
-        throw buildEmptyMetaPagesError({
-          platform: metaPlatform,
-          audit,
+      const baseSessionPayload: Omit<MetaDiscoverySessionPayload, 'candidatePages'> = {
+        version: 1,
+        kind: 'meta_discovery_session',
+        workspaceId: stateRow.workspace_id,
+        userId: initiatedByUserId,
+        platform: metaPlatform,
+        longLivedUserToken,
+        userTokenExpiresAt,
+        usedLongLivedExchange,
+        grantedPermissions: audit.granted,
+        declinedPermissions: audit.declined,
+        expiredPermissions: audit.expired,
+        granularPageTargetIds: audit.granularPageTargetIds,
+        granularIgTargetIds: audit.granularIgTargetIds,
+        reconnectAccountId: stateRow.reconnect_account_id,
+        discoverySteps: discovery.discoverySteps,
+      };
+
+      // Tier 3 Fallback: If BOTH /me/accounts AND granular_scopes returned 0 Pages, do NOT dead-end!
+      // Store an encrypted server-bound temporary session so the user can enter a Facebook Page ID safely.
+      if (discovery.pages.length === 0) {
+        const metaSessionId = await saveMetaDiscoverySession({
+          ...baseSessionPayload,
+          candidatePages: [],
         });
+
+        logMetaDiagnostic('info', 'Created temporary Meta discovery session for manual Page ID fallback', {
+          stage: 'manual_page_fallback_session',
+          platform: metaPlatform,
+          workspaceId: stateRow.workspace_id,
+          discoveryMethod: 'none',
+        });
+
+        return {
+          ok: false,
+          requiresManualPageId: true,
+          metaSessionId,
+          candidatePages: [],
+          discoverySteps: discovery.discoverySteps,
+          discoveryMethod: 'none',
+          message: `${META_MESSAGES.AUTO_DISCOVERY_EMPTY} Otorisasi Meta berhasil diverifikasi. Masukkan ID Halaman Facebook melalui "Hubungkan dengan ID Halaman" untuk melanjutkan.`,
+        };
       }
 
       if (metaPlatform === 'facebook') {
-        const publishablePages = pages.filter((p) => Boolean(p.accessToken));
+        const publishablePages = discovery.pages.filter((p) => Boolean(p.accessToken));
         if (!publishablePages.length) {
           throw new MetaOAuthError({
-            message: `Ditemukan ${pages.length} Facebook Page, tetapi Meta tidak mengembalikan Page Access Token. Pastikan akun Facebook Anda memiliki peran Admin / Full Control (CREATE_CONTENT / MANAGE) pada Page tersebut serta menyetujui izin pages_manage_posts dan pages_read_engagement.`,
+            message: `${META_MESSAGES.PAGE_TOKEN_MISSING} Ditemukan ${discovery.pages.length} Facebook Page, tetapi Meta tidak mengembalikan Page Access Token. Pastikan akun Facebook Anda memiliki peran Admin / Full Control (CREATE_CONTENT / MANAGE) serta menyetujui izin pages_manage_posts dan pages_read_engagement.`,
             code: 'FACEBOOK_PAGE_TOKEN_MISSING',
             integrationStatus: 'Insufficient Permissions',
             accountStatus: 'Insufficient Permissions',
@@ -546,53 +973,114 @@ export async function exchangeOAuthCallback(params: {
           });
         }
 
-        const scopeStr =
-          audit.granted.length > 0
-            ? audit.granted.join(',')
-            : META_FACEBOOK_SCOPES.join(',');
-
-        for (const page of publishablePages) {
-          await persistConnectedAccountAuthoritative({
+        // If reconnecting a specific account, auto-match & reconnect it directly
+        if (stateRow.reconnect_account_id) {
+          const existingAcc = db
+            .prepare(`SELECT platform_account_id FROM social_accounts WHERE id = ? AND workspace_id = ?`)
+            .get(stateRow.reconnect_account_id, stateRow.workspace_id) as
+            | { platform_account_id: string }
+            | undefined;
+          const targetPage =
+            (existingAcc && publishablePages.find((p) => p.id === existingAcc.platform_account_id)) ||
+            publishablePages[0];
+          await persistDiscoveredFacebookPage({
             workspaceId: stateRow.workspace_id,
-            platform: 'facebook',
-            platformAccountId: page.id,
-            username: page.name,
-            displayName: page.name,
-            profilePictureUrl: page.profilePictureUrl,
-            // Store genuine Page Access Token in access_token_encrypted AND encrypted long-lived User token in refresh_token_encrypted
-            accessToken: page.accessToken!,
-            refreshToken: longLivedUserToken,
-            scope: scopeStr,
-            expiresAt: userTokenExpiresAt,
-            refreshExpiresAt: userTokenExpiresAt,
-            metadata: {
-              pageId: page.id,
-              pageName: page.name,
-              pageTasks: page.tasks,
-              tokenKind: 'page_access_token',
-              authFlow: 'meta_graph_business',
-              usedLongLivedExchange,
-              userTokenExpiresAt,
-              grantedPermissions: audit.granted,
-              declinedPermissions: audit.declined,
-            },
+            page: targetPage,
+            longLivedUserToken,
+            userTokenExpiresAt,
+            usedLongLivedExchange,
+            grantedPermissions: audit.granted,
+            declinedPermissions: audit.declined,
             reconnectAccountId: stateRow.reconnect_account_id,
           });
-          connectedAccounts++;
+          connectedAccounts = 1;
+        } else if (publishablePages.length === 1) {
+          await persistDiscoveredFacebookPage({
+            workspaceId: stateRow.workspace_id,
+            page: publishablePages[0],
+            longLivedUserToken,
+            userTokenExpiresAt,
+            usedLongLivedExchange,
+            grantedPermissions: audit.granted,
+            declinedPermissions: audit.declined,
+          });
+          connectedAccounts = 1;
+        } else {
+          // Multiple eligible Pages discovered -> let user select which Page(s) to connect
+          const metaSessionId = await saveMetaDiscoverySession({
+            ...baseSessionPayload,
+            candidatePages: publishablePages,
+          });
+          return {
+            ok: true,
+            requiresPageSelection: true,
+            metaSessionId,
+            candidatePages: publishablePages.map(toSafeMetaPageSummary),
+            discoverySteps: discovery.discoverySteps,
+            discoveryMethod: discovery.discoveryMethod,
+            message: `${
+              discovery.discoveryMethod === 'granular_direct_lookup'
+                ? `${META_MESSAGES.FOUND_VIA_PERMISSIONS} `
+                : ''
+            }Ditemukan ${publishablePages.length} Facebook Page. Pilih Halaman yang ingin dihubungkan lalu klik "Hubungkan Akun".`,
+          };
         }
-      } else {
-        // Instagram Reels: discover linked Instagram Professional (Business/Creator) accounts
-        // across authorized Pages (inline + connected_instagram_account + direct Page-token fallback)
-        const linkedAccounts = await discoverLinkedInstagramAccounts({
-          workspaceId: stateRow.workspace_id,
-          pages,
-          audit,
+
+        await recomputeIntegrationSummaryStatus(stateRow.workspace_id, 'facebook', {
+          lastTestedAt: ts,
+          lastError: null,
+          overrideStatus: 'Connected',
         });
+
+        const methodPrefix =
+          discovery.discoveryMethod === 'granular_direct_lookup'
+            ? `${META_MESSAGES.FOUND_VIA_PERMISSIONS} `
+            : '';
+
+        return {
+          ok: true,
+          message: `${methodPrefix}${connectedAccounts} akun Facebook Reels berhasil dihubungkan dan disimpan ke Supabase.`,
+          accountCount: connectedAccounts,
+          discoverySteps: discovery.discoverySteps,
+          discoveryMethod: discovery.discoveryMethod,
+        };
+      } else {
+        // Instagram Reels: discover linked Instagram Professional accounts across discovered Pages
+        let linkedAccounts;
+        try {
+          linkedAccounts = await discoverLinkedInstagramAccounts({
+            workspaceId: stateRow.workspace_id,
+            pages: discovery.pages,
+            audit,
+          });
+        } catch (err) {
+          if (
+            err instanceof MetaOAuthError &&
+            (err.code === 'META_NO_LINKED_INSTAGRAM_PROFESSIONAL' ||
+              err.code === 'META_NO_INSTAGRAM_SELECTED_IN_DIALOG')
+          ) {
+            // Preserve valid OAuth session so user can inspect another Page ID via "Hubungkan dengan ID Halaman"
+            const metaSessionId = await saveMetaDiscoverySession({
+              ...baseSessionPayload,
+              candidatePages: discovery.pages,
+            });
+            return {
+              ok: false,
+              requiresManualPageId: true,
+              metaSessionId,
+              candidatePages: discovery.pages.map(toSafeMetaPageSummary),
+              discoverySteps: discovery.discoverySteps,
+              discoveryMethod: discovery.discoveryMethod,
+              message: err.message,
+            };
+          }
+          throw err;
+        }
 
         const publishableIg = linkedAccounts.filter((item) => Boolean(item.page.accessToken));
         if (!publishableIg.length) {
           throw new MetaOAuthError({
-            message: `Ditemukan ${linkedAccounts.length} akun Instagram Profesional, tetapi Facebook Page tertaut tidak mengembalikan Page Access Token. Pastikan Anda memiliki akses Admin / Full Control pada Facebook Page tertaut dan hubungkan ulang.`,
+            message: `${META_MESSAGES.PAGE_TOKEN_MISSING} Ditemukan ${linkedAccounts.length} akun Instagram Profesional, tetapi Facebook Page tertaut tidak mengembalikan Page Access Token.`,
             code: 'INSTAGRAM_PAGE_TOKEN_MISSING',
             integrationStatus: 'Insufficient Permissions',
             accountStatus: 'Insufficient Permissions',
@@ -600,40 +1088,81 @@ export async function exchangeOAuthCallback(params: {
           });
         }
 
-        const scopeStr =
-          audit.granted.length > 0
-            ? audit.granted.join(',')
-            : META_INSTAGRAM_SCOPES.join(',');
+        const candidateIgPages: DiscoveredMetaPage[] = publishableIg.map(({ page, instagram }) => ({
+          ...page,
+          instagramAccount: instagram,
+        }));
 
-        for (const { page, instagram } of publishableIg) {
-          await persistConnectedAccountAuthoritative({
+        if (stateRow.reconnect_account_id) {
+          const existingAcc = db
+            .prepare(`SELECT platform_account_id FROM social_accounts WHERE id = ? AND workspace_id = ?`)
+            .get(stateRow.reconnect_account_id, stateRow.workspace_id) as
+            | { platform_account_id: string }
+            | undefined;
+          const target =
+            (existingAcc &&
+              candidateIgPages.find((p) => p.instagramAccount?.id === existingAcc.platform_account_id)) ||
+            candidateIgPages[0];
+          await persistDiscoveredInstagramAccount({
             workspaceId: stateRow.workspace_id,
-            platform: 'instagram',
-            platformAccountId: instagram.id,
-            username: instagram.username || instagram.id,
-            displayName: instagram.name || instagram.username || 'Instagram Professional',
-            profilePictureUrl: instagram.profilePictureUrl,
-            accessToken: page.accessToken!,
-            refreshToken: longLivedUserToken,
-            scope: scopeStr,
-            expiresAt: userTokenExpiresAt,
-            refreshExpiresAt: userTokenExpiresAt,
-            metadata: {
-              igUserId: instagram.id,
-              linkedPageId: page.id,
-              linkedPageName: page.name,
-              discoverySource: instagram.source,
-              tokenKind: 'page_access_token',
-              authFlow: 'meta_instagram_graph',
-              usedLongLivedExchange,
-              userTokenExpiresAt,
-              grantedPermissions: audit.granted,
-              declinedPermissions: audit.declined,
-            },
+            page: target,
+            longLivedUserToken,
+            userTokenExpiresAt,
+            usedLongLivedExchange,
+            grantedPermissions: audit.granted,
+            declinedPermissions: audit.declined,
             reconnectAccountId: stateRow.reconnect_account_id,
           });
-          connectedAccounts++;
+          connectedAccounts = 1;
+        } else if (candidateIgPages.length === 1) {
+          await persistDiscoveredInstagramAccount({
+            workspaceId: stateRow.workspace_id,
+            page: candidateIgPages[0],
+            longLivedUserToken,
+            userTokenExpiresAt,
+            usedLongLivedExchange,
+            grantedPermissions: audit.granted,
+            declinedPermissions: audit.declined,
+          });
+          connectedAccounts = 1;
+        } else {
+          const metaSessionId = await saveMetaDiscoverySession({
+            ...baseSessionPayload,
+            candidatePages: candidateIgPages,
+          });
+          return {
+            ok: true,
+            requiresPageSelection: true,
+            metaSessionId,
+            candidatePages: candidateIgPages.map(toSafeMetaPageSummary),
+            discoverySteps: discovery.discoverySteps,
+            discoveryMethod: discovery.discoveryMethod,
+            message: `${
+              discovery.discoveryMethod === 'granular_direct_lookup'
+                ? `${META_MESSAGES.FOUND_VIA_PERMISSIONS} `
+                : ''
+            }Ditemukan ${candidateIgPages.length} akun Instagram Profesional tertaut. Pilih akun yang ingin dihubungkan lalu klik "Hubungkan Akun".`,
+          };
         }
+
+        await recomputeIntegrationSummaryStatus(stateRow.workspace_id, 'instagram', {
+          lastTestedAt: ts,
+          lastError: null,
+          overrideStatus: 'Connected',
+        });
+
+        const methodPrefix =
+          discovery.discoveryMethod === 'granular_direct_lookup'
+            ? `${META_MESSAGES.FOUND_VIA_PERMISSIONS} `
+            : '';
+
+        return {
+          ok: true,
+          message: `${methodPrefix}${connectedAccounts} akun Instagram Reels berhasil dihubungkan dan disimpan ke Supabase.`,
+          accountCount: connectedAccounts,
+          discoverySteps: discovery.discoverySteps,
+          discoveryMethod: discovery.discoveryMethod,
+        };
       }
     }
 
@@ -657,6 +1186,346 @@ export async function exchangeOAuthCallback(params: {
     }).catch(() => undefined);
     return { ok: false, message };
   }
+}
+
+export interface MetaInspectPageResult {
+  ok: true;
+  metaSessionId: string;
+  page: SafeMetaPageSummary;
+  canConnectFacebook: boolean;
+  canConnectInstagram: boolean;
+  instagramLinked: boolean;
+  missingFacebookPermissions: string[];
+  missingInstagramPermissions: string[];
+  message: string;
+}
+
+/**
+ * Inspects a manually entered Facebook Page ID strictly on the server using either:
+ *  1) An active short-lived server-bound `metaSessionId` from the user's OAuth authorization, OR
+ *  2) A verified, still-valid Meta long-lived User token stored for this workspace (reusing
+ *     existing Meta OAuth authorization without unnecessary re-prompts when permissions match).
+ * Never accepts or exposes any access tokens to/from the browser.
+ */
+export async function inspectMetaPageById(params: {
+  workspaceId: string;
+  userId: string;
+  platform: MetaPlatform;
+  pageId: string;
+  metaSessionId?: string | null;
+  detectInstagram?: boolean;
+}): Promise<MetaInspectPageResult> {
+  const safePageId = validateFacebookPageId(params.pageId);
+
+  let sessionPayload: MetaDiscoverySessionPayload;
+  let activeSessionId: string | null = null;
+
+  if (params.metaSessionId && params.metaSessionId.trim()) {
+    sessionPayload = await loadMetaDiscoverySession({
+      sessionId: params.metaSessionId,
+      workspaceId: params.workspaceId,
+      userId: params.userId,
+    });
+    activeSessionId = params.metaSessionId.trim();
+  } else {
+    const existing = await resolveExistingWorkspaceMetaUserToken({
+      workspaceId: params.workspaceId,
+      platform: params.platform,
+    });
+    if (!existing) {
+      throw new MetaOAuthError({
+        message: `${META_MESSAGES.REAUTH_REQUIRED} Belum ada sesi otorisasi Meta aktif. Klik "Hubungkan Akun" terlebih dahulu untuk mengotorisasi Meta, lalu gunakan "Hubungkan dengan ID Halaman" jika deteksi otomatis tidak menemukan Halaman.`,
+        code: 'META_AUTH_SESSION_REQUIRED',
+        integrationStatus: 'Reconnection Required',
+        httpStatus: 401,
+      });
+    }
+    sessionPayload = {
+      version: 1,
+      kind: 'meta_discovery_session',
+      workspaceId: params.workspaceId,
+      userId: params.userId,
+      platform: params.platform,
+      longLivedUserToken: existing.longLivedUserToken,
+      userTokenExpiresAt: existing.userTokenExpiresAt,
+      usedLongLivedExchange: true,
+      grantedPermissions: existing.audit.granted,
+      declinedPermissions: existing.audit.declined,
+      expiredPermissions: existing.audit.expired,
+      granularPageTargetIds: existing.audit.granularPageTargetIds,
+      granularIgTargetIds: existing.audit.granularIgTargetIds,
+      reconnectAccountId: null,
+      discoverySteps: [],
+      candidatePages: [],
+    };
+  }
+
+  const missingFacebookPermissions = META_FACEBOOK_SCOPES.filter(
+    (s) => !sessionPayload.grantedPermissions.includes(s)
+  );
+  const missingInstagramPermissions = META_INSTAGRAM_SCOPES.filter(
+    (s) => !sessionPayload.grantedPermissions.includes(s)
+  );
+
+  // Enforce required permissions for the target platform before querying
+  if (params.platform === 'facebook' && missingFacebookPermissions.length > 0) {
+    throw new MetaOAuthError({
+      message: `${META_MESSAGES.PUBLISH_PERMISSION_MISSING} Izin Facebook belum lengkap (${missingFacebookPermissions.join(', ')}). ${META_MESSAGES.REAUTH_REQUIRED}`,
+      code: 'META_INSUFFICIENT_PERMISSIONS',
+      integrationStatus: 'Insufficient Permissions',
+      accountStatus: 'Insufficient Permissions',
+      httpStatus: 403,
+    });
+  }
+  if (params.platform === 'instagram' && missingInstagramPermissions.length > 0) {
+    throw new MetaOAuthError({
+      message: `${META_MESSAGES.PUBLISH_PERMISSION_MISSING} Izin Instagram belum lengkap (${missingInstagramPermissions.join(', ')}). ${META_MESSAGES.REAUTH_REQUIRED}`,
+      code: 'META_INSUFFICIENT_PERMISSIONS',
+      integrationStatus: 'Insufficient Permissions',
+      accountStatus: 'Insufficient Permissions',
+      httpStatus: 403,
+    });
+  }
+
+  const includeInstagramFields =
+    params.platform === 'instagram' ||
+    Boolean(params.detectInstagram) ||
+    sessionPayload.grantedPermissions.includes('instagram_basic');
+
+  const discoveredPage = await discoverSingleMetaPageDirect({
+    pageId: safePageId,
+    userToken: sessionPayload.longLivedUserToken,
+    platform: params.platform,
+    workspaceId: params.workspaceId,
+    includeInstagramFields,
+    discoveryMethod: 'manual_page_id',
+    requirePageAccessToken: true,
+    validatePageToken: true,
+  });
+
+  // Upsert the validated page into the server-bound temporary session so connect uses verified data
+  const updatedCandidates = [
+    ...sessionPayload.candidatePages.filter((p) => p.id !== discoveredPage.id),
+    discoveredPage,
+  ];
+  const persistedSessionId = await saveMetaDiscoverySession(
+    {
+      ...sessionPayload,
+      candidatePages: updatedCandidates,
+    },
+    activeSessionId
+  );
+
+  const canConnectFacebook =
+    Boolean(discoveredPage.accessToken) && missingFacebookPermissions.length === 0;
+  const canConnectInstagram =
+    Boolean(discoveredPage.accessToken && discoveredPage.instagramAccount?.id) &&
+    missingInstagramPermissions.length === 0;
+
+  let message = `Halaman Facebook "${discoveredPage.name}" (ID: ${discoveredPage.id}) berhasil diverifikasi beserta Page Access Token.`;
+  if (params.platform === 'instagram' || params.detectInstagram) {
+    if (discoveredPage.instagramAccount) {
+      const igHandle = discoveredPage.instagramAccount.username
+        ? `@${discoveredPage.instagramAccount.username}`
+        : discoveredPage.instagramAccount.id;
+      message =
+        missingInstagramPermissions.length > 0
+          ? `Instagram Profesional ${igHandle} terdeteksi pada Halaman "${discoveredPage.name}", tetapi ${META_MESSAGES.PUBLISH_PERMISSION_MISSING} (${missingInstagramPermissions.join(', ')}). ${META_MESSAGES.REAUTH_REQUIRED}`
+          : `Halaman "${discoveredPage.name}" dan akun Instagram Profesional ${igHandle} berhasil diverifikasi dan siap dihubungkan.`;
+    } else {
+      message = `${META_MESSAGES.INSTAGRAM_NOT_LINKED} Halaman "${discoveredPage.name}" berhasil diverifikasi, tetapi belum tertaut ke akun Instagram Profesional (Business/Creator).`;
+    }
+  }
+
+  return {
+    ok: true,
+    metaSessionId: persistedSessionId,
+    page: toSafeMetaPageSummary(discoveredPage),
+    canConnectFacebook,
+    canConnectInstagram,
+    instagramLinked: Boolean(discoveredPage.instagramAccount?.id),
+    missingFacebookPermissions: [...missingFacebookPermissions],
+    missingInstagramPermissions: [...missingInstagramPermissions],
+    message,
+  };
+}
+
+export interface MetaConnectPagesResult {
+  ok: true;
+  facebookConnectedCount: number;
+  instagramConnectedCount: number;
+  connectedAccounts: Array<{
+    platform: MetaPlatform;
+    platformAccountId: string;
+    displayName: string;
+  }>;
+  message: string;
+}
+
+/**
+ * Persists selected Facebook Page(s) and/or linked Instagram Professional account(s) from
+ * a verified server-bound temporary Meta discovery session into authoritative Supabase tables.
+ * Enforces permission checks, Page Access Token validation, workspace isolation, and duplicate prevention.
+ */
+export async function connectMetaPagesFromSession(params: {
+  workspaceId: string;
+  userId: string;
+  platform: MetaPlatform;
+  metaSessionId: string;
+  pageIds: string[];
+  connectFacebook?: boolean;
+  connectInstagram?: boolean;
+}): Promise<MetaConnectPagesResult> {
+  const sessionPayload = await loadMetaDiscoverySession({
+    sessionId: params.metaSessionId,
+    workspaceId: params.workspaceId,
+    userId: params.userId,
+  });
+
+  const normalizedIds = Array.from(
+    new Set((Array.isArray(params.pageIds) ? params.pageIds : []).map((id) => validateFacebookPageId(id)))
+  );
+  if (normalizedIds.length === 0) {
+    throw new MetaOAuthError({
+      message: `${META_MESSAGES.INVALID_PAGE_ID} Pilih minimal satu Halaman Facebook untuk dihubungkan.`,
+      code: 'META_NO_PAGES_SELECTED',
+      integrationStatus: 'Error',
+      httpStatus: 400,
+    });
+  }
+
+  const doFacebook =
+    params.connectFacebook !== undefined ? Boolean(params.connectFacebook) : params.platform === 'facebook';
+  const doInstagram =
+    params.connectInstagram !== undefined ? Boolean(params.connectInstagram) : params.platform === 'instagram';
+
+  if (!doFacebook && !doInstagram) {
+    throw new MetaOAuthError({
+      message: 'Pilih minimal satu target akun (Facebook Page atau Instagram Profesional) untuk dihubungkan.',
+      code: 'META_NO_TARGET_PLATFORM',
+      integrationStatus: 'Error',
+      httpStatus: 400,
+    });
+  }
+
+  const auditFromSession: MetaPermissionAndTokenAudit = {
+    tokenChecked: true,
+    tokenValid: true,
+    tokenType: 'USER',
+    tokenAppId: null,
+    tokenUserId: null,
+    tokenExpiresAtIso: sessionPayload.userTokenExpiresAt,
+    granted: sessionPayload.grantedPermissions,
+    declined: sessionPayload.declinedPermissions,
+    expired: sessionPayload.expiredPermissions,
+    missingRequired: [],
+    granularScopes: [],
+    granularPageTargetIds: sessionPayload.granularPageTargetIds,
+    granularIgTargetIds: sessionPayload.granularIgTargetIds,
+  };
+
+  if (doFacebook) {
+    assertMetaRequiredPermissions({ platform: 'facebook', audit: auditFromSession });
+  }
+  if (doInstagram) {
+    assertMetaRequiredPermissions({ platform: 'instagram', audit: auditFromSession });
+  }
+
+  const candidateMap = new Map(sessionPayload.candidatePages.map((p) => [p.id, p]));
+  const connectedAccounts: MetaConnectPagesResult['connectedAccounts'] = [];
+  let facebookConnectedCount = 0;
+  let instagramConnectedCount = 0;
+
+  for (const pageId of normalizedIds) {
+    let page = candidateMap.get(pageId);
+    // If not already inspected in this session (or missing token/IG data when requested), verify directly on Graph API
+    if (!page || !page.accessToken || (doInstagram && !page.instagramAccount)) {
+      page = await discoverSingleMetaPageDirect({
+        pageId,
+        userToken: sessionPayload.longLivedUserToken,
+        platform: doInstagram ? 'instagram' : 'facebook',
+        workspaceId: params.workspaceId,
+        includeInstagramFields: doInstagram || sessionPayload.grantedPermissions.includes('instagram_basic'),
+        discoveryMethod: page?.discoveryMethod === 'granular_direct_lookup' ? 'granular_direct_lookup' : 'manual_page_id',
+        requirePageAccessToken: true,
+        validatePageToken: true,
+      });
+    }
+
+    if (doFacebook) {
+      await persistDiscoveredFacebookPage({
+        workspaceId: params.workspaceId,
+        page,
+        longLivedUserToken: sessionPayload.longLivedUserToken,
+        userTokenExpiresAt: sessionPayload.userTokenExpiresAt,
+        usedLongLivedExchange: sessionPayload.usedLongLivedExchange,
+        grantedPermissions: sessionPayload.grantedPermissions,
+        declinedPermissions: sessionPayload.declinedPermissions,
+        reconnectAccountId:
+          sessionPayload.platform === 'facebook' ? sessionPayload.reconnectAccountId : null,
+      });
+      facebookConnectedCount += 1;
+      connectedAccounts.push({
+        platform: 'facebook',
+        platformAccountId: page.id,
+        displayName: page.name,
+      });
+    }
+
+    if (doInstagram) {
+      await persistDiscoveredInstagramAccount({
+        workspaceId: params.workspaceId,
+        page,
+        longLivedUserToken: sessionPayload.longLivedUserToken,
+        userTokenExpiresAt: sessionPayload.userTokenExpiresAt,
+        usedLongLivedExchange: sessionPayload.usedLongLivedExchange,
+        grantedPermissions: sessionPayload.grantedPermissions,
+        declinedPermissions: sessionPayload.declinedPermissions,
+        reconnectAccountId:
+          sessionPayload.platform === 'instagram' ? sessionPayload.reconnectAccountId : null,
+      });
+      instagramConnectedCount += 1;
+      connectedAccounts.push({
+        platform: 'instagram',
+        platformAccountId: page.instagramAccount!.id,
+        displayName:
+          page.instagramAccount!.username ||
+          page.instagramAccount!.name ||
+          'Instagram Professional',
+      });
+    }
+  }
+
+  const ts = nowIso();
+  if (facebookConnectedCount > 0) {
+    await recomputeIntegrationSummaryStatus(params.workspaceId, 'facebook', {
+      lastTestedAt: ts,
+      lastError: null,
+      overrideStatus: 'Connected',
+    });
+  }
+  if (instagramConnectedCount > 0) {
+    await recomputeIntegrationSummaryStatus(params.workspaceId, 'instagram', {
+      lastTestedAt: ts,
+      lastError: null,
+      overrideStatus: 'Connected',
+    });
+  }
+
+  // Delete single-use temporary session once target connection is completed
+  await deleteMetaDiscoverySession(params.metaSessionId);
+
+  const parts: string[] = [];
+  if (facebookConnectedCount > 0) parts.push(`${facebookConnectedCount} akun Facebook Reels`);
+  if (instagramConnectedCount > 0) parts.push(`${instagramConnectedCount} akun Instagram Reels`);
+
+  return {
+    ok: true,
+    facebookConnectedCount,
+    instagramConnectedCount,
+    connectedAccounts,
+    message: `${parts.join(' dan ')} berhasil dihubungkan dan disimpan ke Supabase.`,
+  };
 }
 
 export async function testIntegrationConnection(

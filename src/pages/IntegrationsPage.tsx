@@ -186,6 +186,43 @@ export function IntegrationsPage({
   const [testingTelegram, setTestingTelegram] = useState(false);
   const [sendingTgTestMsg, setSendingTgTestMsg] = useState(false);
 
+  // Meta Page discovery fallback (multi-page selection & manual Facebook Page ID lookup)
+  type MetaCandidatePage = {
+    id: string;
+    name: string;
+    profilePictureUrl: string | null;
+    hasPageToken: boolean;
+    tasks: string[];
+    discoveryMethod: string;
+    instagramAccount: {
+      id: string;
+      username: string | null;
+      name: string | null;
+      profilePictureUrl: string | null;
+    } | null;
+  };
+  type MetaInspectedPageState = {
+    metaSessionId: string;
+    page: MetaCandidatePage;
+    canConnectFacebook: boolean;
+    canConnectInstagram: boolean;
+    instagramLinked: boolean;
+    missingFacebookPermissions: string[];
+    missingInstagramPermissions: string[];
+    message: string;
+  };
+  const [metaFallbackPlatform, setMetaFallbackPlatform] = useState<'facebook' | 'instagram' | null>(null);
+  const [metaSessionId, setMetaSessionId] = useState<string | null>(null);
+  const [metaCandidatePages, setMetaCandidatePages] = useState<MetaCandidatePage[]>([]);
+  const [metaSelectedPageIds, setMetaSelectedPageIds] = useState<string[]>([]);
+  const [metaDiscoverySteps, setMetaDiscoverySteps] = useState<string[]>([]);
+  const [metaManualPageId, setMetaManualPageId] = useState('');
+  const [metaInspectedPage, setMetaInspectedPage] = useState<MetaInspectedPageState | null>(null);
+  const [metaPanelError, setMetaPanelError] = useState<string | null>(null);
+  const [metaPanelNotice, setMetaPanelNotice] = useState<string | null>(null);
+  const [metaInspecting, setMetaInspecting] = useState(false);
+  const [metaConnecting, setMetaConnecting] = useState(false);
+
   const loadAll = async (silent = false) => {
     if (!silent) setLoading(true);
     setLoadError(null);
@@ -256,10 +293,61 @@ export function IntegrationsPage({
       if (event.origin !== window.location.origin) {
         return;
       }
-      if (event.data?.type === 'OAUTH_AUTH_SUCCESS') {
+      const msgType = event.data?.type;
+      const msgPlatform = event.data?.platform;
+      if (msgType === 'OAUTH_AUTH_SUCCESS') {
         setNotice(event.data.message || 'Akun media sosial berhasil terhubung.');
+        if (msgPlatform === 'facebook' || msgPlatform === 'instagram') {
+          setMetaFallbackPlatform((prev) => (prev === msgPlatform ? null : prev));
+          setMetaSessionId(null);
+          setMetaCandidatePages([]);
+          setMetaSelectedPageIds([]);
+          setMetaInspectedPage(null);
+        }
         void loadAll();
-      } else if (event.data?.type === 'OAUTH_AUTH_ERROR') {
+      } else if (msgType === 'OAUTH_META_SELECTION_REQUIRED') {
+        if (msgPlatform === 'facebook' || msgPlatform === 'instagram') {
+          const candidates: MetaCandidatePage[] = Array.isArray(event.data?.candidatePages)
+            ? event.data.candidatePages
+            : [];
+          const steps: string[] = Array.isArray(event.data?.discoverySteps)
+            ? event.data.discoverySteps
+            : [];
+          setMetaFallbackPlatform(msgPlatform);
+          setMetaSessionId(typeof event.data?.metaSessionId === 'string' ? event.data.metaSessionId : null);
+          setMetaCandidatePages(candidates);
+          setMetaSelectedPageIds(candidates.length > 0 ? [candidates[0].id] : []);
+          setMetaDiscoverySteps(steps);
+          setMetaInspectedPage(null);
+          setMetaPanelError(null);
+          setMetaPanelNotice(event.data?.message || 'Pilih Halaman Meta yang ingin dihubungkan.');
+          setError(null);
+          setNotice(event.data?.message || null);
+        }
+        void loadAll(true);
+      } else if (msgType === 'OAUTH_META_MANUAL_PAGE_REQUIRED') {
+        if (msgPlatform === 'facebook' || msgPlatform === 'instagram') {
+          const candidates: MetaCandidatePage[] = Array.isArray(event.data?.candidatePages)
+            ? event.data.candidatePages
+            : [];
+          const steps: string[] = Array.isArray(event.data?.discoverySteps)
+            ? event.data.discoverySteps
+            : [];
+          setMetaFallbackPlatform(msgPlatform);
+          setMetaSessionId(typeof event.data?.metaSessionId === 'string' ? event.data.metaSessionId : null);
+          setMetaCandidatePages(candidates);
+          setMetaSelectedPageIds([]);
+          setMetaDiscoverySteps(steps);
+          setMetaInspectedPage(null);
+          setMetaPanelNotice(null);
+          setMetaPanelError(
+            event.data?.message ||
+              'Tidak ditemukan Halaman melalui deteksi otomatis. Masukkan ID Halaman Facebook untuk melanjutkan.'
+          );
+          setError(null);
+        }
+        void loadAll(true);
+      } else if (msgType === 'OAUTH_AUTH_ERROR') {
         setError(event.data.message || 'Otorisasi OAuth gagal.');
         void loadAll();
       }
@@ -344,6 +432,97 @@ export function IntegrationsPage({
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal membuat URL otorisasi OAuth.');
+    }
+  };
+
+  const toggleMetaFallbackPanel = (platform: 'facebook' | 'instagram') => {
+    if (metaFallbackPlatform === platform) {
+      setMetaFallbackPlatform(null);
+      setMetaPanelError(null);
+      setMetaPanelNotice(null);
+      return;
+    }
+    setMetaFallbackPlatform(platform);
+    setMetaPanelError(null);
+    setMetaPanelNotice(null);
+    setMetaInspectedPage(null);
+  };
+
+  const handleInspectMetaPage = async (platform: 'facebook' | 'instagram', detectInstagram = false) => {
+    const trimmedId = metaManualPageId.trim();
+    if (!trimmedId) {
+      setMetaPanelError('ID Halaman tidak valid. Masukkan ID Halaman Facebook berupa angka.');
+      return;
+    }
+    setMetaInspecting(true);
+    setMetaPanelError(null);
+    setMetaPanelNotice(null);
+    setMetaInspectedPage(null);
+    try {
+      const res = await apiRequest<MetaInspectedPageState & { ok: boolean }>(
+        `/api/integrations/${platform}/meta/inspect-page`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            pageId: trimmedId,
+            metaSessionId: metaSessionId || undefined,
+            detectInstagram: detectInstagram || platform === 'instagram',
+          }),
+        }
+      );
+      setMetaSessionId(res.metaSessionId);
+      setMetaInspectedPage(res);
+      setMetaPanelNotice(res.message);
+    } catch (err) {
+      setMetaPanelError(err instanceof Error ? err.message : 'Gagal memeriksa Halaman Facebook.');
+    } finally {
+      setMetaInspecting(false);
+    }
+  };
+
+  const handleConnectMetaPages = async (params: {
+    platform: 'facebook' | 'instagram';
+    pageIds: string[];
+    connectFacebook?: boolean;
+    connectInstagram?: boolean;
+  }) => {
+    if (!metaSessionId) {
+      setMetaPanelError('Otorisasi ulang diperlukan. Klik "Hubungkan Akun" terlebih dahulu.');
+      return;
+    }
+    if (params.pageIds.length === 0) {
+      setMetaPanelError('Pilih minimal satu Halaman Facebook untuk dihubungkan.');
+      return;
+    }
+    setMetaConnecting(true);
+    setMetaPanelError(null);
+    setMetaPanelNotice(null);
+    try {
+      const res = await apiRequest<{ ok: boolean; message: string }>(
+        `/api/integrations/${params.platform}/meta/connect-pages`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            metaSessionId,
+            pageIds: params.pageIds,
+            connectFacebook: params.connectFacebook,
+            connectInstagram: params.connectInstagram,
+          }),
+        }
+      );
+      setNotice(res.message);
+      setMetaFallbackPlatform(null);
+      setMetaSessionId(null);
+      setMetaCandidatePages([]);
+      setMetaSelectedPageIds([]);
+      setMetaInspectedPage(null);
+      setMetaManualPageId('');
+      setMetaDiscoverySteps([]);
+      await loadAll();
+    } catch (err) {
+      setMetaPanelError(err instanceof Error ? err.message : 'Gagal menghubungkan akun Meta.');
+    } finally {
+      setMetaConnecting(false);
     }
   };
 
@@ -875,9 +1054,239 @@ curl -X POST "${activeApiBaseUrl}/jobs/JOB_UUID/retry" \\
                       <Link2 className="w-3.5 h-3.5" />
                       <span>Hubungkan Akun</span>
                     </button>
+                    {(item.platform === 'facebook' || item.platform === 'instagram') && (
+                      <button
+                        type="button"
+                        disabled={!oauthReady || !item.isEnabled}
+                        onClick={() => toggleMetaFallbackPanel(item.platform as 'facebook' | 'instagram')}
+                        className="px-2.5 py-1.5 text-xs font-medium rounded-lg border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40"
+                      >
+                        Hubungkan dengan ID Halaman
+                      </button>
+                    )}
                   </>
                 )}
               </div>
+
+              {(item.platform === 'facebook' || item.platform === 'instagram') &&
+                metaFallbackPlatform === item.platform && (
+                  <div className="mt-3 pt-3 border-t border-zinc-200 dark:border-zinc-800 space-y-3 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold">Hubungkan dengan ID Halaman</span>
+                      <button
+                        type="button"
+                        onClick={() => setMetaFallbackPlatform(null)}
+                        className="text-[11px] text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
+                      >
+                        Tutup
+                      </button>
+                    </div>
+
+                    {metaDiscoverySteps.length > 0 && (
+                      <div className="p-2.5 rounded-lg bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 space-y-1 text-[11px] text-zinc-600 dark:text-zinc-400">
+                        {metaDiscoverySteps.map((step, idx) => (
+                          <p key={idx}>• {step}</p>
+                        ))}
+                      </div>
+                    )}
+
+                    {metaPanelError && (
+                      <div className="p-2.5 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-[11px] text-red-700 dark:text-red-300">
+                        {metaPanelError}
+                      </div>
+                    )}
+
+                    {metaPanelNotice && (
+                      <div className="p-2.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900 text-[11px] text-emerald-700 dark:text-emerald-300">
+                        {metaPanelNotice}
+                      </div>
+                    )}
+
+                    {metaCandidatePages.length > 0 && (
+                      <div className="space-y-2">
+                        <p className="text-[11px] text-zinc-500">
+                          Pilih Halaman yang terdeteksi dari otorisasi Meta Anda:
+                        </p>
+                        <div className="space-y-1.5 max-h-44 overflow-y-auto">
+                          {metaCandidatePages.map((pg) => {
+                            const checked = metaSelectedPageIds.includes(pg.id);
+                            const igMissingForIgCard = item.platform === 'instagram' && !pg.instagramAccount;
+                            return (
+                              <label
+                                key={pg.id}
+                                className="flex items-start gap-2 p-2 rounded-lg bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 cursor-pointer"
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  disabled={igMissingForIgCard}
+                                  onChange={(e) => {
+                                    setMetaSelectedPageIds((prev) =>
+                                      e.target.checked
+                                        ? Array.from(new Set([...prev, pg.id]))
+                                        : prev.filter((id) => id !== pg.id)
+                                    );
+                                  }}
+                                  className="mt-0.5 rounded border-zinc-300 dark:border-zinc-700"
+                                />
+                                <div className="min-w-0 flex-1">
+                                  <p className="font-medium truncate">{pg.name}</p>
+                                  <p className="text-[11px] text-zinc-500 font-mono-tabular">
+                                    ID Halaman: {pg.id}
+                                    {pg.instagramAccount
+                                      ? ` · IG: ${pg.instagramAccount.username ? `@${pg.instagramAccount.username}` : pg.instagramAccount.id}`
+                                      : item.platform === 'instagram'
+                                      ? ' · Instagram belum terhubung ke Halaman Facebook.'
+                                      : ''}
+                                  </p>
+                                </div>
+                              </label>
+                            );
+                          })}
+                        </div>
+                        <button
+                          type="button"
+                          disabled={metaConnecting || metaSelectedPageIds.length === 0}
+                          onClick={() =>
+                            void handleConnectMetaPages({
+                              platform: item.platform as 'facebook' | 'instagram',
+                              pageIds: metaSelectedPageIds,
+                              connectFacebook: item.platform === 'facebook',
+                              connectInstagram: item.platform === 'instagram',
+                            })
+                          }
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-yellow-400 hover:bg-yellow-300 text-zinc-950 disabled:opacity-40"
+                        >
+                          <Link2 className="w-3.5 h-3.5" />
+                          <span>{metaConnecting ? 'Menghubungkan...' : 'Hubungkan Akun'}</span>
+                        </button>
+                      </div>
+                    )}
+
+                    <div className="space-y-2 pt-1">
+                      <label className="block text-[11px] font-medium text-zinc-600 dark:text-zinc-300">
+                        ID Halaman Facebook
+                      </label>
+                      <div className="flex flex-col sm:flex-row gap-2">
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          value={metaManualPageId}
+                          onChange={(e) => setMetaManualPageId(e.target.value)}
+                          placeholder="Masukkan ID Halaman Facebook (angka)"
+                          className="flex-1 px-2.5 py-1.5 text-xs font-mono-tabular rounded-lg bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 focus:outline-none focus:ring-1 focus:ring-yellow-400"
+                        />
+                        <button
+                          type="button"
+                          disabled={metaInspecting || !metaManualPageId.trim()}
+                          onClick={() =>
+                            void handleInspectMetaPage(
+                              item.platform as 'facebook' | 'instagram',
+                              item.platform === 'instagram'
+                            )
+                          }
+                          className="px-3 py-1.5 text-xs font-medium rounded-lg border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 shrink-0"
+                        >
+                          {metaInspecting ? 'Memeriksa...' : 'Periksa Halaman'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={metaInspecting || !metaManualPageId.trim()}
+                          onClick={() =>
+                            void handleInspectMetaPage(item.platform as 'facebook' | 'instagram', true)
+                          }
+                          className="px-3 py-1.5 text-xs font-medium rounded-lg border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 shrink-0"
+                        >
+                          Deteksi Instagram Terhubung
+                        </button>
+                      </div>
+                      <p className="text-[11px] text-zinc-500">
+                        Verifikasi dilakukan langsung di server menggunakan sesi OAuth Meta Anda. Token tidak pernah dimasukkan secara manual.
+                      </p>
+                    </div>
+
+                    {metaInspectedPage && (
+                      <div className="p-3 rounded-lg bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 space-y-2.5">
+                        <div className="space-y-0.5">
+                          <p className="font-semibold text-xs">{metaInspectedPage.page.name}</p>
+                          <p className="text-[11px] text-zinc-500 font-mono-tabular">
+                            ID Halaman Facebook: {metaInspectedPage.page.id}
+                          </p>
+                          {metaInspectedPage.page.instagramAccount ? (
+                            <p className="text-[11px] text-emerald-600 dark:text-emerald-400">
+                              Instagram Terhubung:{' '}
+                              {metaInspectedPage.page.instagramAccount.username
+                                ? `@${metaInspectedPage.page.instagramAccount.username}`
+                                : metaInspectedPage.page.instagramAccount.id}
+                            </p>
+                          ) : (
+                            <p className="text-[11px] text-zinc-500">
+                              Instagram belum terhubung ke Halaman Facebook.
+                            </p>
+                          )}
+                        </div>
+
+                        <div className="flex flex-wrap gap-2">
+                          {item.platform === 'facebook' && metaInspectedPage.canConnectFacebook && (
+                            <button
+                              type="button"
+                              disabled={metaConnecting}
+                              onClick={() =>
+                                void handleConnectMetaPages({
+                                  platform: 'facebook',
+                                  pageIds: [metaInspectedPage.page.id],
+                                  connectFacebook: true,
+                                  connectInstagram: false,
+                                })
+                              }
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-yellow-400 hover:bg-yellow-300 text-zinc-950 disabled:opacity-40"
+                            >
+                              <Link2 className="w-3.5 h-3.5" />
+                              <span>{metaConnecting ? 'Menghubungkan...' : 'Hubungkan Akun'}</span>
+                            </button>
+                          )}
+
+                          {item.platform === 'instagram' && metaInspectedPage.canConnectInstagram && (
+                            <button
+                              type="button"
+                              disabled={metaConnecting}
+                              onClick={() =>
+                                void handleConnectMetaPages({
+                                  platform: 'instagram',
+                                  pageIds: [metaInspectedPage.page.id],
+                                  connectFacebook: false,
+                                  connectInstagram: true,
+                                })
+                              }
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-yellow-400 hover:bg-yellow-300 text-zinc-950 disabled:opacity-40"
+                            >
+                              <Link2 className="w-3.5 h-3.5" />
+                              <span>{metaConnecting ? 'Menghubungkan...' : 'Hubungkan Akun'}</span>
+                            </button>
+                          )}
+
+                          {item.platform === 'facebook' && metaInspectedPage.canConnectInstagram && (
+                            <button
+                              type="button"
+                              disabled={metaConnecting}
+                              onClick={() =>
+                                void handleConnectMetaPages({
+                                  platform: 'facebook',
+                                  pageIds: [metaInspectedPage.page.id],
+                                  connectFacebook: true,
+                                  connectInstagram: true,
+                                })
+                              }
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40"
+                            >
+                              <span>Hubungkan Facebook & Instagram</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
             </div>
           ))}
           </div>

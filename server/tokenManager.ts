@@ -12,10 +12,16 @@ import {
 import { requireSupabaseAdminIfConfigured, SupabasePersistenceError } from './sync.ts';
 import {
   discoverMetaManagedPages,
+  discoverSingleMetaPageDirect,
+  fetchLinkedInstagramForPage,
+  inspectMetaUserTokenAndPermissions,
+  isValidNumericMetaId,
   META_FACEBOOK_SCOPES,
   META_INSTAGRAM_SCOPES,
+  META_MESSAGES,
   MetaOAuthError,
 } from './metaOAuth.ts';
+import type { DiscoveredMetaPage } from './metaOAuth.ts';
 
 function throwPostgrestError(
   err: { code?: string; message?: string; details?: string; hint?: string } | null | undefined,
@@ -2118,8 +2124,8 @@ async function refreshMetaPageToken(params: {
   const userExpiresIn = Number(llData.expires_in || 5184000); // ~60 days
   const userTokenExpiresAt = new Date(Date.now() + userExpiresIn * 1000).toISOString();
 
-  // Step 2: Re-fetch managed Pages with full pagination (and linked IG Professional account for Instagram)
-  let pages;
+  // Step 2: Re-fetch managed Pages via primary /me/accounts (paginated)
+  let pages: DiscoveredMetaPage[] = [];
   try {
     const discovered = await discoverMetaManagedPages({
       platform: params.platform,
@@ -2148,10 +2154,46 @@ async function refreshMetaPageToken(params: {
 
   if (params.platform === 'facebook') {
     const targetPageId = String(params.metadata.pageId || params.account.platform_account_id);
-    const matched = pages.find((p) => p.id === targetPageId);
+    let matched: DiscoveredMetaPage | undefined = pages.find((p) => p.id === targetPageId);
+
+    // Fallback: if /me/accounts returned empty or omitted this directly-discovered Page,
+    // query GET /{pageId}?fields=id,name,access_token directly using the renewed long-lived User token!
+    if ((!matched || !matched.accessToken) && isValidNumericMetaId(targetPageId)) {
+      try {
+        matched = await discoverSingleMetaPageDirect({
+          pageId: targetPageId,
+          userToken: nextUserToken,
+          platform: 'facebook',
+          workspaceId: params.account.workspace_id,
+          includeInstagramFields: false,
+          discoveryMethod:
+            params.metadata.discoveryMethod === 'manual_page_id'
+              ? 'manual_page_id'
+              : 'granular_direct_lookup',
+          requirePageAccessToken: true,
+          validatePageToken: true,
+        });
+      } catch (directErr) {
+        if (directErr instanceof MetaOAuthError) {
+          throw new PlatformTokenError({
+            message: directErr.message,
+            code: directErr.code,
+            kind:
+              directErr.accountStatus === 'Reconnection Required'
+                ? 'reconnection_required'
+                : 'insufficient_permissions',
+            accountStatus: directErr.accountStatus || 'Insufficient Permissions',
+            retryable: false,
+            actionRequired: true,
+            httpStatus: directErr.httpStatus,
+          });
+        }
+      }
+    }
+
     if (!matched || !matched.accessToken) {
       throw new PlatformTokenError({
-        message: `Facebook Page (${params.account.display_name}) tidak lagi dapat diakses atau tidak mengembalikan Page Access Token. Hubungkan ulang akun Facebook dan pastikan Page dicentang pada dialog izin Meta.`,
+        message: `${META_MESSAGES.PAGE_TOKEN_MISSING} Facebook Page (${params.account.display_name}) tidak lagi dapat diakses atau tidak mengembalikan Page Access Token. ${META_MESSAGES.REAUTH_REQUIRED}`,
         code: 'FACEBOOK_PAGE_ACCESS_LOST',
         kind: 'insufficient_permissions',
         accountStatus: 'Insufficient Permissions',
@@ -2168,6 +2210,10 @@ async function refreshMetaPageToken(params: {
         pageId: matched.id,
         pageName: matched.name,
         pageTasks: matched.tasks,
+        discoveryMethod:
+          typeof params.metadata.discoveryMethod === 'string'
+            ? params.metadata.discoveryMethod
+            : matched.discoveryMethod,
         tokenKind: 'page_access_token',
         authFlow: 'meta_graph_business',
         userTokenExpiresAt,
@@ -2178,15 +2224,101 @@ async function refreshMetaPageToken(params: {
   // Instagram Reels via Meta Graph API (linked Facebook Page -> instagram_business_account / connected_instagram_account)
   const targetIgId = String(params.metadata.igUserId || params.account.platform_account_id);
   const targetLinkedPageId = params.metadata.linkedPageId ? String(params.metadata.linkedPageId) : null;
-  const matchedPage =
+  let matchedPage: DiscoveredMetaPage | undefined =
     pages.find((p) => p.instagramAccount?.id === targetIgId) ||
     (targetLinkedPageId
       ? pages.find((p) => p.id === targetLinkedPageId && Boolean(p.instagramAccount?.id))
       : undefined);
 
+  // If /me/accounts returned the linked Page but omitted instagram_business_account inline, probe via Page token
+  if (!matchedPage && targetLinkedPageId) {
+    const pageWithoutIg = pages.find((p) => p.id === targetLinkedPageId && Boolean(p.accessToken));
+    if (pageWithoutIg && pageWithoutIg.accessToken) {
+      const probedIg = await fetchLinkedInstagramForPage({
+        pageId: pageWithoutIg.id,
+        token: pageWithoutIg.accessToken,
+      });
+      if (probedIg) {
+        matchedPage = { ...pageWithoutIg, instagramAccount: probedIg };
+      }
+    }
+  }
+
+  // Fallback 1: direct authorized lookup on the stored linkedPageId when /me/accounts returned empty or omitted it
+  if ((!matchedPage || !matchedPage.accessToken || !matchedPage.instagramAccount?.id) && targetLinkedPageId && isValidNumericMetaId(targetLinkedPageId)) {
+    try {
+      const directLinked = await discoverSingleMetaPageDirect({
+        pageId: targetLinkedPageId,
+        userToken: nextUserToken,
+        platform: 'instagram',
+        workspaceId: params.account.workspace_id,
+        includeInstagramFields: true,
+        discoveryMethod:
+          params.metadata.discoveryMethod === 'manual_page_id'
+            ? 'manual_page_id'
+            : 'granular_direct_lookup',
+        requirePageAccessToken: true,
+        validatePageToken: true,
+      });
+      if (directLinked.instagramAccount?.id) {
+        matchedPage = directLinked;
+      }
+    } catch (directErr) {
+      if (directErr instanceof MetaOAuthError && directErr.accountStatus === 'Reconnection Required') {
+        throw new PlatformTokenError({
+          message: directErr.message,
+          code: directErr.code,
+          kind: 'reconnection_required',
+          accountStatus: 'Reconnection Required',
+          retryable: false,
+          actionRequired: true,
+          httpStatus: directErr.httpStatus,
+        });
+      }
+    }
+  }
+
+  // Fallback 2: if legacy Instagram metadata had no linkedPageId and /me/accounts was empty,
+  // inspect /debug_token granular_scopes to find authorized Page IDs and probe them directly
+  if ((!matchedPage || !matchedPage.accessToken || !matchedPage.instagramAccount?.id) && pages.length === 0) {
+    try {
+      const audit = await inspectMetaUserTokenAndPermissions({
+        platform: 'instagram',
+        workspaceId: params.account.workspace_id,
+        userToken: nextUserToken,
+        clientId: params.clientId,
+        clientSecret: params.clientSecret,
+      });
+      if (Array.isArray(audit.granularPageTargetIds) && audit.granularPageTargetIds.length > 0) {
+        for (const candidateId of audit.granularPageTargetIds.slice(0, 15)) {
+          try {
+            const directCandidate = await discoverSingleMetaPageDirect({
+              pageId: candidateId,
+              userToken: nextUserToken,
+              platform: 'instagram',
+              workspaceId: params.account.workspace_id,
+              includeInstagramFields: true,
+              discoveryMethod: 'granular_direct_lookup',
+              requirePageAccessToken: true,
+              validatePageToken: true,
+            });
+            if (directCandidate.instagramAccount?.id === targetIgId) {
+              matchedPage = directCandidate;
+              break;
+            }
+          } catch {
+            // Continue checking remaining granular candidates
+          }
+        }
+      }
+    } catch {
+      // Non-fatal fallback
+    }
+  }
+
   if (!matchedPage || !matchedPage.accessToken || !matchedPage.instagramAccount?.id) {
     throw new PlatformTokenError({
-      message: `Akun Instagram Profesional (${params.account.display_name}) tidak lagi tertaut ke Facebook Page yang dapat diakses. Periksa tautan akun Profesional dan hubungkan ulang.`,
+      message: `${META_MESSAGES.INSTAGRAM_NOT_LINKED} Akun Instagram Profesional (${params.account.display_name}) tidak lagi tertaut ke Facebook Page yang dapat diakses. ${META_MESSAGES.REAUTH_REQUIRED}`,
       code: 'INSTAGRAM_PROFESSIONAL_LINK_LOST',
       kind: 'insufficient_permissions',
       accountStatus: 'Insufficient Permissions',
@@ -2204,6 +2336,10 @@ async function refreshMetaPageToken(params: {
       igUserId: matchedPage.instagramAccount.id,
       linkedPageId: matchedPage.id,
       linkedPageName: matchedPage.name,
+      discoveryMethod:
+        typeof params.metadata.discoveryMethod === 'string'
+          ? params.metadata.discoveryMethod
+          : matchedPage.discoveryMethod,
       tokenKind: 'page_access_token',
       authFlow: 'meta_instagram_graph',
       userTokenExpiresAt,
@@ -2986,8 +3122,11 @@ export async function validateAccountConnection(socialAccountId: string): Promis
         stage: 'api_call',
         execute: async (ctx) => {
           const r = await fetch(
-            `https://graph.facebook.com/v21.0/${encodeURIComponent(pageId)}?fields=id,name&access_token=${encodeURIComponent(ctx.accessToken)}`,
-            { signal: AbortSignal.timeout(15_000) }
+            `https://graph.facebook.com/v21.0/${encodeURIComponent(pageId)}?fields=id,name`,
+            {
+              headers: { Authorization: `Bearer ${ctx.accessToken}` },
+              signal: AbortSignal.timeout(15_000),
+            }
           );
           const raw = await r.text();
           let parsed: Record<string, unknown> | null = null;
@@ -3057,8 +3196,11 @@ export async function validateAccountConnection(socialAccountId: string): Promis
       stage: 'api_call',
       execute: async (ctx) => {
         const r = await fetch(
-          `https://graph.facebook.com/v21.0/${encodeURIComponent(igUserId)}?fields=id,username,name&access_token=${encodeURIComponent(ctx.accessToken)}`,
-          { signal: AbortSignal.timeout(15_000) }
+          `https://graph.facebook.com/v21.0/${encodeURIComponent(igUserId)}?fields=id,username,name`,
+          {
+            headers: { Authorization: `Bearer ${ctx.accessToken}` },
+            signal: AbortSignal.timeout(15_000),
+          }
         );
         const raw = await r.text();
         let parsed: Record<string, unknown> | null = null;

@@ -56,11 +56,14 @@ import {
 } from '../apiKeys.ts';
 import type { ApiKeyFilterStatus } from '../apiKeys.ts';
 import {
+  connectMetaPagesFromSession,
   createOAuthAuthorizationUrl,
   exchangeOAuthCallback,
+  inspectMetaPageById,
   PLATFORM_GUIDES,
   testIntegrationConnection,
 } from '../oauth.ts';
+import { MetaOAuthError } from '../metaOAuth.ts';
 import { cleanupExpiredMedia, deleteMediaAssetSafely, processPendingQueue } from '../queue.ts';
 import {
   createWebhookEndpoint,
@@ -879,15 +882,35 @@ export function createAppRouter(): express.Router {
         typeof req.query.error_description === 'string' ? req.query.error_description : undefined,
     });
 
+    const messageType = result.requiresPageSelection
+      ? 'OAUTH_META_SELECTION_REQUIRED'
+      : result.requiresManualPageId
+      ? 'OAUTH_META_MANUAL_PAGE_REQUIRED'
+      : result.ok
+      ? 'OAUTH_AUTH_SUCCESS'
+      : 'OAUTH_AUTH_ERROR';
+
     const payload = safeInlineJson({
-      type: result.ok ? 'OAUTH_AUTH_SUCCESS' : 'OAUTH_AUTH_ERROR',
+      type: messageType,
       platform,
       message: result.message,
+      metaSessionId: result.metaSessionId || null,
+      candidatePages: result.candidatePages || [],
+      discoverySteps: result.discoverySteps || [],
+      discoveryMethod: result.discoveryMethod || null,
     });
 
     if (IS_SERVERLESS) {
       await flushPendingSync().catch(() => undefined);
     }
+
+    const heading = result.requiresPageSelection
+      ? 'Pilih Halaman Meta'
+      : result.requiresManualPageId
+      ? 'Hubungkan dengan ID Halaman'
+      : result.ok
+      ? 'Otorisasi Berhasil'
+      : 'Otorisasi Gagal';
 
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.send(`<!doctype html>
@@ -895,7 +918,7 @@ export function createAppRouter(): express.Router {
 <head><meta charset="utf-8"><title>ClipMedia OAuth</title></head>
 <body style="font-family:sans-serif;background:#09090b;color:#fafafa;display:flex;align-items:center;justify-content:center;height:100vh;margin:0">
   <div style="text-align:center;max-width:420px;padding:24px">
-    <h2 style="margin-bottom:8px">${result.ok ? 'Otorisasi Berhasil' : 'Otorisasi Gagal'}</h2>
+    <h2 style="margin-bottom:8px">${heading}</h2>
     <p style="color:#a1a1aa;font-size:14px">${result.message.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</p>
     <p style="color:#71717a;font-size:12px;margin-top:16px">Jendela ini akan tertutup otomatis...</p>
   </div>
@@ -2821,6 +2844,7 @@ export function createAppRouter(): express.Router {
         platform,
         baseUrl: productionUrl,
         reconnectAccountId,
+        initiatedByUserId: req.session!.userId,
       });
       res.json(result);
     } catch (err) {
@@ -2829,6 +2853,100 @@ export function createAppRouter(): express.Router {
         return;
       }
       res.status(400).json({ error: err instanceof Error ? err.message : 'Gagal membuat URL OAuth.' });
+    }
+  });
+
+  const metaInspectPageSchema = z.object({
+    pageId: z.string().trim().min(1, 'ID Halaman Facebook wajib diisi.').max(40),
+    metaSessionId: z.string().trim().max(200).optional().nullable(),
+    detectInstagram: z.boolean().optional(),
+  });
+
+  router.post('/integrations/:platform/meta/inspect-page', async (req: AuthedRequest, res) => {
+    const platform = req.params.platform as PlatformType;
+    if (platform !== 'facebook' && platform !== 'instagram') {
+      res.status(400).json({ error: 'Endpoint ini hanya berlaku untuk integrasi Facebook dan Instagram.' });
+      return;
+    }
+
+    const parsed = metaInspectPageSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        error: parsed.error.issues[0]?.message || 'ID Halaman tidak valid.',
+      });
+      return;
+    }
+
+    try {
+      const result = await inspectMetaPageById({
+        workspaceId: req.session!.workspaceId,
+        userId: req.session!.userId,
+        platform,
+        pageId: parsed.data.pageId,
+        metaSessionId: parsed.data.metaSessionId ?? null,
+        detectInstagram: parsed.data.detectInstagram,
+      });
+      res.json(result);
+    } catch (err) {
+      if (err instanceof MetaOAuthError) {
+        res.status(err.httpStatus || 400).json({ error: err.message, code: err.code });
+        return;
+      }
+      if (err instanceof SupabasePersistenceError) {
+        sendRouteError(res, err, 'Gagal menyimpan sesi penemuan Meta ke Supabase.');
+        return;
+      }
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Gagal memeriksa ID Halaman Facebook.',
+      });
+    }
+  });
+
+  const metaConnectPagesSchema = z.object({
+    metaSessionId: z.string().trim().min(10, 'Sesi otorisasi Meta tidak valid.').max(200),
+    pageIds: z.array(z.string().trim().min(1).max(40)).min(1, 'Pilih minimal satu Halaman Facebook.').max(25),
+    connectFacebook: z.boolean().optional(),
+    connectInstagram: z.boolean().optional(),
+  });
+
+  router.post('/integrations/:platform/meta/connect-pages', async (req: AuthedRequest, res) => {
+    const platform = req.params.platform as PlatformType;
+    if (platform !== 'facebook' && platform !== 'instagram') {
+      res.status(400).json({ error: 'Endpoint ini hanya berlaku untuk integrasi Facebook dan Instagram.' });
+      return;
+    }
+
+    const parsed = metaConnectPagesSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        error: parsed.error.issues[0]?.message || 'Data koneksi Halaman Meta tidak valid.',
+      });
+      return;
+    }
+
+    try {
+      const result = await connectMetaPagesFromSession({
+        workspaceId: req.session!.workspaceId,
+        userId: req.session!.userId,
+        platform,
+        metaSessionId: parsed.data.metaSessionId,
+        pageIds: parsed.data.pageIds,
+        connectFacebook: parsed.data.connectFacebook,
+        connectInstagram: parsed.data.connectInstagram,
+      });
+      res.json(result);
+    } catch (err) {
+      if (err instanceof MetaOAuthError) {
+        res.status(err.httpStatus || 400).json({ error: err.message, code: err.code });
+        return;
+      }
+      if (err instanceof SupabasePersistenceError) {
+        sendRouteError(res, err, 'Gagal menyimpan akun Meta ke Supabase.');
+        return;
+      }
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Gagal menghubungkan Halaman Meta.',
+      });
     }
   });
 
