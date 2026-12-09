@@ -18,7 +18,7 @@ import { getInfraStatus } from './config.ts';
 import { createSupabaseAdminClient } from './supabase.ts';
 import { appendJobLog, PublishAdapterError, publishToOfficialPlatform } from './adapters/publisher.ts';
 import type { PublishJobRow } from './adapters/publisher.ts';
-import { deleteStoredObject } from './storage.ts';
+import { getWorkspaceRetentionPolicy, safeDeleteMediaAsset } from './mediaLibrary.ts';
 import { dispatchWebhookEvent } from './webhooks.ts';
 import {
   fetchQueueWorkerRunsAuthoritative,
@@ -1094,7 +1094,30 @@ export async function evaluatePostCompletionAndCleanup(
     })),
   }).catch(() => {});
 
-  // Check if ALL jobs referencing this media_asset are completed successfully (no pending, no failed)
+  // Never auto-delete media immediately after publishing when retention mode is 'indefinite'
+  // or when the asset is explicitly protected from auto-deletion.
+  const policy = getWorkspaceRetentionPolicy(workspaceId);
+  if (policy.mode === 'indefinite' || !policy.autoCleanupEnabled) {
+    return;
+  }
+
+  const assetMeta = db
+    .prepare(
+      `SELECT protect_from_auto_delete, expires_at FROM media_assets WHERE id = ? AND workspace_id = ?`
+    )
+    .get(mediaAssetId, workspaceId) as
+    | { protect_from_auto_delete: number; expires_at: string | null }
+    | undefined;
+
+  if (!assetMeta || assetMeta.protect_from_auto_delete) {
+    return;
+  }
+
+  // Only clean up when expiration has actually elapsed and no active or failed jobs need the asset
+  if (!assetMeta.expires_at || assetMeta.expires_at > nowIso()) {
+    return;
+  }
+
   const assetJobs = db
     .prepare(`SELECT status FROM publish_jobs WHERE media_asset_id = ?`)
     .all(mediaAssetId) as Array<{ status: string }>;
@@ -1104,65 +1127,51 @@ export async function evaluatePostCompletionAndCleanup(
   );
 
   if (!hasPendingOrFailed && assetJobs.some((j) => j.status === 'Published')) {
-    const settings = db
-      .prepare(`SELECT auto_cleanup_enabled FROM app_settings WHERE workspace_id = ?`)
-      .get(workspaceId) as { auto_cleanup_enabled: number } | undefined;
-
-    if (settings?.auto_cleanup_enabled !== 0) {
-      await deleteMediaAssetSafely(mediaAssetId).catch(() => false);
-    }
+    await deleteMediaAssetSafely(mediaAssetId).catch(() => false);
   }
 }
 
 export async function deleteMediaAssetSafely(mediaAssetId: string): Promise<boolean> {
-  const activeStatusesList = Array.from(ACTIVE_JOB_STATUSES)
-    .map((s) => `'${s}'`)
-    .join(', ');
-  const activeCount = db
+  const asset = db
     .prepare(
-      `SELECT COUNT(*) AS cnt FROM publish_jobs
-       WHERE media_asset_id = ? AND status IN (${activeStatusesList})`
+      `SELECT id, workspace_id, protect_from_auto_delete, deleted_at FROM media_assets WHERE id = ?`
     )
-    .get(mediaAssetId) as { cnt: number };
+    .get(mediaAssetId) as
+    | { id: string; workspace_id: string; protect_from_auto_delete: number; deleted_at: string | null }
+    | undefined;
 
-  if (activeCount.cnt > 0) {
+  if (!asset || asset.deleted_at || asset.protect_from_auto_delete) {
     return false;
   }
 
-  const asset = db
-    .prepare(`SELECT id, workspace_id, storage_provider, object_key, deleted_at FROM media_assets WHERE id = ?`)
-    .get(mediaAssetId) as
-    | { id: string; workspace_id: string; storage_provider: string; object_key: string; deleted_at: string | null }
-    | undefined;
-
-  if (!asset || asset.deleted_at) return false;
-
-  await deleteStoredObject({
-    storageProvider: asset.storage_provider,
-    objectKey: asset.object_key,
+  const result = await safeDeleteMediaAsset({
+    workspaceId: asset.workspace_id,
+    mediaAssetId: asset.id,
+    actorId: null,
+    actorType: 'system',
+    reason: 'automatic_retention_cleanup',
   });
-
-  const ts = nowIso();
-  db.prepare(`UPDATE media_assets SET status = 'deleted', deleted_at = ?, updated_at = ? WHERE id = ?`).run(
-    ts,
-    ts,
-    asset.id
-  );
-  scheduleBackgroundSync(asset.workspace_id);
-  return true;
+  return result.deleted;
 }
 
 export async function cleanupExpiredMedia(): Promise<number> {
   const ts = nowIso();
   const expired = db
     .prepare(
-      `SELECT id FROM media_assets
-       WHERE deleted_at IS NULL AND expires_at IS NOT NULL AND expires_at <= ?`
+      `SELECT id, workspace_id FROM media_assets
+       WHERE deleted_at IS NULL
+         AND COALESCE(protect_from_auto_delete, 0) = 0
+         AND expires_at IS NOT NULL
+         AND expires_at <= ?`
     )
-    .all(ts) as Array<{ id: string }>;
+    .all(ts) as Array<{ id: string; workspace_id: string }>;
 
   let cleaned = 0;
   for (const row of expired) {
+    const policy = getWorkspaceRetentionPolicy(row.workspace_id);
+    if (policy.mode === 'indefinite' || !policy.autoCleanupEnabled) {
+      continue;
+    }
     const deleted = await deleteMediaAssetSafely(row.id);
     if (deleted) cleaned++;
   }

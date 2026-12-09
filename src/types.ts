@@ -1,5 +1,6 @@
 export type PageId =
   | 'dashboard'
+  | 'media'
   | 'upload'
   | 'queue'
   | 'accounts'
@@ -655,3 +656,253 @@ export interface TelegramSendMessageResponse {
   config: TelegramConfig;
   logs: TelegramLogItem[];
 }
+
+export type MediaRetentionMode = 'indefinite' | '7d' | '14d' | '30d' | 'custom';
+
+export interface MediaRetentionPolicy {
+  mode: MediaRetentionMode;
+  customDays: number | null;
+  retentionHours: number;
+  autoCleanupEnabled: boolean;
+}
+
+export interface MediaLibraryPlatformSummary {
+  platform: PlatformId;
+  accountId: string;
+  accountName: string;
+  latestJobId: string;
+  latestStatus: string;
+  publishedUrl: string | null;
+  scheduledFor: string | null;
+  errorMessage: string | null;
+  updatedAt: string;
+}
+
+export interface MediaLibraryItem {
+  id: string;
+  title: string;
+  originalFilename: string;
+  caption: string;
+  hashtags: string;
+  tags: string;
+  mimeType: string;
+  fileSizeBytes: number;
+  sha256Hash: string;
+  durationSeconds: number | null;
+  width: number | null;
+  height: number | null;
+  aspectRatio: string | null;
+  sourceType: 'manual' | 'muse_agent' | 'remote_url';
+  sourceLabel: 'Muse AI' | 'Manual Upload';
+  storageProvider: string;
+  objectKey: string;
+  status: string;
+  storageStatus: 'available' | 'pending_upload' | 'missing_in_storage' | 'delete_failed' | 'deleted';
+  storageVerifiedAt: string | null;
+  protectFromAutoDelete: boolean;
+  retentionHours: number;
+  expiresAt: string | null;
+  deletedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  thumbnailUrl: string | null;
+  hasThumbnail: boolean;
+  publicationStatus:
+    | 'unpublished'
+    | 'scheduled'
+    | 'processing'
+    | 'published'
+    | 'partial_failed'
+    | 'failed';
+  publicationStatusLabel: string;
+  publishedPlatforms: PlatformId[];
+  failedPlatforms: PlatformId[];
+  activeJobCount: number;
+  scheduledJobCount: number;
+  nextScheduledAt: string | null;
+  totalJobCount: number;
+  publishedJobCount: number;
+  canDelete: boolean;
+  deleteBlockedReason: string | null;
+  eligibleForCleanup: boolean;
+  platformSummaries: MediaLibraryPlatformSummary[];
+}
+
+export interface MediaStorageStats {
+  storageProvider: 'r2' | 'local_preview';
+  r2Configured: boolean;
+  totalBytes: number;
+  totalActiveFiles: number;
+  museBytes: number;
+  museFiles: number;
+  manualBytes: number;
+  manualFiles: number;
+  eligibleCleanupBytes: number;
+  eligibleCleanupFiles: number;
+  protectedActiveJobBytes: number;
+  protectedActiveJobFiles: number;
+  manuallyProtectedBytes: number;
+  manuallyProtectedFiles: number;
+  missingOrErrorFiles: number;
+  retentionPolicy: MediaRetentionPolicy;
+}
+
+export interface MediaLibraryResponse {
+  items: MediaLibraryItem[];
+  pagination: {
+    page: number;
+    pageSize: number;
+    totalItems: number;
+    totalPages: number;
+  };
+  stats: MediaStorageStats;
+}
+
+export interface ActiveMediaJobRef {
+  jobId: string;
+  postId: string;
+  title: string;
+  platform: PlatformId;
+  accountName: string;
+  status: string;
+  processingStage: string | null;
+  scheduledFor: string | null;
+  nextRetryAt: string | null;
+  externalContainerId: string | null;
+  externalContainerStatus: string | null;
+}
+
+export interface MediaPublicationHistoryJob {
+  id: string;
+  post_id: string;
+  social_account_id: string;
+  platform: PlatformId;
+  status: string;
+  processing_stage: string | null;
+  progress_pct: number;
+  retry_count: number;
+  max_retries: number;
+  scheduled_for: string | null;
+  next_retry_at: string | null;
+  completed_at: string | null;
+  duration_ms: number | null;
+  platform_post_id: string | null;
+  published_url: string | null;
+  error_code: string | null;
+  error_message: string | null;
+  created_at: string;
+  updated_at: string;
+  post_title: string | null;
+  universal_caption: string | null;
+  hashtags: string | null;
+  tags: string | null;
+  post_source_type: string | null;
+  account_name: string | null;
+  account_username: string | null;
+}
+
+export interface MediaAuditLogEntry {
+  id: string;
+  mediaAssetId?: string | null;
+  actorId?: string | null;
+  actorType: 'super_admin' | 'muse_agent' | 'system';
+  action: string;
+  status: 'success' | 'blocked' | 'failed' | 'warning';
+  summary: string;
+  details?: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface MediaDetailResponse {
+  item: MediaLibraryItem;
+  activeJobs: ActiveMediaJobRef[];
+  publicationHistory: MediaPublicationHistoryJob[];
+  auditLogs: MediaAuditLogEntry[];
+}
+
+export interface StorageCleanupCandidate {
+  id: string;
+  title: string;
+  originalFilename: string;
+  sourceLabel: 'Muse AI' | 'Manual Upload';
+  fileSizeBytes: number;
+  createdAt: string;
+  expiresAt: string | null;
+  reason: string;
+  publishedPlatforms: string[];
+}
+
+export interface StorageCleanupPreview {
+  candidates: StorageCleanupCandidate[];
+  totalCount: number;
+  totalBytes: number;
+  protectedCount: number;
+}
+
+export interface StorageReconciliationReport {
+  ranAt: string;
+  storageProvider: 'r2' | 'local_preview';
+  prefix: string;
+  pagesScanned: number;
+  truncated: boolean;
+  totals: {
+    dbActiveRecords: number;
+    storageObjects: number;
+    missingR2Objects: number;
+    orphanedR2Objects: number;
+    incompleteUploads: number;
+    expiredPendingUploads: number;
+    incorrectFileSizes: number;
+    duplicateRecordGroups: number;
+  };
+  missingR2Objects: Array<{
+    mediaAssetId: string;
+    title: string;
+    originalFilename: string;
+    objectKey: string;
+    fileSizeBytes: number;
+    sourceType: string;
+    createdAt: string;
+  }>;
+  orphanedR2Objects: Array<{
+    objectKey: string;
+    sizeBytes: number;
+    lastModified: string | null;
+    isThumbnail: boolean;
+  }>;
+  incompleteUploads: Array<{
+    mediaAssetId: string;
+    originalFilename: string;
+    objectKey: string;
+    createdAt: string;
+    objectExistsInStorage: boolean;
+    storageSizeBytes: number | null;
+  }>;
+  expiredPendingUploads: Array<{
+    mediaAssetId: string;
+    originalFilename: string;
+    objectKey: string;
+    createdAt: string;
+    ageHours: number;
+  }>;
+  incorrectFileSizes: Array<{
+    mediaAssetId: string;
+    title: string;
+    originalFilename: string;
+    dbSizeBytes: number;
+    storageSizeBytes: number;
+  }>;
+  duplicateRecordGroups: Array<{
+    sha256Hash: string;
+    count: number;
+    items: Array<{
+      mediaAssetId: string;
+      title: string;
+      originalFilename: string;
+      fileSizeBytes: number;
+      createdAt: string;
+    }>;
+  }>;
+  appliedActions: string[];
+}
+

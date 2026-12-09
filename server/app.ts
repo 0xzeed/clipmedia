@@ -79,9 +79,12 @@ export function createClipMediaExpressApp(): express.Express {
     });
   });
 
-  // Skip JSON body parser for raw binary local upload route
+  // Skip JSON body parser for raw binary local upload routes
   app.use((req, res, next) => {
-    if (req.path.startsWith('/api/media/local-upload/')) {
+    if (
+      req.path.startsWith('/api/media/local-upload/') ||
+      req.path.startsWith('/api/media/local-thumbnail-upload/')
+    ) {
       next();
       return;
     }

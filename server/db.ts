@@ -13,9 +13,12 @@ export const IS_SERVERLESS = Boolean(
 );
 
 function resolveWritableDataDir(): string {
-  const preferred = IS_SERVERLESS
-    ? path.resolve(os.tmpdir(), '.clipflow-data')
-    : path.resolve(process.cwd(), '.clipflow-data');
+  const envOverride = process.env.CLIPMEDIA_DATA_DIR?.trim();
+  const preferred = envOverride
+    ? path.resolve(envOverride)
+    : IS_SERVERLESS
+      ? path.resolve(os.tmpdir(), '.clipflow-data')
+      : path.resolve(process.cwd(), '.clipflow-data');
   try {
     if (!fs.existsSync(preferred)) {
       fs.mkdirSync(preferred, { recursive: true });
@@ -178,6 +181,11 @@ export function initDatabase(): void {
       storage_provider TEXT NOT NULL DEFAULT 'r2',
       object_key TEXT NOT NULL UNIQUE,
       original_filename TEXT NOT NULL,
+      title TEXT,
+      caption TEXT NOT NULL DEFAULT '',
+      hashtags TEXT NOT NULL DEFAULT '',
+      tags TEXT NOT NULL DEFAULT '',
+      thumbnail_object_key TEXT,
       mime_type TEXT NOT NULL,
       file_size_bytes INTEGER NOT NULL,
       sha256_hash TEXT NOT NULL,
@@ -186,9 +194,13 @@ export function initDatabase(): void {
       height INTEGER,
       source_type TEXT NOT NULL DEFAULT 'manual',
       source_url TEXT,
-      retention_hours INTEGER NOT NULL DEFAULT 168,
+      retention_hours INTEGER NOT NULL DEFAULT 0,
       expires_at TEXT,
+      protect_from_auto_delete INTEGER NOT NULL DEFAULT 0,
       status TEXT NOT NULL DEFAULT 'pending_upload',
+      storage_status TEXT NOT NULL DEFAULT 'pending_upload',
+      storage_verified_at TEXT,
+      metadata_json TEXT NOT NULL DEFAULT '{}',
       deleted_at TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
@@ -196,6 +208,23 @@ export function initDatabase(): void {
     );
 
     CREATE INDEX IF NOT EXISTS idx_media_ws_hash ON media_assets (workspace_id, sha256_hash);
+    CREATE INDEX IF NOT EXISTS idx_media_ws_status ON media_assets (workspace_id, deleted_at, storage_status, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS media_audit_logs (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      media_asset_id TEXT,
+      actor_id TEXT,
+      actor_type TEXT NOT NULL DEFAULT 'super_admin',
+      action TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'success',
+      summary TEXT NOT NULL,
+      details_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_media_audit_ws_created ON media_audit_logs (workspace_id, created_at DESC);
 
     CREATE TABLE IF NOT EXISTS posts (
       id TEXT PRIMARY KEY,
@@ -410,6 +439,8 @@ export function initDatabase(): void {
       retry_backoff_seconds INTEGER NOT NULL DEFAULT 60,
       default_retention_hours INTEGER NOT NULL DEFAULT 168,
       failed_retention_hours INTEGER NOT NULL DEFAULT 168,
+      media_retention_mode TEXT NOT NULL DEFAULT 'indefinite',
+      media_retention_days INTEGER,
       auto_cleanup_enabled INTEGER NOT NULL DEFAULT 1,
       theme_mode TEXT NOT NULL DEFAULT 'dark',
       public_registration_enabled INTEGER NOT NULL DEFAULT 0,
@@ -456,6 +487,38 @@ export function initDatabase(): void {
   if (!appSettingsCols.some((col) => col.name === 'production_url')) {
     db.exec(`ALTER TABLE app_settings ADD COLUMN production_url TEXT;`);
   }
+  if (!appSettingsCols.some((col) => col.name === 'media_retention_mode')) {
+    db.exec(`ALTER TABLE app_settings ADD COLUMN media_retention_mode TEXT NOT NULL DEFAULT 'indefinite';`);
+  }
+  if (!appSettingsCols.some((col) => col.name === 'media_retention_days')) {
+    db.exec(`ALTER TABLE app_settings ADD COLUMN media_retention_days INTEGER;`);
+  }
+
+  const mediaCols = db.prepare(`PRAGMA table_info(media_assets)`).all() as Array<{ name: string }>;
+  const ensureMediaCol = (name: string, def: string) => {
+    if (!mediaCols.some((col) => col.name === name)) {
+      db.exec(`ALTER TABLE media_assets ADD COLUMN ${name} ${def};`);
+    }
+  };
+  ensureMediaCol('title', 'TEXT');
+  ensureMediaCol('caption', `TEXT NOT NULL DEFAULT ''`);
+  ensureMediaCol('hashtags', `TEXT NOT NULL DEFAULT ''`);
+  ensureMediaCol('tags', `TEXT NOT NULL DEFAULT ''`);
+  ensureMediaCol('thumbnail_object_key', 'TEXT');
+  ensureMediaCol('protect_from_auto_delete', 'INTEGER NOT NULL DEFAULT 0');
+  ensureMediaCol('storage_status', `TEXT NOT NULL DEFAULT 'available'`);
+  ensureMediaCol('storage_verified_at', 'TEXT');
+  ensureMediaCol('metadata_json', `TEXT NOT NULL DEFAULT '{}'`);
+
+  db.exec(`
+    UPDATE media_assets
+    SET storage_status = CASE
+      WHEN deleted_at IS NOT NULL OR status = 'deleted' THEN 'deleted'
+      WHEN status = 'pending_upload' THEN 'pending_upload'
+      ELSE 'available'
+    END
+    WHERE storage_status IS NULL OR storage_status = '';
+  `);
 
   const postsCols = db.prepare(`PRAGMA table_info(posts)`).all() as Array<{ name: string }>;
   if (!postsCols.some((col) => col.name === 'tags')) {

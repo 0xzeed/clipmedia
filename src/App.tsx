@@ -12,6 +12,7 @@ import { DashboardPage } from './pages/DashboardPage';
 import { HistoryPage } from './pages/HistoryPage';
 import { IntegrationsPage } from './pages/IntegrationsPage';
 import { PrivacyPage, TermsPage } from './pages/LegalPages';
+import { MediaLibraryPage } from './pages/MediaLibraryPage';
 import { QueuePage } from './pages/QueuePage';
 import { SettingsPage } from './pages/SettingsPage';
 import { UploadPage } from './pages/UploadPage';
@@ -361,6 +362,7 @@ export default function App() {
     >
       <PageErrorBoundary pageKey={activePage} onResetToDashboard={() => setActivePage('dashboard')}>
         {activePage === 'dashboard' && <DashboardPage onNavigate={setActivePage} timezone={timezone} />}
+        {activePage === 'media' && <MediaLibraryPage onNavigate={setActivePage} timezone={timezone} />}
         {activePage === 'upload' && <UploadPage onNavigate={setActivePage} timezone={timezone} />}
         {activePage === 'queue' && <QueuePage timezone={timezone} />}
         {activePage === 'accounts' && <AccountsPage onNavigate={setActivePage} timezone={timezone} />}

@@ -451,9 +451,10 @@ export async function syncWorkspaceToSupabase(workspaceId?: string): Promise<Sup
     const appSettings = db
       .prepare(`SELECT * FROM app_settings ${wsFilter}`)
       .all(...wsArgs) as Array<Record<string, unknown>>;
-    await upsertBatch(
-      'app_settings',
-      appSettings.map((s) => ({
+    if (!appSettings.length) {
+      syncedCounts.app_settings = 0;
+    } else {
+      const mappedSettings = appSettings.map((s) => ({
         workspace_id: s.workspace_id,
         app_name: s.app_name,
         production_url: s.production_url ?? null,
@@ -464,19 +465,74 @@ export async function syncWorkspaceToSupabase(workspaceId?: string): Promise<Sup
         retry_backoff_seconds: s.retry_backoff_seconds,
         default_retention_hours: s.default_retention_hours,
         failed_retention_hours: s.failed_retention_hours,
+        media_retention_mode: (s.media_retention_mode as string) || 'indefinite',
+        media_retention_days:
+          s.media_retention_days !== null && s.media_retention_days !== undefined
+            ? Number(s.media_retention_days)
+            : null,
         auto_cleanup_enabled: Boolean(s.auto_cleanup_enabled),
         theme_mode: s.theme_mode,
         public_registration_enabled: Boolean(s.public_registration_enabled),
         updated_at: s.updated_at,
-      })),
-      'workspace_id'
-    );
+      }));
+      const { error: settingsErr } = await admin
+        .from('app_settings')
+        .upsert(mappedSettings, { onConflict: 'workspace_id' });
+      if (
+        settingsErr &&
+        ((settingsErr as { code?: string }).code === 'PGRST204' ||
+          /media_retention_|column.*app_settings/i.test(settingsErr.message || ''))
+      ) {
+        const legacySettings = appSettings.map((s) => ({
+          workspace_id: s.workspace_id,
+          app_name: s.app_name,
+          production_url: s.production_url ?? null,
+          timezone: s.timezone,
+          default_publish_interval_minutes: s.default_publish_interval_minutes,
+          default_account_group_id: s.default_account_group_id ?? null,
+          default_max_retries: s.default_max_retries,
+          retry_backoff_seconds: s.retry_backoff_seconds,
+          default_retention_hours: s.default_retention_hours,
+          failed_retention_hours: s.failed_retention_hours,
+          auto_cleanup_enabled: Boolean(s.auto_cleanup_enabled),
+          theme_mode: s.theme_mode,
+          public_registration_enabled: Boolean(s.public_registration_enabled),
+          updated_at: s.updated_at,
+        }));
+        await upsertBatch('app_settings', legacySettings, 'workspace_id');
+      } else if (settingsErr) {
+        errors.push(`app_settings: ${sanitizeSupabaseErrorMessage(settingsErr.message)}`);
+        syncedCounts.app_settings = 0;
+      } else {
+        syncedCounts.app_settings = mappedSettings.length;
+      }
+    }
 
     // 8. Media assets, posts, post_targets, publish_jobs, attempts, logs
     const mediaAssets = db
       .prepare(`SELECT * FROM media_assets ${wsFilter}`)
       .all(...wsArgs) as Array<Record<string, unknown>>;
-    await upsertBatch('media_assets', mediaAssets, 'id');
+    if (!mediaAssets.length) {
+      syncedCounts.media_assets = 0;
+    } else {
+      const fullMediaPayloads = mediaAssets.map((m) => mapLocalMediaAssetToRemote(m, false));
+      const { error: mediaErr } = await admin
+        .from('media_assets')
+        .upsert(fullMediaPayloads, { onConflict: 'id' });
+      if (
+        mediaErr &&
+        ((mediaErr as { code?: string }).code === 'PGRST204' ||
+          /column.*media_assets/i.test(mediaErr.message || ''))
+      ) {
+        const legacyMediaPayloads = mediaAssets.map((m) => mapLocalMediaAssetToRemote(m, true));
+        await upsertBatch('media_assets', legacyMediaPayloads, 'id');
+      } else if (mediaErr) {
+        errors.push(`media_assets: ${sanitizeSupabaseErrorMessage(mediaErr.message)}`);
+        syncedCounts.media_assets = 0;
+      } else {
+        syncedCounts.media_assets = fullMediaPayloads.length;
+      }
+    }
 
     const postsRaw = db
       .prepare(`SELECT * FROM posts ${wsFilter}`)
@@ -1272,9 +1328,9 @@ export async function hydrateFromSupabase(): Promise<{
           `INSERT OR REPLACE INTO app_settings (
             workspace_id, app_name, production_url, timezone, default_publish_interval_minutes,
             default_account_group_id, default_max_retries, retry_backoff_seconds,
-            default_retention_hours, failed_retention_hours, auto_cleanup_enabled,
-            theme_mode, public_registration_enabled, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            default_retention_hours, failed_retention_hours, media_retention_mode, media_retention_days,
+            auto_cleanup_enabled, theme_mode, public_registration_enabled, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         ).run(
           s.workspace_id as string,
           (s.app_name as string) || 'ClipMedia',
@@ -1286,6 +1342,10 @@ export async function hydrateFromSupabase(): Promise<{
           Number(s.retry_backoff_seconds ?? 60),
           Number(s.default_retention_hours ?? 168),
           Number(s.failed_retention_hours ?? 168),
+          (s.media_retention_mode as string) || 'indefinite',
+          s.media_retention_days !== null && s.media_retention_days !== undefined
+            ? Number(s.media_retention_days)
+            : null,
           s.auto_cleanup_enabled === false ? 0 : 1,
           (s.theme_mode as string) || 'dark',
           0,
@@ -1294,33 +1354,7 @@ export async function hydrateFromSupabase(): Promise<{
       }
 
       for (const m of mediaAssets) {
-        db.prepare(
-          `INSERT OR REPLACE INTO media_assets (
-            id, workspace_id, storage_provider, object_key, original_filename, mime_type,
-            file_size_bytes, sha256_hash, duration_seconds, width, height, source_type,
-            source_url, retention_hours, expires_at, status, deleted_at, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        ).run(
-          m.id as string,
-          m.workspace_id as string,
-          m.storage_provider as string,
-          m.object_key as string,
-          m.original_filename as string,
-          m.mime_type as string,
-          Number(m.file_size_bytes),
-          m.sha256_hash as string,
-          m.duration_seconds !== null && m.duration_seconds !== undefined ? Number(m.duration_seconds) : null,
-          m.width !== null && m.width !== undefined ? Number(m.width) : null,
-          m.height !== null && m.height !== undefined ? Number(m.height) : null,
-          m.source_type as string,
-          (m.source_url as string) ?? null,
-          Number(m.retention_hours ?? 168),
-          (m.expires_at as string) ?? null,
-          m.status as string,
-          (m.deleted_at as string) ?? null,
-          m.created_at as string,
-          m.updated_at as string
-        );
+        hydrateSingleMediaAssetRowLocally(m);
       }
 
       for (const p of posts) {
@@ -2254,12 +2288,7 @@ export async function persistNewPostAndJobsAuthoritative(params: {
     | undefined;
 
   if (mediaRow) {
-    await upsertRemoteRecordStrict(
-      'media_assets',
-      [mediaRow],
-      'id',
-      'memperbarui status media asset di Supabase'
-    );
+    await upsertMediaAssetAuthoritative(params.mediaAssetId);
   }
 
   if (postRow) {
@@ -2591,6 +2620,316 @@ export async function refreshPublishJobsFromSupabase(workspaceId?: string): Prom
           tgEventsJson,
           normalizeUtcIso(pj.created_at) || fallbackTs,
           normalizeUtcIso(pj.updated_at) || fallbackTs
+        );
+      }
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON;');
+    }
+  } catch {
+    // Non-blocking refresh
+  }
+}
+
+function mapLocalMediaAssetToRemote(m: Record<string, unknown>, legacyOnly: boolean): Record<string, unknown> {
+  const base: Record<string, unknown> = {
+    id: m.id,
+    workspace_id: m.workspace_id,
+    storage_provider: m.storage_provider,
+    object_key: m.object_key,
+    original_filename: m.original_filename,
+    mime_type: m.mime_type,
+    file_size_bytes: Number(m.file_size_bytes ?? 0),
+    sha256_hash: m.sha256_hash,
+    duration_seconds:
+      m.duration_seconds !== null && m.duration_seconds !== undefined ? Number(m.duration_seconds) : null,
+    width: m.width !== null && m.width !== undefined ? Number(m.width) : null,
+    height: m.height !== null && m.height !== undefined ? Number(m.height) : null,
+    source_type: m.source_type,
+    source_url: (m.source_url as string) ?? null,
+    retention_hours: Number(m.retention_hours ?? 0),
+    expires_at: (m.expires_at as string) ?? null,
+    status: m.status,
+    deleted_at: (m.deleted_at as string) ?? null,
+    created_at: m.created_at,
+    updated_at: m.updated_at,
+  };
+  if (legacyOnly) return base;
+  return {
+    ...base,
+    title: (m.title as string) ?? null,
+    caption: (m.caption as string) || '',
+    hashtags: (m.hashtags as string) || '',
+    tags: (m.tags as string) || '',
+    thumbnail_object_key: (m.thumbnail_object_key as string) ?? null,
+    protect_from_auto_delete: Boolean(m.protect_from_auto_delete),
+    storage_status: (m.storage_status as string) || (m.deleted_at ? 'deleted' : 'available'),
+    storage_verified_at: (m.storage_verified_at as string) ?? null,
+    metadata: safeJsonParse<Record<string, unknown>>(m.metadata_json as string, {}),
+  };
+}
+
+function hydrateSingleMediaAssetRowLocally(m: Record<string, unknown>): void {
+  const fallbackTs = new Date().toISOString();
+  const metadataJson =
+    typeof m.metadata === 'string'
+      ? m.metadata
+      : typeof m.metadata_json === 'string'
+        ? m.metadata_json
+        : JSON.stringify(m.metadata || {});
+  const deletedAt = normalizeUtcIso(m.deleted_at);
+  const status = String(m.status || 'ready');
+  const storageStatus =
+    (m.storage_status as string) ||
+    (deletedAt || status === 'deleted'
+      ? 'deleted'
+      : status === 'pending_upload'
+        ? 'pending_upload'
+        : 'available');
+
+  db.prepare(
+    `INSERT OR REPLACE INTO media_assets (
+      id, workspace_id, storage_provider, object_key, original_filename, title, caption,
+      hashtags, tags, thumbnail_object_key, mime_type, file_size_bytes, sha256_hash,
+      duration_seconds, width, height, source_type, source_url, retention_hours, expires_at,
+      protect_from_auto_delete, status, storage_status, storage_verified_at, metadata_json,
+      deleted_at, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    String(m.id),
+    String(m.workspace_id),
+    String(m.storage_provider || 'r2'),
+    String(m.object_key),
+    String(m.original_filename),
+    (m.title as string) ?? null,
+    (m.caption as string) || '',
+    (m.hashtags as string) || '',
+    (m.tags as string) || '',
+    (m.thumbnail_object_key as string) ?? null,
+    String(m.mime_type || 'video/mp4'),
+    Number(m.file_size_bytes ?? 0),
+    String(m.sha256_hash || ''),
+    m.duration_seconds !== null && m.duration_seconds !== undefined ? Number(m.duration_seconds) : null,
+    m.width !== null && m.width !== undefined ? Number(m.width) : null,
+    m.height !== null && m.height !== undefined ? Number(m.height) : null,
+    String(m.source_type || 'manual'),
+    (m.source_url as string) ?? null,
+    Number(m.retention_hours ?? 0),
+    normalizeUtcIso(m.expires_at),
+    m.protect_from_auto_delete ? 1 : 0,
+    status,
+    storageStatus,
+    normalizeUtcIso(m.storage_verified_at),
+    metadataJson,
+    deletedAt,
+    normalizeUtcIso(m.created_at) || fallbackTs,
+    normalizeUtcIso(m.updated_at) || fallbackTs
+  );
+}
+
+export async function upsertMediaAssetAuthoritative(mediaAssetId: string): Promise<void> {
+  const admin = requireSupabaseAdminIfConfigured();
+  if (!admin) return;
+  const row = db
+    .prepare(`SELECT * FROM media_assets WHERE id = ?`)
+    .get(mediaAssetId) as Record<string, unknown> | undefined;
+  if (!row) return;
+
+  const fullPayload = mapLocalMediaAssetToRemote(row, false);
+  const { error } = await admin.from('media_assets').upsert([fullPayload], { onConflict: 'id' });
+  if (error) {
+    if ((error as { code?: string }).code === 'PGRST204' || /column.*media_assets/i.test(error.message || '')) {
+      const legacyPayload = mapLocalMediaAssetToRemote(row, true);
+      const { error: legacyErr } = await admin.from('media_assets').upsert([legacyPayload], { onConflict: 'id' });
+      if (legacyErr) {
+        throw new SupabasePersistenceError({
+          httpStatus: 500,
+          errorCode: 'SUPABASE_MEDIA_UPSERT_ERROR',
+          errorCategory: 'database',
+          message: sanitizeSupabaseErrorMessage(legacyErr.message),
+        });
+      }
+      return;
+    }
+    throw new SupabasePersistenceError({
+      httpStatus: 500,
+      errorCode: 'SUPABASE_MEDIA_UPSERT_ERROR',
+      errorCategory: 'database',
+      message: sanitizeSupabaseErrorMessage(error.message),
+    });
+  }
+}
+
+export async function insertMediaAuditLogAuthoritative(entry: {
+  id: string;
+  workspace_id: string;
+  media_asset_id: string | null;
+  actor_id: string | null;
+  actor_type: string;
+  action: string;
+  status: string;
+  summary: string;
+  details: Record<string, unknown>;
+  created_at: string;
+}): Promise<void> {
+  const admin = createSupabaseAdminClient();
+  if (!admin) return;
+  try {
+    await admin.from('media_audit_logs').upsert(
+      [
+        {
+          id: entry.id,
+          workspace_id: entry.workspace_id,
+          media_asset_id: entry.media_asset_id,
+          actor_id: entry.actor_id,
+          actor_type: entry.actor_type,
+          action: entry.action,
+          status: entry.status,
+          summary: entry.summary,
+          details: entry.details || {},
+          created_at: entry.created_at,
+        },
+      ],
+      { onConflict: 'id' }
+    );
+  } catch {
+    // Graceful if Migration 006 has not yet been applied in Supabase
+  }
+}
+
+export async function refreshMediaAssetsFromSupabase(workspaceId: string): Promise<void> {
+  const admin = createSupabaseAdminClient();
+  if (!admin) return;
+  try {
+    const [mediaRes, postsRes, jobsRes, settingsRes] = await Promise.all([
+      admin
+        .from('media_assets')
+        .select('*')
+        .eq('workspace_id', workspaceId)
+        .order('created_at', { ascending: false })
+        .limit(1000),
+      admin
+        .from('posts')
+        .select('*')
+        .eq('workspace_id', workspaceId)
+        .order('created_at', { ascending: false })
+        .limit(500),
+      admin
+        .from('publish_jobs')
+        .select('*')
+        .eq('workspace_id', workspaceId)
+        .order('updated_at', { ascending: false })
+        .limit(1000),
+      admin.from('app_settings').select('*').eq('workspace_id', workspaceId).maybeSingle(),
+    ]);
+
+    const fallbackTs = new Date().toISOString();
+    db.exec('PRAGMA foreign_keys = OFF;');
+    try {
+      for (const m of (mediaRes.data || []) as Record<string, unknown>[]) {
+        hydrateSingleMediaAssetRowLocally(m);
+      }
+
+      for (const p of (postsRes.data || []) as Record<string, unknown>[]) {
+        db.prepare(
+          `INSERT OR REPLACE INTO posts (
+            id, workspace_id, media_asset_id, title, universal_caption, hashtags, tags, instructions_json,
+            source_type, schedule_mode, scheduled_at, idempotency_key, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          String(p.id),
+          String(p.workspace_id),
+          String(p.media_asset_id),
+          String(p.title || ''),
+          String(p.universal_caption || ''),
+          String(p.hashtags || ''),
+          String(p.tags || ''),
+          JSON.stringify(p.instructions || {}),
+          String(p.source_type || 'manual'),
+          String(p.schedule_mode || 'now'),
+          normalizeUtcIso(p.scheduled_at),
+          (p.idempotency_key as string) ?? null,
+          normalizeUtcIso(p.created_at) || fallbackTs,
+          normalizeUtcIso(p.updated_at) || fallbackTs
+        );
+      }
+
+      for (const pj of (jobsRes.data || []) as Record<string, unknown>[]) {
+        const providerMetaJson =
+          typeof pj.provider_metadata === 'string'
+            ? pj.provider_metadata
+            : JSON.stringify(pj.provider_metadata || {});
+        const tgEventsJson =
+          typeof pj.telegram_notified_events === 'string'
+            ? pj.telegram_notified_events
+            : JSON.stringify(pj.telegram_notified_events || []);
+        db.prepare(
+          `INSERT OR REPLACE INTO publish_jobs (
+            id, workspace_id, post_id, post_target_id, media_asset_id, social_account_id,
+            platform, status, processing_stage, progress_pct, idempotency_key, retry_count, max_retries,
+            scheduled_for, next_retry_at, external_container_id, external_container_status,
+            processing_started_at, last_checked_at, next_check_at, processing_attempts,
+            publish_submitted_at, locked_at, locked_by, worker_lock_expires_at,
+            started_at, completed_at, duration_ms, platform_post_id, published_url,
+            error_code, error_message, provider_metadata_json, telegram_notified_events_json,
+            created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          String(pj.id),
+          String(pj.workspace_id),
+          String(pj.post_id),
+          String(pj.post_target_id),
+          String(pj.media_asset_id),
+          String(pj.social_account_id),
+          String(pj.platform),
+          String(pj.status),
+          (pj.processing_stage as string) || String(pj.status) || 'Queued',
+          Number(pj.progress_pct ?? 0),
+          String(pj.idempotency_key),
+          Number(pj.retry_count ?? 0),
+          Number(pj.max_retries ?? 3),
+          normalizeUtcIso(pj.scheduled_for) || fallbackTs,
+          normalizeUtcIso(pj.next_retry_at),
+          (pj.external_container_id as string) ?? null,
+          (pj.external_container_status as string) ?? null,
+          normalizeUtcIso(pj.processing_started_at),
+          normalizeUtcIso(pj.last_checked_at),
+          normalizeUtcIso(pj.next_check_at),
+          Number(pj.processing_attempts ?? 0),
+          normalizeUtcIso(pj.publish_submitted_at),
+          normalizeUtcIso(pj.locked_at),
+          (pj.locked_by as string) ?? null,
+          normalizeUtcIso(pj.worker_lock_expires_at),
+          normalizeUtcIso(pj.started_at),
+          normalizeUtcIso(pj.completed_at),
+          pj.duration_ms !== null && pj.duration_ms !== undefined ? Number(pj.duration_ms) : null,
+          (pj.platform_post_id as string) ?? null,
+          (pj.published_url as string) ?? null,
+          (pj.error_code as string) ?? null,
+          (pj.error_message as string) ?? null,
+          providerMetaJson,
+          tgEventsJson,
+          normalizeUtcIso(pj.created_at) || fallbackTs,
+          normalizeUtcIso(pj.updated_at) || fallbackTs
+        );
+      }
+
+      const s = settingsRes.data as Record<string, unknown> | null;
+      if (s && s.workspace_id) {
+        db.prepare(
+          `UPDATE app_settings
+           SET media_retention_mode = COALESCE(?, media_retention_mode),
+               media_retention_days = ?,
+               auto_cleanup_enabled = ?,
+               updated_at = COALESCE(?, updated_at)
+           WHERE workspace_id = ?`
+        ).run(
+          (s.media_retention_mode as string) ?? null,
+          s.media_retention_days !== null && s.media_retention_days !== undefined
+            ? Number(s.media_retention_days)
+            : null,
+          s.auto_cleanup_enabled === false ? 0 : 1,
+          normalizeUtcIso(s.updated_at),
+          workspaceId
         );
       }
     } finally {

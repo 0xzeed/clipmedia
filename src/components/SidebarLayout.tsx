@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import {
   Clapperboard,
+  FolderOpen,
   History,
   LayoutDashboard,
   ListTodo,
@@ -29,6 +30,7 @@ interface SidebarLayoutProps {
 
 const NAV_ITEMS: Array<{ id: PageId; label: string; icon: typeof LayoutDashboard }> = [
   { id: 'dashboard', label: 'Dasbor', icon: LayoutDashboard },
+  { id: 'media', label: 'Pustaka Media', icon: FolderOpen },
   { id: 'upload', label: 'Konten', icon: Clapperboard },
   { id: 'queue', label: 'Antrean', icon: ListTodo },
   { id: 'accounts', label: 'Akun', icon: Users },

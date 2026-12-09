@@ -192,17 +192,22 @@ export function DashboardPage({
         </div>
 
         <div className="p-5 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 flex flex-col justify-between gap-5">
-          <div className="space-y-3">
-            <div className="flex items-center justify-between">
-              <span className="text-sm font-semibold flex items-center gap-2">
-                <HardDrive className="w-4 h-4 text-zinc-500" />
+          <button
+            type="button"
+            onClick={() => onNavigate('media')}
+            className="group w-full text-left -m-2 p-2 rounded-lg hover:bg-zinc-100/80 dark:hover:bg-zinc-800/70 transition-colors space-y-3 focus:outline-none focus-visible:ring-2 focus-visible:ring-yellow-400"
+            aria-label="Buka Pustaka Media dari kartu Penyimpanan Sementara"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-sm font-semibold flex items-center gap-2 group-hover:text-amber-700 dark:group-hover:text-yellow-400 transition-colors">
+                <HardDrive className="w-4 h-4 text-zinc-500 group-hover:text-amber-600 dark:group-hover:text-yellow-400" />
                 <span>Penyimpanan Sementara</span>
               </span>
               <span className="text-xs text-zinc-500">
                 {data.infra.r2Configured ? 'Cloudflare R2' : 'Lokal Preview'}
               </span>
             </div>
-            <div className="flex items-baseline justify-between">
+            <div className="flex items-baseline justify-between gap-2">
               <span className="text-2xl font-bold font-mono-tabular">
                 {formatBytes(data.stats.tempBytes)}
               </span>
@@ -210,7 +215,11 @@ export function DashboardPage({
                 {data.stats.tempFiles} file aktif
               </span>
             </div>
-          </div>
+            <div className="flex items-center justify-between text-xs font-medium text-amber-700 dark:text-yellow-400">
+              <span>Buka Pustaka Media</span>
+              <ArrowUpRight className="w-3.5 h-3.5 transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5" />
+            </div>
+          </button>
 
           <div className="pt-4 border-t border-zinc-200 dark:border-zinc-800 space-y-2">
             <div className="flex items-center justify-between">

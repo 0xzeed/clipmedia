@@ -16,11 +16,13 @@ import {
   hydrateFromSupabase,
   persistNewPostAndJobsAuthoritative,
   recordApiActivityLogInSupabase,
+  refreshMediaAssetsFromSupabase,
   refreshPublishJobsFromSupabase,
   scheduleBackgroundSync,
   syncAfterWrite,
   syncPublishJobRowAuthoritative,
   touchApiKeyLastUsedInSupabase,
+  upsertMediaAssetAuthoritative,
   verifyApiKeyFromSupabase,
 } from '../sync.ts';
 import { notifyTelegramPublishingScheduled, notifyTelegramVideoReceived } from '../telegram.ts';
@@ -30,6 +32,13 @@ import {
   resolveEffectiveIntegrationStatus,
   syncAuthoritativeOAuthStateFromSupabase,
 } from '../tokenManager.ts';
+import {
+  cleanDefaultTitle,
+  computeAspectRatioLabel,
+  computeExpirationForRetention,
+  getWorkspaceRetentionPolicy,
+  recordMediaAuditLog,
+} from '../mediaLibrary.ts';
 
 interface ApiKeyRow {
   id: string;
@@ -113,16 +122,21 @@ function logApiActivity(
   void recordApiActivityLogInSupabase(entry);
 }
 
-function requireApiKey(permission?: string) {
+function requireApiKey(permission?: string | string[]) {
   return async (req: AuthedApiRequest, res: Response, next: NextFunction): Promise<void> => {
     const startedAt = Date.now();
     const authHeader = req.headers.authorization || '';
-    if (!authHeader.startsWith('Bearer ')) {
+    const xApiKeyHeader = typeof req.headers['x-api-key'] === 'string' ? req.headers['x-api-key'].trim() : '';
+    let token = '';
+    if (authHeader.startsWith('Bearer ')) {
+      token = authHeader.slice(7).trim();
+    } else if (xApiKeyHeader) {
+      token = xApiKeyHeader;
+    } else {
       res.status(401).json({ error: 'Header Authorization Bearer API key wajib disertakan.' });
       return;
     }
 
-    const token = authHeader.slice(7).trim();
     if (!token) {
       res.status(401).json({ error: 'API key kosong.' });
       return;
@@ -168,10 +182,14 @@ function requireApiKey(permission?: string) {
     const perms = JSON.parse(keyRow.permissions_json || '[]') as string[];
     const allowedGroups = JSON.parse(keyRow.allowed_group_ids_json || '[]') as string[];
 
-    if (permission && !perms.includes(permission) && !perms.includes('*')) {
-      logApiActivity(keyRow.workspace_id, keyRow, req, 403, startedAt, `Izin ${permission} tidak dimiliki`);
-      res.status(403).json({ error: `API key tidak memiliki izin '${permission}'.` });
-      return;
+    if (permission) {
+      const requiredList = Array.isArray(permission) ? permission : [permission];
+      const hasAny = perms.includes('*') || requiredList.some((p) => perms.includes(p));
+      if (!hasAny) {
+        logApiActivity(keyRow.workspace_id, keyRow, req, 403, startedAt, `Izin ${requiredList.join(' / ')} tidak dimiliki`);
+        res.status(403).json({ error: `API key tidak memiliki izin '${requiredList[0]}'.` });
+        return;
+      }
     }
 
     const usedAt = nowIso();
@@ -204,23 +222,41 @@ function requireApiKey(permission?: string) {
   };
 }
 
-const presignSchema = z.object({
-  filename: z.string().min(1).max(200),
-  contentType: z.string().regex(/^video\/(mp4|quicktime|webm|x-matroska|mpeg)$/i, 'Tipe file harus video (mp4, mov, webm).'),
-  fileSizeBytes: z.number().int().positive().max(500 * 1024 * 1024),
-  sha256Hash: z.string().max(128).optional(),
-  retentionHours: z.number().int().min(1).max(720).optional(),
-});
+const presignSchema = z
+  .object({
+    filename: z.string().min(1).max(200),
+    contentType: z.string().regex(/^video\/(mp4|quicktime|webm|x-matroska|mpeg)$/i, 'Tipe file harus video (mp4, mov, webm).').optional(),
+    content_type: z.string().regex(/^video\/(mp4|quicktime|webm|x-matroska|mpeg)$/i, 'Tipe file harus video (mp4, mov, webm).').optional(),
+    fileSizeBytes: z.number().int().positive().max(500 * 1024 * 1024).optional(),
+    file_size_bytes: z.number().int().positive().max(500 * 1024 * 1024).optional(),
+    sha256Hash: z.string().max(128).optional(),
+    sha256_hash: z.string().max(128).optional(),
+    durationSeconds: z.number().nonnegative().optional(),
+    duration_seconds: z.number().nonnegative().optional(),
+    width: z.number().int().positive().optional(),
+    height: z.number().int().positive().optional(),
+    title: z.string().max(220).optional(),
+    retentionHours: z.number().int().min(1).max(8760).optional(),
+    retention_hours: z.number().int().min(1).max(8760).optional(),
+  })
+  .refine((d) => Boolean(d.contentType || d.content_type), { message: 'contentType wajib diisi.' })
+  .refine((d) => Boolean(d.fileSizeBytes || d.file_size_bytes), { message: 'fileSizeBytes wajib diisi.' });
 
 const completeSchema = z.object({
   mediaAssetId: z.string().uuid().optional(),
+  media_asset_id: z.string().uuid().optional(),
   remoteUrl: z.string().url().optional(),
+  remote_url: z.string().url().optional(),
   filename: z.string().min(1).max(200).optional(),
+  title: z.string().max(220).optional(),
   durationSeconds: z.number().nonnegative().optional(),
+  duration_seconds: z.number().nonnegative().optional(),
   width: z.number().int().positive().optional(),
   height: z.number().int().positive().optional(),
   sha256Hash: z.string().max(128).optional(),
-  retentionHours: z.number().int().min(1).max(720).optional(),
+  sha256_hash: z.string().max(128).optional(),
+  retentionHours: z.number().int().min(1).max(8760).optional(),
+  retention_hours: z.number().int().min(1).max(8760).optional(),
 });
 
 const tagsSchema = z
@@ -500,6 +536,42 @@ export function createV1Router(): express.Router {
             responses: { '200': { description: 'Status layanan aktif' } },
           },
         },
+        '/media': {
+          get: {
+            summary: 'Daftar aset media aktif di Pustaka Media (Muse AI & Manual Upload) beserta atribusi sumber',
+            parameters: [
+              {
+                name: 'source',
+                in: 'query',
+                required: false,
+                schema: { type: 'string', enum: ['all', 'muse', 'manual'] },
+              },
+              {
+                name: 'page',
+                in: 'query',
+                required: false,
+                schema: { type: 'integer', minimum: 1, default: 1 },
+              },
+              {
+                name: 'pageSize',
+                in: 'query',
+                required: false,
+                schema: { type: 'integer', minimum: 1, maximum: 100, default: 24 },
+              },
+            ],
+            responses: { '200': { description: 'Daftar aset media aktif' } },
+          },
+        },
+        '/media/{id}': {
+          get: {
+            summary: 'Detail satu aset media beserta metadata dan atribusi sumber',
+            parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+            responses: {
+              '200': { description: 'Detail aset media' },
+              '404': { description: 'Aset media tidak ditemukan' },
+            },
+          },
+        },
         '/media/presign': {
           post: {
             summary: 'Buat URL unggah sementara R2',
@@ -686,248 +758,490 @@ export function createV1Router(): express.Router {
     });
   });
 
-  router.post('/media/presign', requireApiKey('media:write'), async (req: AuthedApiRequest, res) => {
-    const parsed = presignSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: 'Input presign tidak valid.', details: parsed.error.flatten() });
-      return;
+  router.get(
+    '/media',
+    requireApiKey(['media:read', 'media:write', 'media:upload', 'content:read', 'jobs:read']),
+    async (req: AuthedApiRequest, res) => {
+      const workspaceId = req.apiKey!.workspace_id;
+      if (IS_SERVERLESS && getInfraStatus().supabaseConfigured) {
+        await refreshMediaAssetsFromSupabase(workspaceId).catch(() => undefined);
+      }
+
+      const sourceParam = String(req.query.source || 'all').toLowerCase();
+      const page = Math.max(1, Number(req.query.page || 1) || 1);
+      const pageSize = Math.max(1, Math.min(100, Number(req.query.pageSize || req.query.limit || 24) || 24));
+      const offset = (page - 1) * pageSize;
+
+      let sourceClause = '';
+      if (sourceParam === 'muse' || sourceParam === 'muse_agent') {
+        sourceClause = `AND source_type IN ('muse_agent', 'remote_url')`;
+      } else if (sourceParam === 'manual') {
+        sourceClause = `AND source_type = 'manual'`;
+      }
+
+      const totalRow = db
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM media_assets
+           WHERE workspace_id = ? AND deleted_at IS NULL AND status != 'aborted' ${sourceClause}`
+        )
+        .get(workspaceId) as { cnt: number };
+
+      const rows = db
+        .prepare(
+          `SELECT id, original_filename, title, caption, hashtags, tags, mime_type,
+                  file_size_bytes, sha256_hash, duration_seconds, width, height,
+                  source_type, storage_provider, status, storage_status,
+                  protect_from_auto_delete, retention_hours, expires_at, created_at, updated_at
+           FROM media_assets
+           WHERE workspace_id = ? AND deleted_at IS NULL AND status != 'aborted' ${sourceClause}
+           ORDER BY created_at DESC
+           LIMIT ? OFFSET ?`
+        )
+        .all(workspaceId, pageSize, offset) as Array<Record<string, unknown>>;
+
+      const formatV1Media = (r: Record<string, unknown>) => {
+        const sourceType = String(r.source_type || 'manual');
+        const sourceLabel = sourceType === 'manual' ? 'Manual Upload' : 'Muse AI';
+        const w = r.width !== null && r.width !== undefined ? Number(r.width) : null;
+        const h = r.height !== null && r.height !== undefined ? Number(r.height) : null;
+        return {
+          id: String(r.id),
+          mediaAssetId: String(r.id),
+          title: (r.title as string) || cleanDefaultTitle(String(r.original_filename || 'video')),
+          original_filename: String(r.original_filename),
+          caption: String(r.caption || ''),
+          hashtags: String(r.hashtags || ''),
+          tags: String(r.tags || ''),
+          mime_type: String(r.mime_type),
+          file_size_bytes: Number(r.file_size_bytes || 0),
+          sha256_hash: String(r.sha256_hash || ''),
+          duration_seconds:
+            r.duration_seconds !== null && r.duration_seconds !== undefined ? Number(r.duration_seconds) : null,
+          width: w,
+          height: h,
+          aspect_ratio: computeAspectRatioLabel(w, h),
+          source_type: sourceType,
+          source_label: sourceLabel,
+          storage_provider: String(r.storage_provider || 'r2'),
+          status: String(r.status || 'ready'),
+          storage_status: String(r.storage_status || 'available'),
+          protect_from_auto_delete: Boolean(r.protect_from_auto_delete),
+          retention_hours: Number(r.retention_hours ?? 0),
+          expires_at: (r.expires_at as string) ?? null,
+          created_at: String(r.created_at),
+          updated_at: String(r.updated_at),
+        };
+      };
+
+      const items = rows.map(formatV1Media);
+      res.json({
+        items,
+        pagination: {
+          page,
+          pageSize,
+          totalItems: Number(totalRow?.cnt || 0),
+          totalPages: Math.max(1, Math.ceil(Number(totalRow?.cnt || 0) / pageSize)),
+        },
+      });
     }
+  );
 
-    const workspaceId = req.apiKey!.workspace_id;
-    const { filename, contentType, fileSizeBytes, sha256Hash, retentionHours } = parsed.data;
-    const ext = path.extname(filename).replace(/[^a-zA-Z0-9.]/g, '') || '.mp4';
-    const mediaAssetId = newId();
-    const objectKey = `workspaces/${workspaceId}/${mediaAssetId}${ext}`;
-    const ts = nowIso();
-    const retHours = retentionHours ?? 168;
-    const expiresAt = new Date(Date.now() + retHours * 3600 * 1000).toISOString();
+  router.get(
+    '/media/:id',
+    requireApiKey(['media:read', 'media:write', 'media:upload', 'content:read', 'jobs:read']),
+    async (req: AuthedApiRequest, res) => {
+      const workspaceId = req.apiKey!.workspace_id;
+      if (IS_SERVERLESS && getInfraStatus().supabaseConfigured) {
+        await refreshMediaAssetsFromSupabase(workspaceId).catch(() => undefined);
+      }
 
-    const presigned = await createPresignedUpload({
-      objectKey,
-      contentType,
-      fileSizeBytes,
-      baseUrl: getPreviewOrigin(req),
-      mediaAssetId,
-    });
+      const r = db
+        .prepare(
+          `SELECT id, original_filename, title, caption, hashtags, tags, mime_type,
+                  file_size_bytes, sha256_hash, duration_seconds, width, height,
+                  source_type, storage_provider, status, storage_status,
+                  protect_from_auto_delete, retention_hours, expires_at, deleted_at, created_at, updated_at
+           FROM media_assets
+           WHERE id = ? AND workspace_id = ?`
+        )
+        .get(req.params.id, workspaceId) as Record<string, unknown> | undefined;
 
-    db.prepare(
-      `INSERT INTO media_assets (
-        id, workspace_id, storage_provider, object_key, original_filename, mime_type,
-        file_size_bytes, sha256_hash, source_type, retention_hours, expires_at, status, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'muse_agent', ?, ?, 'pending_upload', ?, ?)`
-    ).run(
-      mediaAssetId,
-      workspaceId,
-      presigned.storageProvider,
-      objectKey,
-      filename,
-      contentType,
-      fileSizeBytes,
-      sha256Hash || `pending-${mediaAssetId}`,
-      retHours,
-      expiresAt,
-      ts,
-      ts
-    );
-    await syncAfterWrite(workspaceId);
-
-    res.json({
-      mediaAssetId,
-      objectKey,
-      storageProvider: presigned.storageProvider,
-      uploadUrl: presigned.uploadUrl,
-      method: presigned.method,
-      expiresInSeconds: 900,
-    });
-  });
-
-  router.post('/media/complete', requireApiKey('media:write'), async (req: AuthedApiRequest, res) => {
-    const parsed = completeSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: 'Input tidak valid.', details: parsed.error.flatten() });
-      return;
-    }
-
-    const workspaceId = req.apiKey!.workspace_id;
-    const data = parsed.data;
-    const ts = nowIso();
-
-    if (data.remoteUrl) {
-      try {
-        const safeUrl = await validateExternalUrl(data.remoteUrl, false);
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 30_000);
-        let buf: Buffer;
-        let mimeType = 'video/mp4';
-        try {
-          const resp = await fetch(safeUrl.toString(), { signal: controller.signal, redirect: 'error' });
-          if (!resp.ok) {
-            res.status(400).json({ error: `Gagal mengunduh URL remote (${resp.status}).` });
-            return;
-          }
-          const cType = resp.headers.get('content-type') || '';
-          if (!cType.startsWith('video/')) {
-            res.status(400).json({ error: 'URL remote harus mengembalikan tipe konten video/*.' });
-            return;
-          }
-          mimeType = cType.split(';')[0].trim();
-          const cLen = Number(resp.headers.get('content-length') || 0);
-          if (cLen > 500 * 1024 * 1024) {
-            res.status(413).json({ error: 'Ukuran video melebihi batas maksimum 500MB.' });
-            return;
-          }
-          const arr = new Uint8Array(await resp.arrayBuffer());
-          if (arr.byteLength === 0 || arr.byteLength > 500 * 1024 * 1024) {
-            res.status(400).json({ error: 'Ukuran konten video tidak valid.' });
-            return;
-          }
-          buf = Buffer.from(arr);
-        } finally {
-          clearTimeout(timer);
-        }
-
-        const hash = sha256Hex(buf);
-        const mediaAssetId = newId();
-        const fname = data.filename || path.basename(safeUrl.pathname) || 'remote_video.mp4';
-        const objectKey = `workspaces/${workspaceId}/${mediaAssetId}.mp4`;
-        const retHours = data.retentionHours ?? 168;
-        const expiresAt = new Date(Date.now() + retHours * 3600 * 1000).toISOString();
-        const infra = getInfraStatus();
-
-        if (infra.r2Configured) {
-          const presign = await createPresignedUpload({
-            objectKey,
-            contentType: mimeType,
-            fileSizeBytes: buf.byteLength,
-            baseUrl: getPreviewOrigin(req),
-            mediaAssetId,
-          });
-          const putResp = await fetch(presign.uploadUrl, {
-            method: 'PUT',
-            headers: {
-              'Content-Type': mimeType,
-              'Content-Length': String(buf.byteLength),
-            },
-            body: new Uint8Array(buf),
-            signal: AbortSignal.timeout(45_000),
-          });
-          if (!putResp.ok) {
-            throw new Error(`Gagal menyimpan video remote ke Cloudflare R2 (HTTP ${putResp.status}).`);
-          }
-        } else {
-          const localPath = resolveSafeLocalPath(objectKey);
-          fs.writeFileSync(localPath, buf);
-        }
-
-        db.prepare(
-          `INSERT INTO media_assets (
-            id, workspace_id, storage_provider, object_key, original_filename, mime_type,
-            file_size_bytes, sha256_hash, duration_seconds, width, height, source_type,
-            source_url, retention_hours, expires_at, status, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'remote_url', ?, ?, ?, 'ready', ?, ?)`
-        ).run(
-          mediaAssetId,
-          workspaceId,
-          infra.r2Configured ? 'r2' : 'local_preview',
-          objectKey,
-          fname,
-          mimeType,
-          buf.byteLength,
-          hash,
-          data.durationSeconds ?? null,
-          data.width ?? null,
-          data.height ?? null,
-          safeUrl.toString(),
-          retHours,
-          expiresAt,
-          ts,
-          ts
-        );
-        await syncAfterWrite(workspaceId);
-        await notifyTelegramVideoReceived(workspaceId, {
-          mediaAssetId,
-          filename: fname,
-          sourceType: 'remote_url',
-          fileSizeBytes: buf.byteLength,
-          durationSeconds: data.durationSeconds ?? null,
-        }).catch(() => {});
-
-        res.json({ mediaAssetId, status: 'ready', sha256Hash: hash, fileSizeBytes: buf.byteLength });
-        return;
-      } catch (err) {
-        res.status(400).json({ error: err instanceof Error ? err.message : 'Gagal memproses URL video remote.' });
+      if (!r) {
+        res.status(404).json({ error: 'Aset media tidak ditemukan.' });
         return;
       }
-    }
 
-    if (!data.mediaAssetId) {
-      res.status(400).json({ error: 'Harus menyertakan mediaAssetId atau remoteUrl.' });
-      return;
-    }
+      const sourceType = String(r.source_type || 'manual');
+      const sourceLabel = sourceType === 'manual' ? 'Manual Upload' : 'Muse AI';
+      const w = r.width !== null && r.width !== undefined ? Number(r.width) : null;
+      const h = r.height !== null && r.height !== undefined ? Number(r.height) : null;
 
-    const asset = db
-      .prepare(`SELECT * FROM media_assets WHERE id = ? AND workspace_id = ?`)
-      .get(data.mediaAssetId, workspaceId) as
-      | {
-          id: string;
-          storage_provider: string;
-          object_key: string;
-          sha256_hash: string;
-          original_filename: string;
-          source_type: string;
-          duration_seconds: number | null;
+      res.json({
+        item: {
+          id: String(r.id),
+          mediaAssetId: String(r.id),
+          title: (r.title as string) || cleanDefaultTitle(String(r.original_filename || 'video')),
+          original_filename: String(r.original_filename),
+          caption: String(r.caption || ''),
+          hashtags: String(r.hashtags || ''),
+          tags: String(r.tags || ''),
+          mime_type: String(r.mime_type),
+          file_size_bytes: Number(r.file_size_bytes || 0),
+          sha256_hash: String(r.sha256_hash || ''),
+          duration_seconds:
+            r.duration_seconds !== null && r.duration_seconds !== undefined ? Number(r.duration_seconds) : null,
+          width: w,
+          height: h,
+          aspect_ratio: computeAspectRatioLabel(w, h),
+          source_type: sourceType,
+          source_label: sourceLabel,
+          storage_provider: String(r.storage_provider || 'r2'),
+          status: String(r.status || 'ready'),
+          storage_status: String(r.storage_status || (r.deleted_at ? 'deleted' : 'available')),
+          protect_from_auto_delete: Boolean(r.protect_from_auto_delete),
+          retention_hours: Number(r.retention_hours ?? 0),
+          expires_at: (r.expires_at as string) ?? null,
+          deleted_at: (r.deleted_at as string) ?? null,
+          created_at: String(r.created_at),
+          updated_at: String(r.updated_at),
+        },
+      });
+    }
+  );
+
+  router.post(
+    '/media/presign',
+    requireApiKey(['media:write', 'media:upload']),
+    async (req: AuthedApiRequest, res) => {
+      const parsed = presignSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Input presign tidak valid.', details: parsed.error.flatten() });
+        return;
+      }
+
+      const workspaceId = req.apiKey!.workspace_id;
+      const filename = parsed.data.filename;
+      const contentType = parsed.data.contentType || parsed.data.content_type || 'video/mp4';
+      const fileSizeBytes = parsed.data.fileSizeBytes ?? parsed.data.file_size_bytes ?? 0;
+      const sha256Hash = parsed.data.sha256Hash ?? parsed.data.sha256_hash;
+      const durationSeconds = parsed.data.durationSeconds ?? parsed.data.duration_seconds ?? null;
+      const width = parsed.data.width ?? null;
+      const height = parsed.data.height ?? null;
+      const requestedRetention = parsed.data.retentionHours ?? parsed.data.retention_hours;
+
+      const ext = path.extname(filename).replace(/[^a-zA-Z0-9.]/g, '') || '.mp4';
+      const mediaAssetId = newId();
+      const objectKey = `workspaces/${workspaceId}/${mediaAssetId}${ext}`;
+      const ts = nowIso();
+
+      const policy = getWorkspaceRetentionPolicy(workspaceId);
+      const { retentionHours: policyHours, expiresAt: policyExpiresAt } = computeExpirationForRetention(policy);
+      const retHours = requestedRetention ?? policyHours;
+      const expiresAt =
+        requestedRetention !== undefined
+          ? new Date(Date.now() + requestedRetention * 3600 * 1000).toISOString()
+          : policyExpiresAt;
+      const title = (parsed.data.title || '').trim() || cleanDefaultTitle(filename);
+
+      const presigned = await createPresignedUpload({
+        objectKey,
+        contentType,
+        fileSizeBytes,
+        baseUrl: getPreviewOrigin(req),
+        mediaAssetId,
+      });
+
+      db.prepare(
+        `INSERT INTO media_assets (
+          id, workspace_id, storage_provider, object_key, original_filename, title, mime_type,
+          file_size_bytes, sha256_hash, duration_seconds, width, height, source_type,
+          retention_hours, expires_at, status, storage_status, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'muse_agent', ?, ?, 'pending_upload', 'pending_upload', ?, ?)`
+      ).run(
+        mediaAssetId,
+        workspaceId,
+        presigned.storageProvider,
+        objectKey,
+        filename,
+        title,
+        contentType,
+        fileSizeBytes,
+        sha256Hash || `pending-${mediaAssetId}`,
+        durationSeconds,
+        width,
+        height,
+        retHours,
+        expiresAt,
+        ts,
+        ts
+      );
+      await upsertMediaAssetAuthoritative(mediaAssetId).catch(() => undefined);
+      await syncAfterWrite(workspaceId);
+
+      res.json({
+        mediaAssetId,
+        media_asset_id: mediaAssetId,
+        objectKey,
+        object_key: objectKey,
+        storageProvider: presigned.storageProvider,
+        storage_provider: presigned.storageProvider,
+        uploadUrl: presigned.uploadUrl,
+        upload_url: presigned.uploadUrl,
+        method: presigned.method,
+        expiresInSeconds: 900,
+      });
+    }
+  );
+
+  router.post(
+    '/media/complete',
+    requireApiKey(['media:write', 'media:upload']),
+    async (req: AuthedApiRequest, res) => {
+      const parsed = completeSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Input tidak valid.', details: parsed.error.flatten() });
+        return;
+      }
+
+      const workspaceId = req.apiKey!.workspace_id;
+      const data = parsed.data;
+      const remoteUrl = data.remoteUrl || data.remote_url;
+      const mediaAssetIdInput = data.mediaAssetId || data.media_asset_id;
+      const durationInput = data.durationSeconds ?? data.duration_seconds;
+      const sha256Input = data.sha256Hash ?? data.sha256_hash;
+      const retentionInput = data.retentionHours ?? data.retention_hours;
+      const ts = nowIso();
+
+      if (remoteUrl) {
+        try {
+          const safeUrl = await validateExternalUrl(remoteUrl, false);
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 30_000);
+          let buf: Buffer;
+          let mimeType = 'video/mp4';
+          try {
+            const resp = await fetch(safeUrl.toString(), { signal: controller.signal, redirect: 'error' });
+            if (!resp.ok) {
+              res.status(400).json({ error: `Gagal mengunduh URL remote (${resp.status}).` });
+              return;
+            }
+            const cType = resp.headers.get('content-type') || '';
+            if (!cType.startsWith('video/')) {
+              res.status(400).json({ error: 'URL remote harus mengembalikan tipe konten video/*.' });
+              return;
+            }
+            mimeType = cType.split(';')[0].trim();
+            const cLen = Number(resp.headers.get('content-length') || 0);
+            if (cLen > 500 * 1024 * 1024) {
+              res.status(413).json({ error: 'Ukuran video melebihi batas maksimum 500MB.' });
+              return;
+            }
+            const arr = new Uint8Array(await resp.arrayBuffer());
+            if (arr.byteLength === 0 || arr.byteLength > 500 * 1024 * 1024) {
+              res.status(400).json({ error: 'Ukuran konten video tidak valid.' });
+              return;
+            }
+            buf = Buffer.from(arr);
+          } finally {
+            clearTimeout(timer);
+          }
+
+          const hash = sha256Hex(buf);
+          const mediaAssetId = newId();
+          const fname = data.filename || path.basename(safeUrl.pathname) || 'remote_video.mp4';
+          const title = (data.title || '').trim() || cleanDefaultTitle(fname);
+          const objectKey = `workspaces/${workspaceId}/${mediaAssetId}.mp4`;
+          const policy = getWorkspaceRetentionPolicy(workspaceId);
+          const { retentionHours: policyHours, expiresAt: policyExpiresAt } = computeExpirationForRetention(policy);
+          const retHours = retentionInput ?? policyHours;
+          const expiresAt =
+            retentionInput !== undefined
+              ? new Date(Date.now() + retentionInput * 3600 * 1000).toISOString()
+              : policyExpiresAt;
+          const infra = getInfraStatus();
+
+          if (infra.r2Configured) {
+            const presign = await createPresignedUpload({
+              objectKey,
+              contentType: mimeType,
+              fileSizeBytes: buf.byteLength,
+              baseUrl: getPreviewOrigin(req),
+              mediaAssetId,
+            });
+            const putResp = await fetch(presign.uploadUrl, {
+              method: 'PUT',
+              headers: {
+                'Content-Type': mimeType,
+                'Content-Length': String(buf.byteLength),
+              },
+              body: new Uint8Array(buf),
+              signal: AbortSignal.timeout(45_000),
+            });
+            if (!putResp.ok) {
+              throw new Error(`Gagal menyimpan video remote ke Cloudflare R2 (HTTP ${putResp.status}).`);
+            }
+          } else {
+            const localPath = resolveSafeLocalPath(objectKey);
+            fs.writeFileSync(localPath, buf);
+          }
+
+          db.prepare(
+            `INSERT INTO media_assets (
+              id, workspace_id, storage_provider, object_key, original_filename, title, mime_type,
+              file_size_bytes, sha256_hash, duration_seconds, width, height, source_type,
+              source_url, retention_hours, expires_at, status, storage_status, storage_verified_at,
+              created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'remote_url', ?, ?, ?, 'ready', 'available', ?, ?, ?)`
+          ).run(
+            mediaAssetId,
+            workspaceId,
+            infra.r2Configured ? 'r2' : 'local_preview',
+            objectKey,
+            fname,
+            title,
+            mimeType,
+            buf.byteLength,
+            hash,
+            durationInput ?? null,
+            data.width ?? null,
+            data.height ?? null,
+            safeUrl.toString(),
+            retHours,
+            expiresAt,
+            ts,
+            ts,
+            ts
+          );
+          await upsertMediaAssetAuthoritative(mediaAssetId).catch(() => undefined);
+          await recordMediaAuditLog({
+            workspaceId,
+            mediaAssetId,
+            actorId: req.apiKey?.id || null,
+            actorType: 'muse_agent',
+            action: 'upload_completed',
+            status: 'success',
+            summary: `Video Muse AI (URL remote) "${title}" berhasil disimpan (${buf.byteLength} byte).`,
+            details: { filename: fname, sizeBytes: buf.byteLength, sourceType: 'remote_url' },
+          });
+          await syncAfterWrite(workspaceId);
+          await notifyTelegramVideoReceived(workspaceId, {
+            mediaAssetId,
+            filename: fname,
+            sourceType: 'remote_url',
+            fileSizeBytes: buf.byteLength,
+            durationSeconds: durationInput ?? null,
+          }).catch(() => {});
+
+          res.json({
+            mediaAssetId,
+            media_asset_id: mediaAssetId,
+            status: 'ready',
+            storageStatus: 'available',
+            sha256Hash: hash,
+            fileSizeBytes: buf.byteLength,
+          });
+          return;
+        } catch (err) {
+          res.status(400).json({ error: err instanceof Error ? err.message : 'Gagal memproses URL video remote.' });
+          return;
         }
-      | undefined;
+      }
 
-    if (!asset) {
-      res.status(404).json({ error: 'Aset media tidak ditemukan.' });
-      return;
+      if (!mediaAssetIdInput) {
+        res.status(400).json({ error: 'Harus menyertakan mediaAssetId atau remoteUrl.' });
+        return;
+      }
+
+      const asset = db
+        .prepare(`SELECT * FROM media_assets WHERE id = ? AND workspace_id = ?`)
+        .get(mediaAssetIdInput, workspaceId) as
+        | {
+            id: string;
+            storage_provider: string;
+            object_key: string;
+            sha256_hash: string;
+            original_filename: string;
+            title: string | null;
+            source_type: string;
+            duration_seconds: number | null;
+          }
+        | undefined;
+
+      if (!asset) {
+        res.status(404).json({ error: 'Aset media tidak ditemukan.' });
+        return;
+      }
+
+      const verified = await verifyStoredObject({
+        storageProvider: asset.storage_provider,
+        objectKey: asset.object_key,
+      });
+      if (!verified.exists) {
+        res.status(400).json({ error: 'File video belum ditemukan di penyimpanan sementara.' });
+        return;
+      }
+
+      db.prepare(
+        `UPDATE media_assets
+         SET status = 'ready',
+             storage_status = 'available',
+             storage_verified_at = ?,
+             title = COALESCE(NULLIF(?, ''), title, ?),
+             duration_seconds = COALESCE(?, duration_seconds),
+             width = COALESCE(?, width),
+             height = COALESCE(?, height),
+             sha256_hash = COALESCE(?, sha256_hash),
+             file_size_bytes = COALESCE(?, file_size_bytes),
+             updated_at = ?
+         WHERE id = ?`
+      ).run(
+        ts,
+        data.title?.trim() || '',
+        cleanDefaultTitle(asset.original_filename),
+        durationInput ?? null,
+        data.width ?? null,
+        data.height ?? null,
+        sha256Input ?? null,
+        verified.sizeBytes ?? null,
+        ts,
+        asset.id
+      );
+
+      await upsertMediaAssetAuthoritative(asset.id).catch(() => undefined);
+      await recordMediaAuditLog({
+        workspaceId,
+        mediaAssetId: asset.id,
+        actorId: req.apiKey?.id || null,
+        actorType: 'muse_agent',
+        action: 'upload_completed',
+        status: 'success',
+        summary: `Video Muse AI "${asset.title || asset.original_filename}" selesai diunggah dan terverifikasi.`,
+        details: { filename: asset.original_filename, sizeBytes: verified.sizeBytes ?? null },
+      });
+
+      if (IS_SERVERLESS) {
+        await flushPendingSync(workspaceId).catch(() => undefined);
+      } else {
+        scheduleBackgroundSync(workspaceId);
+      }
+
+      await notifyTelegramVideoReceived(workspaceId, {
+        mediaAssetId: asset.id,
+        filename: asset.original_filename,
+        sourceType: asset.source_type || 'muse_agent',
+        fileSizeBytes: verified.sizeBytes ?? null,
+        durationSeconds: durationInput ?? asset.duration_seconds ?? null,
+      }).catch(() => {});
+
+      res.json({
+        mediaAssetId: asset.id,
+        media_asset_id: asset.id,
+        status: 'ready',
+        storageStatus: 'available',
+        fileSizeBytes: verified.sizeBytes,
+      });
     }
-
-    const verified = await verifyStoredObject({
-      storageProvider: asset.storage_provider,
-      objectKey: asset.object_key,
-    });
-    if (!verified.exists) {
-      res.status(400).json({ error: 'File video belum ditemukan di penyimpanan sementara.' });
-      return;
-    }
-
-    db.prepare(
-      `UPDATE media_assets
-       SET status = 'ready',
-           duration_seconds = COALESCE(?, duration_seconds),
-           width = COALESCE(?, width),
-           height = COALESCE(?, height),
-           sha256_hash = COALESCE(?, sha256_hash),
-           file_size_bytes = COALESCE(?, file_size_bytes),
-           updated_at = ?
-       WHERE id = ?`
-    ).run(
-      data.durationSeconds ?? null,
-      data.width ?? null,
-      data.height ?? null,
-      data.sha256Hash ?? null,
-      verified.sizeBytes ?? null,
-      ts,
-      asset.id
-    );
-    if (IS_SERVERLESS) {
-      await flushPendingSync(workspaceId).catch(() => undefined);
-    } else {
-      scheduleBackgroundSync(workspaceId);
-    }
-
-    await notifyTelegramVideoReceived(workspaceId, {
-      mediaAssetId: asset.id,
-      filename: asset.original_filename,
-      sourceType: asset.source_type || 'muse_agent',
-      fileSizeBytes: verified.sizeBytes ?? null,
-      durationSeconds: data.durationSeconds ?? asset.duration_seconds ?? null,
-    }).catch(() => {});
-
-    res.json({ mediaAssetId: asset.id, status: 'ready', fileSizeBytes: verified.sizeBytes });
-  });
+  );
 
   const TERMINAL_JOB_STATUSES = new Set(['Published', 'Failed', 'Cancelled', 'Action Required']);
   const IN_PROGRESS_JOB_STATUSES = new Set([

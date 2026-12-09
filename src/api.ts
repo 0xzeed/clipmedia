@@ -262,3 +262,195 @@ export function extractVideoMetadata(
     };
   });
 }
+
+export function extractVideoMetadataAndThumbnail(file: File): Promise<{
+  durationSeconds: number;
+  width: number;
+  height: number;
+  aspectRatio: string | null;
+  previewUrl: string;
+  thumbnailBlob: Blob | null;
+  thumbnailPreviewUrl: string | null;
+}> {
+  return new Promise((resolve) => {
+    const previewUrl = URL.createObjectURL(file);
+    const video = document.createElement('video');
+    video.preload = 'metadata';
+    video.muted = true;
+    video.playsInline = true;
+    video.src = previewUrl;
+
+    let settled = false;
+    const finish = (
+      durationSeconds: number,
+      width: number,
+      height: number,
+      thumbnailBlob: Blob | null
+    ) => {
+      if (settled) return;
+      settled = true;
+      let aspectRatio: string | null = null;
+      if (width > 0 && height > 0) {
+        const r = width / height;
+        if (Math.abs(r - 9 / 16) < 0.04) aspectRatio = '9:16';
+        else if (Math.abs(r - 16 / 9) < 0.04) aspectRatio = '16:9';
+        else if (Math.abs(r - 1) < 0.04) aspectRatio = '1:1';
+        else if (Math.abs(r - 4 / 5) < 0.04) aspectRatio = '4:5';
+        else aspectRatio = `${r.toFixed(2)}:1`;
+      }
+      resolve({
+        durationSeconds,
+        width,
+        height,
+        aspectRatio,
+        previewUrl,
+        thumbnailBlob,
+        thumbnailPreviewUrl: thumbnailBlob ? URL.createObjectURL(thumbnailBlob) : null,
+      });
+    };
+
+    const timeout = window.setTimeout(() => {
+      finish(
+        Number.isFinite(video.duration) ? Number(video.duration.toFixed(2)) : 0,
+        video.videoWidth || 0,
+        video.videoHeight || 0,
+        null
+      );
+    }, 6500);
+
+    const captureFrame = () => {
+      try {
+        const vw = video.videoWidth || 0;
+        const vh = video.videoHeight || 0;
+        const dur = Number.isFinite(video.duration) ? Number(video.duration.toFixed(2)) : 0;
+        if (vw <= 0 || vh <= 0) {
+          window.clearTimeout(timeout);
+          finish(dur, vw, vh, null);
+          return;
+        }
+        const maxDim = 640;
+        const scale = Math.min(1, maxDim / Math.max(vw, vh));
+        const cw = Math.max(1, Math.round(vw * scale));
+        const ch = Math.max(1, Math.round(vh * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = cw;
+        canvas.height = ch;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          window.clearTimeout(timeout);
+          finish(dur, vw, vh, null);
+          return;
+        }
+        ctx.drawImage(video, 0, 0, cw, ch);
+        canvas.toBlob(
+          (blob) => {
+            window.clearTimeout(timeout);
+            finish(dur, vw, vh, blob);
+          },
+          'image/jpeg',
+          0.82
+        );
+      } catch {
+        window.clearTimeout(timeout);
+        finish(
+          Number.isFinite(video.duration) ? Number(video.duration.toFixed(2)) : 0,
+          video.videoWidth || 0,
+          video.videoHeight || 0,
+          null
+        );
+      }
+    };
+
+    video.onloadedmetadata = () => {
+      const dur = Number.isFinite(video.duration) ? video.duration : 0;
+      const targetTime = dur > 1.2 ? Math.min(1.0, dur * 0.12) : 0;
+      if (targetTime > 0) {
+        video.onseeked = captureFrame;
+        try {
+          video.currentTime = targetTime;
+        } catch {
+          video.onloadeddata = captureFrame;
+        }
+      } else {
+        video.onloadeddata = captureFrame;
+      }
+    };
+
+    video.onerror = () => {
+      window.clearTimeout(timeout);
+      finish(0, 0, 0, null);
+    };
+  });
+}
+
+export function uploadBlobWithProgress(params: {
+  url: string;
+  blob: Blob;
+  contentType: string;
+  onProgress?: (loadedBytes: number, totalBytes: number, pct: number) => void;
+  signal?: AbortSignal;
+}): Promise<void> {
+  const { url, blob, contentType, onProgress, signal } = params;
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Unggahan dibatalkan oleh pengguna.', 'AbortError'));
+      return;
+    }
+
+    const xhr = new XMLHttpRequest();
+    xhr.open('PUT', url, true);
+    xhr.setRequestHeader('Content-Type', contentType || 'application/octet-stream');
+
+    const onAbort = () => {
+      xhr.abort();
+      reject(new DOMException('Unggahan dibatalkan oleh pengguna.', 'AbortError'));
+    };
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    const cleanup = () => {
+      if (signal) {
+        signal.removeEventListener('abort', onAbort);
+      }
+    };
+
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable && onProgress) {
+        const pct = Math.min(100, Math.round((ev.loaded / Math.max(1, ev.total)) * 100));
+        onProgress(ev.loaded, ev.total, pct);
+      }
+    };
+
+    xhr.onload = () => {
+      cleanup();
+      if (xhr.status >= 200 && xhr.status < 300) {
+        if (onProgress) onProgress(blob.size, blob.size, 100);
+        resolve();
+      } else {
+        reject(
+          new Error(
+            `Unggahan langsung ke penyimpanan gagal (HTTP ${xhr.status}). Periksa kebijakan CORS bucket Cloudflare R2 jika terjadi di produksi.`
+          )
+        );
+      }
+    };
+
+    xhr.onerror = () => {
+      cleanup();
+      reject(
+        new Error(
+          'Koneksi unggahan ke penyimpanan terputus atau diblokir CORS. Pastikan bucket Cloudflare R2 mengizinkan metode PUT dari domain ini.'
+        )
+      );
+    };
+
+    xhr.onabort = () => {
+      cleanup();
+    };
+
+    xhr.send(blob);
+  });
+}
+

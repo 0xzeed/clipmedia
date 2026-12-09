@@ -30,9 +30,13 @@ import {
 } from '../config.ts';
 import {
   buildR2CorsPolicy,
+  createPresignedThumbnailUpload,
   createPresignedUpload,
   getTemporaryDownloadUrl,
+  getTemporaryDownloadUrlWithMeta,
+  isValidWorkspaceObjectKey,
   resolveSafeLocalPath,
+  sanitizeDownloadFilename,
   testR2Connection,
   verifySignedLocalUploadQuery,
   verifyStoredObject,
@@ -87,13 +91,30 @@ import {
   flushPendingSync,
   hydrateFromSupabase,
   persistNewPostAndJobsAuthoritative,
+  refreshMediaAssetsFromSupabase,
   refreshPublishJobsFromSupabase,
   SupabasePersistenceError,
   syncAfterWriteStrict,
   syncProfilesAndWorkspacesFromSupabase,
   syncPublishJobRowAuthoritative,
   syncWorkspaceToSupabase,
+  upsertMediaAssetAuthoritative,
 } from '../sync.ts';
+import {
+  BLOCKING_MEDIA_JOB_STATUS_SET,
+  cleanDefaultTitle,
+  computeExpirationForRetention,
+  createSignedLocalMediaQuery,
+  getActiveMediaJobReferences,
+  getMediaLibraryData,
+  getWorkspaceRetentionPolicy,
+  previewManualStorageCleanup,
+  reconcileWorkspaceStorage,
+  recordMediaAuditLog,
+  safeDeleteMediaAsset,
+  verifySignedLocalMediaQuery,
+} from '../mediaLibrary.ts';
+import type { MediaLibraryQueryOptions, MediaRetentionMode } from '../mediaLibrary.ts';
 import {
   deleteTelegramConfig,
   getTelegramIntegrationState,
@@ -1055,18 +1076,144 @@ export function createAppRouter(): express.Router {
   );
 
   // =========================================================================
-  // SIGNED MEDIA PREVIEW ROUTE (FOR VIDEO PLAYER & THUMBNAILS)
+  // LOCAL PREVIEW DIRECT THUMBNAIL UPLOAD (FALLBACK WHEN R2 NOT CONFIGURED)
+  // =========================================================================
+  router.put(
+    '/media/local-thumbnail-upload/:mediaAssetId',
+    express.raw({ type: '*/*', limit: '10mb' }),
+    (req, res) => {
+      const authHeader = req.headers.authorization || '';
+      const bearerSession = authHeader.startsWith('Bearer ')
+        ? verifySessionToken(authHeader.slice(7).trim())
+        : null;
+      const validSignedQuery = verifySignedLocalUploadQuery(
+        req.params.mediaAssetId,
+        req.query.exp,
+        req.query.sig
+      );
+
+      if (!bearerSession && !validSignedQuery) {
+        res.status(401).json({ error: 'Token unggahan thumbnail lokal tidak valid atau kedaluwarsa.' });
+        return;
+      }
+
+      const asset = db
+        .prepare(
+          `SELECT id, workspace_id, thumbnail_object_key, storage_provider
+           FROM media_assets WHERE id = ? AND deleted_at IS NULL`
+        )
+        .get(req.params.mediaAssetId) as
+        | { id: string; workspace_id: string; thumbnail_object_key: string | null; storage_provider: string }
+        | undefined;
+
+      if (
+        !asset ||
+        !asset.thumbnail_object_key ||
+        asset.storage_provider !== 'local_preview' ||
+        (bearerSession && asset.workspace_id !== bearerSession.workspaceId)
+      ) {
+        res.status(404).json({ error: 'Target unggahan thumbnail sementara tidak ditemukan.' });
+        return;
+      }
+
+      const body = req.body as Buffer;
+      if (!Buffer.isBuffer(body) || body.byteLength === 0) {
+        res.status(400).json({ error: 'Berkas thumbnail kosong.' });
+        return;
+      }
+
+      const localPath = resolveSafeLocalPath(asset.thumbnail_object_key);
+      fs.writeFileSync(localPath, body);
+      res.status(200).json({ ok: true, sizeBytes: body.byteLength });
+    }
+  );
+
+  // =========================================================================
+  // SIGNED MEDIA THUMBNAIL ROUTE (LOCAL PREVIEW / R2 REDIRECT)
+  // =========================================================================
+  router.get('/media/thumbnail/:mediaAssetId', async (req, res) => {
+    const authHeader = req.headers.authorization || '';
+    const bearerSession = authHeader.startsWith('Bearer ')
+      ? verifySessionToken(authHeader.slice(7).trim())
+      : null;
+    const validSignedQuery = verifySignedLocalMediaQuery(
+      'thumbnail',
+      req.params.mediaAssetId,
+      req.query.exp,
+      req.query.sig
+    );
+
+    if (!bearerSession && !validSignedQuery) {
+      res.status(401).json({ error: 'Token thumbnail media tidak valid atau kedaluwarsa.' });
+      return;
+    }
+
+    const asset = db
+      .prepare(
+        `SELECT id, workspace_id, storage_provider, thumbnail_object_key, deleted_at
+         FROM media_assets WHERE id = ? AND deleted_at IS NULL`
+      )
+      .get(req.params.mediaAssetId) as
+      | {
+          id: string;
+          workspace_id: string;
+          storage_provider: string;
+          thumbnail_object_key: string | null;
+          deleted_at: string | null;
+        }
+      | undefined;
+
+    if (!asset || !asset.thumbnail_object_key || (bearerSession && asset.workspace_id !== bearerSession.workspaceId)) {
+      res.status(404).json({ error: 'Thumbnail media tidak ditemukan.' });
+      return;
+    }
+
+    if (asset.storage_provider === 'r2') {
+      try {
+        const signed = await getTemporaryDownloadUrlWithMeta({
+          storageProvider: 'r2',
+          objectKey: asset.thumbnail_object_key,
+          baseUrl: getPreviewOrigin(req),
+          mediaAssetId: asset.id,
+          expiresInSeconds: 1800,
+        });
+        res.redirect(302, signed.url);
+      } catch (err) {
+        res.status(502).json({ error: err instanceof Error ? err.message : 'Gagal membuat URL thumbnail R2.' });
+      }
+      return;
+    }
+
+    const localPath = resolveSafeLocalPath(asset.thumbnail_object_key);
+    if (!fs.existsSync(localPath)) {
+      res.status(404).json({ error: 'Berkas thumbnail tidak ditemukan.' });
+      return;
+    }
+
+    const ext = path.extname(asset.thumbnail_object_key).toLowerCase();
+    const contentType = ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg';
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Cache-Control', 'private, max-age=1800');
+    fs.createReadStream(localPath).pipe(res);
+  });
+
+  // =========================================================================
+  // SIGNED MEDIA PREVIEW & ATTACHMENT DOWNLOAD ROUTE
   // =========================================================================
   router.get('/media/preview/:mediaAssetId', async (req, res) => {
     const authHeader = req.headers.authorization || '';
     const bearerSession = authHeader.startsWith('Bearer ')
       ? verifySessionToken(authHeader.slice(7).trim())
       : null;
-    const validSignedQuery = verifySignedLocalPreviewQuery(
-      req.params.mediaAssetId,
-      req.query.exp,
-      req.query.sig
-    );
+    const isDownload = req.query.download === '1' || req.query.download === 'true';
+    const validSignedQuery =
+      verifySignedLocalPreviewQuery(req.params.mediaAssetId, req.query.exp, req.query.sig) ||
+      verifySignedLocalMediaQuery(
+        isDownload ? 'download' : 'preview',
+        req.params.mediaAssetId,
+        req.query.exp,
+        req.query.sig
+      );
 
     if (!bearerSession && !validSignedQuery) {
       res.status(401).json({ error: 'Token pratinjau media tidak valid atau sudah kedaluwarsa.' });
@@ -1075,7 +1222,7 @@ export function createAppRouter(): express.Router {
 
     const asset = db
       .prepare(
-        `SELECT id, workspace_id, storage_provider, object_key, mime_type, deleted_at
+        `SELECT id, workspace_id, storage_provider, object_key, original_filename, mime_type, deleted_at
          FROM media_assets WHERE id = ? AND deleted_at IS NULL`
       )
       .get(req.params.mediaAssetId) as
@@ -1084,6 +1231,7 @@ export function createAppRouter(): express.Router {
           workspace_id: string;
           storage_provider: string;
           object_key: string;
+          original_filename: string;
           mime_type: string;
           deleted_at: string | null;
         }
@@ -1101,6 +1249,8 @@ export function createAppRouter(): express.Router {
           objectKey: asset.object_key,
           baseUrl: getPreviewOrigin(req),
           mediaAssetId: asset.id,
+          expiresInSeconds: isDownload ? 600 : 1800,
+          downloadFilename: isDownload ? asset.original_filename : null,
         });
         res.redirect(302, signedR2Url);
       } catch (err) {
@@ -1123,6 +1273,12 @@ export function createAppRouter(): express.Router {
     res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('Content-Type', mimeType);
     res.setHeader('Cache-Control', 'private, max-age=300');
+    if (isDownload) {
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${sanitizeDownloadFilename(asset.original_filename)}"`
+      );
+    }
 
     if (range) {
       const match = /^bytes=(\d+)-(\d*)$/.exec(range);
@@ -1257,8 +1413,340 @@ export function createAppRouter(): express.Router {
   });
 
   // =========================================================================
-  // MEDIA PRESIGN, DUPLICATE CHECK, COMPLETE & STORAGE CLEANUP
+  // MEDIA LIBRARY, STORAGE MANAGEMENT, RECONCILIATION & MANUAL PUBLISHING
   // =========================================================================
+  router.get('/media/library', async (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    if (getInfraStatus().supabaseConfigured) {
+      await refreshMediaAssetsFromSupabase(wsId).catch(() => undefined);
+    }
+
+    const query: MediaLibraryQueryOptions = {
+      search: typeof req.query.search === 'string' ? req.query.search : undefined,
+      source: (typeof req.query.source === 'string' ? req.query.source : 'all') as MediaLibraryQueryOptions['source'],
+      publicationStatus: (typeof req.query.publicationStatus === 'string'
+        ? req.query.publicationStatus
+        : 'all') as MediaLibraryQueryOptions['publicationStatus'],
+      storageStatus: (typeof req.query.storageStatus === 'string'
+        ? req.query.storageStatus
+        : 'active') as MediaLibraryQueryOptions['storageStatus'],
+      dateFrom: typeof req.query.dateFrom === 'string' ? req.query.dateFrom : undefined,
+      dateTo: typeof req.query.dateTo === 'string' ? req.query.dateTo : undefined,
+      sizeFilter: (typeof req.query.sizeFilter === 'string'
+        ? req.query.sizeFilter
+        : 'all') as MediaLibraryQueryOptions['sizeFilter'],
+      sortBy: (typeof req.query.sortBy === 'string'
+        ? req.query.sortBy
+        : 'created_desc') as MediaLibraryQueryOptions['sortBy'],
+      page: Number(req.query.page || 1) || 1,
+      pageSize: Number(req.query.pageSize || 24) || 24,
+    };
+
+    try {
+      const data = await getMediaLibraryData({
+        workspaceId: wsId,
+        baseUrl: getPreviewOrigin(req),
+        query,
+      });
+      res.json(data);
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal memuat daftar Pustaka Media.');
+    }
+  });
+
+  router.get('/media/storage-stats', async (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    if (getInfraStatus().supabaseConfigured) {
+      await refreshMediaAssetsFromSupabase(wsId).catch(() => undefined);
+    }
+    try {
+      const data = await getMediaLibraryData({
+        workspaceId: wsId,
+        baseUrl: getPreviewOrigin(req),
+        query: { page: 1, pageSize: 1 },
+      });
+      res.json({ stats: data.stats, retentionPolicy: data.stats.retentionPolicy });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal memuat statistik penyimpanan R2.');
+    }
+  });
+
+  router.get('/media/audit-logs', (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    const limit = Math.max(1, Math.min(200, Number(req.query.limit || 60) || 60));
+    const rows = db
+      .prepare(
+        `SELECT id, media_asset_id, actor_id, actor_type, action, status, summary, details_json, created_at
+         FROM media_audit_logs
+         WHERE workspace_id = ?
+         ORDER BY created_at DESC
+         LIMIT ?`
+      )
+      .all(wsId, limit) as Array<{
+      id: string;
+      media_asset_id: string | null;
+      actor_id: string | null;
+      actor_type: string;
+      action: string;
+      status: string;
+      summary: string;
+      details_json: string;
+      created_at: string;
+    }>;
+
+    res.json({
+      logs: rows.map((r) => {
+        let details: Record<string, unknown> = {};
+        try {
+          details = JSON.parse(r.details_json || '{}') as Record<string, unknown>;
+        } catch {
+          details = {};
+        }
+        return {
+          id: r.id,
+          mediaAssetId: r.media_asset_id,
+          actorId: r.actor_id,
+          actorType: r.actor_type,
+          action: r.action,
+          status: r.status,
+          summary: r.summary,
+          details,
+          createdAt: r.created_at,
+        };
+      }),
+    });
+  });
+
+  router.put('/media/retention-policy', async (req: AuthedRequest, res) => {
+    const schema = z.object({
+      mode: z.enum(['indefinite', '7d', '14d', '30d', 'custom']),
+      customDays: z.number().int().min(1).max(3650).nullable().optional(),
+      autoCleanupEnabled: z.boolean().optional(),
+      applyToExisting: z.boolean().optional().default(false),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Konfigurasi retensi tidak valid.', details: parsed.error.flatten() });
+      return;
+    }
+
+    const wsId = req.session!.workspaceId;
+    const { mode, customDays, autoCleanupEnabled, applyToExisting } = parsed.data;
+    const resolvedDays = mode === 'custom' ? Math.max(1, Math.min(3650, customDays ?? 14)) : null;
+    const effectiveAutoCleanup = mode === 'indefinite' ? false : (autoCleanupEnabled ?? true);
+    const defaultRetentionHours =
+      mode === '7d'
+        ? 7 * 24
+        : mode === '14d'
+          ? 14 * 24
+          : mode === '30d'
+            ? 30 * 24
+            : mode === 'custom'
+              ? (resolvedDays || 14) * 24
+              : 0;
+    const ts = nowIso();
+
+    db.prepare(
+      `UPDATE app_settings
+       SET media_retention_mode = ?,
+           media_retention_days = ?,
+           default_retention_hours = ?,
+           auto_cleanup_enabled = ?,
+           updated_at = ?
+       WHERE workspace_id = ?`
+    ).run(mode, resolvedDays, defaultRetentionHours, effectiveAutoCleanup ? 1 : 0, ts, wsId);
+
+    const policy = getWorkspaceRetentionPolicy(wsId);
+    let updatedExistingCount = 0;
+
+    if (applyToExisting) {
+      const existingAssets = db
+        .prepare(
+          `SELECT id, created_at, protect_from_auto_delete
+           FROM media_assets
+           WHERE workspace_id = ? AND deleted_at IS NULL AND COALESCE(protect_from_auto_delete, 0) = 0`
+        )
+        .all(wsId) as Array<{ id: string; created_at: string; protect_from_auto_delete: number }>;
+
+      for (const a of existingAssets) {
+        const baseMs = new Date(a.created_at).getTime();
+        const safeBaseMs = Number.isFinite(baseMs) ? baseMs : Date.now();
+        const { retentionHours, expiresAt } = computeExpirationForRetention(policy, safeBaseMs);
+        db.prepare(
+          `UPDATE media_assets SET retention_hours = ?, expires_at = ?, updated_at = ? WHERE id = ?`
+        ).run(retentionHours, expiresAt, ts, a.id);
+        updatedExistingCount += 1;
+      }
+    }
+
+    await recordMediaAuditLog({
+      workspaceId: wsId,
+      mediaAssetId: null,
+      actorId: req.session!.userId,
+      actorType: 'super_admin',
+      action: 'retention_policy_updated',
+      status: 'success',
+      summary: `Kebijakan retensi diperbarui ke mode "${mode}"${
+        resolvedDays ? ` (${resolvedDays} hari)` : ''
+      }${applyToExisting ? ` dan diterapkan ke ${updatedExistingCount} file` : ''}.`,
+      details: { mode, customDays: resolvedDays, autoCleanupEnabled: effectiveAutoCleanup, updatedExistingCount },
+    });
+
+    try {
+      await syncAfterWriteStrict(wsId);
+      res.json({
+        ok: true,
+        retentionPolicy: policy,
+        updatedExistingCount,
+      });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal menyimpan kebijakan retensi ke Supabase.');
+    }
+  });
+
+  router.get('/media/cleanup/preview', async (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    if (getInfraStatus().supabaseConfigured) {
+      await refreshMediaAssetsFromSupabase(wsId).catch(() => undefined);
+    }
+    try {
+      const preview = await previewManualStorageCleanup(wsId, getPreviewOrigin(req));
+      res.json(preview);
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal memuat pratinjau pembersihan penyimpanan.');
+    }
+  });
+
+  router.post('/media/cleanup/execute', async (req: AuthedRequest, res) => {
+    const schema = z.object({
+      confirmed: z.boolean(),
+      mediaAssetIds: z.array(z.string().uuid()).max(200).optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success || !parsed.data.confirmed) {
+      res.status(400).json({ error: 'Konfirmasi eksplisit diperlukan sebelum menjalankan pembersihan manual.' });
+      return;
+    }
+
+    const wsId = req.session!.workspaceId;
+    try {
+      const preview = await previewManualStorageCleanup(wsId, getPreviewOrigin(req));
+      const allowedCandidateIds = new Set(preview.candidates.map((c) => c.id));
+      const targetIds = parsed.data.mediaAssetIds?.length
+        ? parsed.data.mediaAssetIds.filter((id) => allowedCandidateIds.has(id))
+        : preview.candidates.map((c) => c.id);
+
+      let deletedCount = 0;
+      let blockedCount = 0;
+      let failedCount = 0;
+      const results = [];
+
+      for (const id of targetIds) {
+        const result = await safeDeleteMediaAsset({
+          workspaceId: wsId,
+          mediaAssetId: id,
+          actorId: req.session!.userId,
+          actorType: 'super_admin',
+          reason: 'manual_storage_cleanup',
+        });
+        results.push(result);
+        if (result.deleted) deletedCount += 1;
+        else if (result.blocked) blockedCount += 1;
+        else failedCount += 1;
+      }
+
+      await recordMediaAuditLog({
+        workspaceId: wsId,
+        mediaAssetId: null,
+        actorId: req.session!.userId,
+        actorType: 'super_admin',
+        action: 'manual_cleanup_executed',
+        status: failedCount > 0 ? 'warning' : 'success',
+        summary: `Pembersihan manual selesai: ${deletedCount} dihapus, ${blockedCount} dilindungi, ${failedCount} gagal.`,
+        details: { deletedCount, blockedCount, failedCount, targetCount: targetIds.length },
+      });
+
+      res.json({ ok: failedCount === 0, deletedCount, blockedCount, failedCount, results });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal menjalankan pembersihan penyimpanan manual.');
+    }
+  });
+
+  router.post('/media/reconcile', async (req: AuthedRequest, res) => {
+    const schema = z.object({
+      actions: z
+        .object({
+          fixIncorrectSizes: z.boolean().optional(),
+          markMissingInStorage: z.boolean().optional(),
+          markExpiredPendingAborted: z.boolean().optional(),
+          completeVerifiedPending: z.boolean().optional(),
+          importOrphanedVideos: z.boolean().optional(),
+        })
+        .optional(),
+    });
+    const parsed = schema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Parameter rekonsiliasi tidak valid.' });
+      return;
+    }
+
+    const wsId = req.session!.workspaceId;
+    if (getInfraStatus().supabaseConfigured) {
+      await refreshMediaAssetsFromSupabase(wsId).catch(() => undefined);
+    }
+
+    try {
+      const report = await reconcileWorkspaceStorage({
+        workspaceId: wsId,
+        actorId: req.session!.userId,
+        actions: parsed.data.actions,
+      });
+      res.json({ ok: true, report });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal menjalankan rekonsiliasi penyimpanan Cloudflare R2.');
+    }
+  });
+
+  router.post('/media/bulk-delete', async (req: AuthedRequest, res) => {
+    const schema = z.object({
+      mediaAssetIds: z.array(z.string().uuid()).min(1).max(100),
+      confirmed: z.boolean(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success || !parsed.data.confirmed) {
+      res.status(400).json({ error: 'Konfirmasi eksplisit dan minimal satu media diperlukan untuk hapus massal.' });
+      return;
+    }
+
+    const wsId = req.session!.workspaceId;
+    let deletedCount = 0;
+    let blockedCount = 0;
+    let failedCount = 0;
+    const results = [];
+
+    for (const id of parsed.data.mediaAssetIds) {
+      const result = await safeDeleteMediaAsset({
+        workspaceId: wsId,
+        mediaAssetId: id,
+        actorId: req.session!.userId,
+        actorType: 'super_admin',
+        reason: 'bulk_manual_delete',
+      });
+      results.push(result);
+      if (result.deleted) deletedCount += 1;
+      else if (result.blocked) blockedCount += 1;
+      else failedCount += 1;
+    }
+
+    res.json({
+      ok: failedCount === 0,
+      deletedCount,
+      blockedCount,
+      failedCount,
+      results,
+    });
+  });
+
   router.post('/media/presign', async (req: AuthedRequest, res) => {
     const schema = z.object({
       filename: z.string().min(1).max(200),
@@ -1268,6 +1756,13 @@ export function createAppRouter(): express.Router {
       durationSeconds: z.number().nonnegative().optional(),
       width: z.number().int().positive().optional(),
       height: z.number().int().positive().optional(),
+      title: z.string().max(220).optional(),
+      caption: z.string().max(5000).optional(),
+      hashtags: z.string().max(1000).optional(),
+      tags: z.string().max(1000).optional(),
+      protectFromAutoDelete: z.boolean().optional(),
+      thumbnailContentType: z.enum(['image/jpeg', 'image/png', 'image/webp']).optional(),
+      thumbnailSizeBytes: z.number().int().positive().max(5 * 1024 * 1024).optional(),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
@@ -1276,27 +1771,46 @@ export function createAppRouter(): express.Router {
     }
 
     const wsId = req.session!.workspaceId;
-    const { filename, contentType, fileSizeBytes, sha256Hash, durationSeconds, width, height } = parsed.data;
+    const {
+      filename,
+      contentType,
+      fileSizeBytes,
+      sha256Hash,
+      durationSeconds,
+      width,
+      height,
+      title,
+      caption,
+      hashtags,
+      tags,
+      protectFromAutoDelete,
+      thumbnailContentType,
+      thumbnailSizeBytes,
+    } = parsed.data;
 
-    // Duplicate file detection
+    // Duplicate SHA-256 detection (only active non-aborted files)
     const duplicate = db
       .prepare(
-        `SELECT id, original_filename, created_at, status FROM media_assets
-         WHERE workspace_id = ? AND sha256_hash = ? AND deleted_at IS NULL
+        `SELECT id, title, original_filename, created_at, status FROM media_assets
+         WHERE workspace_id = ? AND sha256_hash = ? AND deleted_at IS NULL AND status != 'aborted'
          ORDER BY created_at DESC LIMIT 1`
       )
       .get(wsId, sha256Hash);
 
-    const settings = db
-      .prepare(`SELECT default_retention_hours FROM app_settings WHERE workspace_id = ?`)
-      .get(wsId) as { default_retention_hours: number } | undefined;
-    const retHours = settings?.default_retention_hours ?? 168;
+    const policy = getWorkspaceRetentionPolicy(wsId);
+    const { retentionHours: retHours, expiresAt } = computeExpirationForRetention(policy);
 
     const mediaAssetId = newId();
     const ext = path.extname(filename).replace(/[^a-zA-Z0-9.]/g, '') || '.mp4';
     const objectKey = `workspaces/${wsId}/${mediaAssetId}${ext}`;
+    const thumbExt =
+      thumbnailContentType === 'image/png' ? '.png' : thumbnailContentType === 'image/webp' ? '.webp' : '.jpg';
+    const thumbnailObjectKey =
+      thumbnailContentType && thumbnailSizeBytes
+        ? `workspaces/${wsId}/thumbnails/thumb_${mediaAssetId}${thumbExt}`
+        : null;
     const ts = nowIso();
-    const expiresAt = new Date(Date.now() + retHours * 3600 * 1000).toISOString();
+    const resolvedTitle = (title || '').trim() || cleanDefaultTitle(filename);
 
     const presigned = await createPresignedUpload({
       objectKey,
@@ -1306,18 +1820,35 @@ export function createAppRouter(): express.Router {
       mediaAssetId,
     });
 
+    const thumbPresigned =
+      thumbnailObjectKey && thumbnailContentType && thumbnailSizeBytes
+        ? await createPresignedThumbnailUpload({
+            objectKey: thumbnailObjectKey,
+            contentType: thumbnailContentType,
+            fileSizeBytes: thumbnailSizeBytes,
+            baseUrl: getPreviewOrigin(req),
+            mediaAssetId,
+          })
+        : null;
+
     db.prepare(
       `INSERT INTO media_assets (
-        id, workspace_id, storage_provider, object_key, original_filename, mime_type,
-        file_size_bytes, sha256_hash, duration_seconds, width, height, source_type,
-        retention_hours, expires_at, status, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'manual', ?, ?, 'pending_upload', ?, ?)`
+        id, workspace_id, storage_provider, object_key, original_filename, title, caption,
+        hashtags, tags, thumbnail_object_key, mime_type, file_size_bytes, sha256_hash,
+        duration_seconds, width, height, source_type, retention_hours, expires_at,
+        protect_from_auto_delete, status, storage_status, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'manual', ?, ?, ?, 'pending_upload', 'pending_upload', ?, ?)`
     ).run(
       mediaAssetId,
       wsId,
       presigned.storageProvider,
       objectKey,
       filename,
+      resolvedTitle,
+      caption || '',
+      hashtags || '',
+      tags || '',
+      thumbnailObjectKey,
       contentType,
       fileSizeBytes,
       sha256Hash,
@@ -1325,16 +1856,18 @@ export function createAppRouter(): express.Router {
       width ?? null,
       height ?? null,
       retHours,
-      expiresAt,
+      protectFromAutoDelete ? null : expiresAt,
+      protectFromAutoDelete ? 1 : 0,
       ts,
       ts
     );
 
     try {
-      await syncAfterWriteStrict(wsId);
+      await upsertMediaAssetAuthoritative(mediaAssetId);
       res.json({
         mediaAssetId,
         uploadUrl: presigned.uploadUrl,
+        thumbnailUploadUrl: thumbPresigned?.uploadUrl || null,
         storageProvider: presigned.storageProvider,
         duplicateWarning: duplicate || null,
       });
@@ -1345,6 +1878,15 @@ export function createAppRouter(): express.Router {
 
   router.post('/media/:id/complete', async (req: AuthedRequest, res) => {
     const wsId = req.session!.workspaceId;
+    const bodySchema = z.object({
+      durationSeconds: z.number().nonnegative().optional(),
+      width: z.number().int().positive().optional(),
+      height: z.number().int().positive().optional(),
+      title: z.string().max(220).optional(),
+    });
+    const parsedBody = bodySchema.safeParse(req.body || {});
+    const meta = parsedBody.success ? parsedBody.data : {};
+
     const asset = db
       .prepare(`SELECT * FROM media_assets WHERE id = ? AND workspace_id = ?`)
       .get(req.params.id, wsId) as
@@ -1352,7 +1894,9 @@ export function createAppRouter(): express.Router {
           id: string;
           storage_provider: string;
           object_key: string;
+          thumbnail_object_key: string | null;
           original_filename: string;
+          title: string | null;
           source_type: string;
           file_size_bytes: number;
           duration_seconds: number | null;
@@ -1364,37 +1908,327 @@ export function createAppRouter(): express.Router {
       return;
     }
 
+    if (!isValidWorkspaceObjectKey(wsId, asset.object_key)) {
+      res.status(400).json({ error: 'Object key media tidak valid untuk workspace ini.' });
+      return;
+    }
+
     const check = await verifyStoredObject({
       storageProvider: asset.storage_provider,
       objectKey: asset.object_key,
     });
     if (!check.exists) {
-      res.status(400).json({ error: 'Berkas video belum selesai diunggah.' });
+      res.status(400).json({ error: 'Berkas video belum selesai diunggah ke penyimpanan.' });
       return;
     }
 
-    db.prepare(`UPDATE media_assets SET status = 'ready', updated_at = ? WHERE id = ?`).run(nowIso(), asset.id);
+    let validThumbnailKey = asset.thumbnail_object_key;
+    if (validThumbnailKey) {
+      const thumbCheck = await verifyStoredObject({
+        storageProvider: asset.storage_provider,
+        objectKey: validThumbnailKey,
+      }).catch(() => ({ exists: false }));
+      if (!thumbCheck.exists) {
+        validThumbnailKey = null;
+      }
+    }
+
+    const ts = nowIso();
+    db.prepare(
+      `UPDATE media_assets
+       SET status = 'ready',
+           storage_status = 'available',
+           storage_verified_at = ?,
+           thumbnail_object_key = ?,
+           file_size_bytes = COALESCE(?, file_size_bytes),
+           duration_seconds = COALESCE(?, duration_seconds),
+           width = COALESCE(?, width),
+           height = COALESCE(?, height),
+           title = COALESCE(NULLIF(?, ''), title, ?),
+           updated_at = ?
+       WHERE id = ? AND workspace_id = ?`
+    ).run(
+      ts,
+      validThumbnailKey,
+      check.sizeBytes ?? null,
+      meta.durationSeconds ?? null,
+      meta.width ?? null,
+      meta.height ?? null,
+      meta.title?.trim() || '',
+      cleanDefaultTitle(asset.original_filename),
+      ts,
+      asset.id,
+      wsId
+    );
+
     try {
-      await syncAfterWriteStrict(wsId);
+      await upsertMediaAssetAuthoritative(asset.id);
     } catch (err) {
       sendRouteError(res, err, 'Gagal menyinkronkan status media ke Supabase.');
       return;
     }
+
+    await recordMediaAuditLog({
+      workspaceId: wsId,
+      mediaAssetId: asset.id,
+      actorId: req.session!.userId,
+      actorType: 'super_admin',
+      action: 'upload_completed',
+      status: 'success',
+      summary: `Video "${meta.title?.trim() || asset.title || asset.original_filename}" selesai diunggah dan terverifikasi.`,
+      details: {
+        filename: asset.original_filename,
+        sizeBytes: check.sizeBytes ?? asset.file_size_bytes,
+        hasThumbnail: Boolean(validThumbnailKey),
+      },
+    });
+
     await notifyTelegramVideoReceived(wsId, {
       mediaAssetId: asset.id,
       filename: asset.original_filename,
       sourceType: asset.source_type || 'manual',
       fileSizeBytes: check.sizeBytes ?? asset.file_size_bytes,
-      durationSeconds: asset.duration_seconds,
+      durationSeconds: meta.durationSeconds ?? asset.duration_seconds,
     }).catch(() => {});
-    res.json({ ok: true, mediaAssetId: asset.id, status: 'ready' });
+
+    res.json({
+      ok: true,
+      mediaAssetId: asset.id,
+      status: 'ready',
+      storageStatus: 'available',
+      fileSizeBytes: check.sizeBytes ?? asset.file_size_bytes,
+      hasThumbnail: Boolean(validThumbnailKey),
+    });
+  });
+
+  router.post('/media/:id/abort', async (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    const asset = db
+      .prepare(`SELECT id, status, original_filename FROM media_assets WHERE id = ? AND workspace_id = ?`)
+      .get(req.params.id, wsId) as { id: string; status: string; original_filename: string } | undefined;
+
+    if (!asset) {
+      res.status(404).json({ error: 'Aset media tidak ditemukan.' });
+      return;
+    }
+
+    if (asset.status !== 'pending_upload') {
+      res.status(409).json({ error: 'Hanya unggahan tertunda yang dapat dibatalkan.' });
+      return;
+    }
+
+    const ts = nowIso();
+    db.prepare(
+      `UPDATE media_assets
+       SET status = 'aborted', storage_status = 'deleted', deleted_at = ?, updated_at = ?
+       WHERE id = ? AND workspace_id = ?`
+    ).run(ts, ts, asset.id, wsId);
+
+    await upsertMediaAssetAuthoritative(asset.id).catch(() => undefined);
+    await recordMediaAuditLog({
+      workspaceId: wsId,
+      mediaAssetId: asset.id,
+      actorId: req.session!.userId,
+      actorType: 'super_admin',
+      action: 'upload_aborted',
+      status: 'warning',
+      summary: `Unggahan "${asset.original_filename}" dibatalkan oleh Super Admin.`,
+    });
+
+    res.json({ ok: true, mediaAssetId: asset.id, status: 'aborted' });
+  });
+
+  router.get('/media/:id/detail', async (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    if (getInfraStatus().supabaseConfigured) {
+      await refreshMediaAssetsFromSupabase(wsId).catch(() => undefined);
+    }
+
+    const exists = db
+      .prepare(`SELECT id FROM media_assets WHERE id = ? AND workspace_id = ?`)
+      .get(req.params.id, wsId) as { id: string } | undefined;
+
+    if (!exists) {
+      res.status(404).json({ error: 'Aset media tidak ditemukan.' });
+      return;
+    }
+
+    try {
+      const lib = await getMediaLibraryData({
+        workspaceId: wsId,
+        baseUrl: getPreviewOrigin(req),
+        query: { storageStatus: 'all', page: 1, pageSize: 500 },
+      });
+      const item = lib.items.find((i) => i.id === exists.id);
+      if (!item) {
+        res.status(404).json({ error: 'Aset media tidak ditemukan.' });
+        return;
+      }
+
+      const activeJobs = getActiveMediaJobReferences(wsId, exists.id);
+      const publicationHistory = db
+        .prepare(
+          `SELECT j.id, j.post_id, j.social_account_id, j.platform, j.status, j.processing_stage,
+                  j.progress_pct, j.retry_count, j.max_retries, j.scheduled_for, j.next_retry_at,
+                  j.completed_at, j.duration_ms, j.platform_post_id, j.published_url,
+                  j.error_code, j.error_message, j.created_at, j.updated_at,
+                  p.title AS post_title, p.universal_caption, p.hashtags, p.tags, p.source_type AS post_source_type,
+                  sa.display_name AS account_name, sa.username AS account_username
+           FROM publish_jobs j
+           LEFT JOIN posts p ON p.id = j.post_id
+           LEFT JOIN social_accounts sa ON sa.id = j.social_account_id
+           WHERE j.workspace_id = ? AND j.media_asset_id = ?
+           ORDER BY j.created_at DESC`
+        )
+        .all(wsId, exists.id);
+
+      const auditRows = db
+        .prepare(
+          `SELECT id, media_asset_id, actor_id, actor_type, action, status, summary, details_json, created_at
+           FROM media_audit_logs
+           WHERE workspace_id = ? AND media_asset_id = ?
+           ORDER BY created_at DESC LIMIT 50`
+        )
+        .all(wsId, exists.id) as Array<{
+        id: string;
+        media_asset_id: string | null;
+        actor_id: string | null;
+        actor_type: string;
+        action: string;
+        status: string;
+        summary: string;
+        details_json: string;
+        created_at: string;
+      }>;
+
+      const auditLogs = auditRows.map((r) => {
+        let details: Record<string, unknown> = {};
+        try {
+          details = JSON.parse(r.details_json || '{}') as Record<string, unknown>;
+        } catch {
+          details = {};
+        }
+        return {
+          id: r.id,
+          mediaAssetId: r.media_asset_id,
+          actorId: r.actor_id,
+          actorType: r.actor_type,
+          action: r.action,
+          status: r.status,
+          summary: r.summary,
+          details,
+          createdAt: r.created_at,
+        };
+      });
+
+      res.json({ item, activeJobs, publicationHistory, auditLogs });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal memuat detail media.');
+    }
+  });
+
+  router.patch('/media/:id', async (req: AuthedRequest, res) => {
+    const schema = z.object({
+      title: z.string().min(1).max(220).optional(),
+      caption: z.string().max(5000).optional(),
+      hashtags: z.string().max(1000).optional(),
+      tags: z.string().max(1000).optional(),
+      protectFromAutoDelete: z.boolean().optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Input pembaruan metadata tidak valid.', details: parsed.error.flatten() });
+      return;
+    }
+
+    const wsId = req.session!.workspaceId;
+    const asset = db
+      .prepare(
+        `SELECT id, title, original_filename, caption, hashtags, tags, protect_from_auto_delete, created_at, deleted_at
+         FROM media_assets WHERE id = ? AND workspace_id = ?`
+      )
+      .get(req.params.id, wsId) as
+      | {
+          id: string;
+          title: string | null;
+          original_filename: string;
+          caption: string;
+          hashtags: string;
+          tags: string;
+          protect_from_auto_delete: number;
+          created_at: string;
+          deleted_at: string | null;
+        }
+      | undefined;
+
+    if (!asset || asset.deleted_at) {
+      res.status(404).json({ error: 'Aset media tidak ditemukan.' });
+      return;
+    }
+
+    const nextTitle = parsed.data.title !== undefined ? parsed.data.title.trim() : (asset.title || cleanDefaultTitle(asset.original_filename));
+    const nextCaption = parsed.data.caption !== undefined ? parsed.data.caption : asset.caption;
+    const nextHashtags = parsed.data.hashtags !== undefined ? parsed.data.hashtags : asset.hashtags;
+    const nextTags = parsed.data.tags !== undefined ? parsed.data.tags : asset.tags;
+    const nextProtect =
+      parsed.data.protectFromAutoDelete !== undefined
+        ? parsed.data.protectFromAutoDelete
+          ? 1
+          : 0
+        : asset.protect_from_auto_delete;
+
+    const ts = nowIso();
+    let expiresClause = '';
+    const extraParams: Array<string | number | null> = [];
+    if (parsed.data.protectFromAutoDelete !== undefined) {
+      if (nextProtect === 1) {
+        expiresClause = ', expires_at = NULL';
+      } else {
+        const policy = getWorkspaceRetentionPolicy(wsId);
+        const baseMs = new Date(asset.created_at).getTime();
+        const { expiresAt } = computeExpirationForRetention(policy, Number.isFinite(baseMs) ? baseMs : Date.now());
+        expiresClause = ', expires_at = ?';
+        extraParams.push(expiresAt);
+      }
+    }
+
+    db.prepare(
+      `UPDATE media_assets
+       SET title = ?, caption = ?, hashtags = ?, tags = ?, protect_from_auto_delete = ?${expiresClause}, updated_at = ?
+       WHERE id = ? AND workspace_id = ?`
+    ).run(nextTitle, nextCaption, nextHashtags, nextTags, nextProtect, ...extraParams, ts, asset.id, wsId);
+
+    try {
+      await upsertMediaAssetAuthoritative(asset.id);
+      await recordMediaAuditLog({
+        workspaceId: wsId,
+        mediaAssetId: asset.id,
+        actorId: req.session!.userId,
+        actorType: 'super_admin',
+        action: 'metadata_updated',
+        status: 'success',
+        summary: `Metadata media "${nextTitle}" diperbarui.`,
+        details: { protectFromAutoDelete: Boolean(nextProtect) },
+      });
+      res.json({
+        ok: true,
+        id: asset.id,
+        title: nextTitle,
+        caption: nextCaption,
+        hashtags: nextHashtags,
+        tags: nextTags,
+        protectFromAutoDelete: Boolean(nextProtect),
+      });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal memperbarui metadata media ke Supabase.');
+    }
   });
 
   router.get('/media/:id/preview-url', async (req: AuthedRequest, res) => {
     const wsId = req.session!.workspaceId;
     const asset = db
       .prepare(
-        `SELECT id, storage_provider, object_key, mime_type, original_filename, status, deleted_at
+        `SELECT id, storage_provider, object_key, mime_type, original_filename, status, storage_status, deleted_at
          FROM media_assets WHERE id = ? AND workspace_id = ?`
       )
       .get(req.params.id, wsId) as
@@ -1405,6 +2239,7 @@ export function createAppRouter(): express.Router {
           mime_type: string;
           original_filename: string;
           status: string;
+          storage_status: string | null;
           deleted_at: string | null;
         }
       | undefined;
@@ -1414,13 +2249,15 @@ export function createAppRouter(): express.Router {
       return;
     }
 
-    if (asset.deleted_at) {
+    if (asset.deleted_at || asset.storage_status === 'missing_in_storage') {
       res.json({
         ok: false,
-        deleted: true,
+        deleted: Boolean(asset.deleted_at),
         storageProvider: asset.storage_provider,
         previewUrl: null,
-        message: 'File media sudah dihapus dari penyimpanan sementara.',
+        message: asset.deleted_at
+          ? 'File media sudah dihapus dari penyimpanan.'
+          : 'Objek media tidak ditemukan di penyimpanan R2.',
       });
       return;
     }
@@ -1436,12 +2273,24 @@ export function createAppRouter(): express.Router {
     });
   });
 
-  router.delete('/media/:id', async (req: AuthedRequest, res) => {
+  router.get('/media/:id/download-url', async (req: AuthedRequest, res) => {
     const wsId = req.session!.workspaceId;
     const asset = db
-      .prepare(`SELECT id, storage_provider, object_key, deleted_at FROM media_assets WHERE id = ? AND workspace_id = ?`)
+      .prepare(
+        `SELECT id, storage_provider, object_key, original_filename, mime_type, status, storage_status, deleted_at
+         FROM media_assets WHERE id = ? AND workspace_id = ?`
+      )
       .get(req.params.id, wsId) as
-      | { id: string; storage_provider: string; object_key: string; deleted_at: string | null }
+      | {
+          id: string;
+          storage_provider: string;
+          object_key: string;
+          original_filename: string;
+          mime_type: string;
+          status: string;
+          storage_status: string | null;
+          deleted_at: string | null;
+        }
       | undefined;
 
     if (!asset) {
@@ -1449,59 +2298,438 @@ export function createAppRouter(): express.Router {
       return;
     }
 
-    const activeJobs = (
-      db
-        .prepare(
-          `SELECT COUNT(*) AS cnt FROM publish_jobs
-           WHERE workspace_id = ? AND media_asset_id = ? AND status IN ('Uploading', 'Processing')`
-        )
-        .get(wsId, asset.id) as { cnt: number }
-    ).cnt;
+    if (asset.deleted_at || asset.status === 'pending_upload' || asset.storage_status === 'missing_in_storage') {
+      res.status(404).json({ error: 'Berkas video asli tidak tersedia untuk diunduh.' });
+      return;
+    }
 
-    if (activeJobs > 0) {
-      res.status(409).json({
-        error: 'Media sedang dalam proses publikasi aktif dan tidak dapat dihapus sekarang.',
+    if (!isValidWorkspaceObjectKey(wsId, asset.object_key)) {
+      res.status(400).json({ error: 'Object key media tidak valid untuk workspace ini.' });
+      return;
+    }
+
+    try {
+      const baseUrl = getPreviewOrigin(req);
+      let downloadUrl: string;
+      let expiresAt: string;
+      if (asset.storage_provider === 'r2') {
+        const signed = await getTemporaryDownloadUrlWithMeta({
+          storageProvider: 'r2',
+          objectKey: asset.object_key,
+          baseUrl,
+          mediaAssetId: asset.id,
+          expiresInSeconds: 600,
+          downloadFilename: asset.original_filename,
+        });
+        downloadUrl = signed.url;
+        expiresAt = signed.expiresAt;
+      } else {
+        const q = createSignedLocalMediaQuery('download', asset.id, 600);
+        downloadUrl = `${baseUrl}/api/media/preview/${encodeURIComponent(asset.id)}${q}&download=1`;
+        expiresAt = new Date(Date.now() + 600 * 1000).toISOString();
+      }
+
+      await recordMediaAuditLog({
+        workspaceId: wsId,
+        mediaAssetId: asset.id,
+        actorId: req.session!.userId,
+        actorType: 'super_admin',
+        action: 'download_requested',
+        status: 'success',
+        summary: `Tautan unduhan sementara dibuat untuk "${asset.original_filename}".`,
+      });
+
+      res.json({
+        ok: true,
+        downloadUrl,
+        expiresAt,
+        filename: sanitizeDownloadFilename(asset.original_filename),
+      });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal membuat tautan unduhan video.');
+    }
+  });
+
+  router.post('/media/:id/publish', async (req: AuthedRequest, res) => {
+    const schema = z.object({
+      title: z.string().min(1).max(220),
+      universalCaption: z.string().max(5000).optional().default(''),
+      hashtags: z.string().max(1000).optional().default(''),
+      tags: z.string().max(1000).optional().default(''),
+      platformCaptions: z.record(z.string(), z.string()).optional().default({}),
+      platformOptions: z.record(z.string(), z.record(z.string(), z.unknown())).optional().default({}),
+      accountIds: z.array(z.string().uuid()).optional().default([]),
+      accountGroupIds: z.array(z.string().uuid()).optional().default([]),
+      onlyFailedPlatforms: z.boolean().optional().default(false),
+      privacyStatus: z.enum(['public', 'unlisted', 'private', 'followers_only']).optional().default('public'),
+      scheduleMode: z.enum(['now', 'scheduled']).optional().default('now'),
+      scheduledAt: z.string().datetime({ offset: true }).optional(),
+      confirmRepublish: z.boolean().optional().default(false),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Payload publikasi media tidak valid.', details: parsed.error.flatten() });
+      return;
+    }
+
+    const wsId = req.session!.workspaceId;
+    const data = parsed.data;
+    const asset = db
+      .prepare(
+        `SELECT id, status, storage_status, deleted_at, original_filename, title
+         FROM media_assets WHERE id = ? AND workspace_id = ?`
+      )
+      .get(req.params.id, wsId) as
+      | {
+          id: string;
+          status: string;
+          storage_status: string | null;
+          deleted_at: string | null;
+          original_filename: string;
+          title: string | null;
+        }
+      | undefined;
+
+    if (!asset || asset.deleted_at) {
+      res.status(404).json({ error: 'Aset media tidak ditemukan atau sudah dihapus.' });
+      return;
+    }
+    if (asset.status === 'pending_upload' || asset.storage_status === 'missing_in_storage') {
+      res.status(400).json({ error: 'File media belum siap atau tidak ditemukan di penyimpanan.' });
+      return;
+    }
+
+    if (data.scheduleMode === 'scheduled' && !data.scheduledAt) {
+      res.status(400).json({ error: 'Waktu penjadwalan wajib diisi saat memilih mode terjadwal.' });
+      return;
+    }
+
+    const targetAccountIdSet = new Set<string>(data.accountIds);
+    for (const gid of data.accountGroupIds) {
+      const members = db
+        .prepare(
+          `SELECT m.social_account_id FROM account_group_members m
+           JOIN account_groups g ON g.id = m.group_id
+           WHERE g.id = ? AND g.workspace_id = ?`
+        )
+        .all(gid, wsId) as Array<{ social_account_id: string }>;
+      for (const m of members) targetAccountIdSet.add(m.social_account_id);
+    }
+
+    // Load historical jobs for this media asset to compute active conflicts, already-published guards, and failed-only filter
+    const existingJobs = db
+      .prepare(
+        `SELECT social_account_id, platform, status, updated_at
+         FROM publish_jobs
+         WHERE workspace_id = ? AND media_asset_id = ?
+         ORDER BY created_at DESC`
+      )
+      .all(wsId, asset.id) as Array<{
+      social_account_id: string;
+      platform: string;
+      status: string;
+      updated_at: string;
+    }>;
+
+    const latestStatusByAccount = new Map<string, string>();
+    const activeAccountIds = new Set<string>();
+    const publishedAccountIds = new Set<string>();
+    for (const ej of existingJobs) {
+      if (!latestStatusByAccount.has(ej.social_account_id)) {
+        latestStatusByAccount.set(ej.social_account_id, ej.status);
+      }
+      if (BLOCKING_MEDIA_JOB_STATUS_SET.has(ej.status)) {
+        activeAccountIds.add(ej.social_account_id);
+      }
+      if (ej.status === 'Published') {
+        publishedAccountIds.add(ej.social_account_id);
+      }
+    }
+
+    if (data.onlyFailedPlatforms) {
+      const failedAccountIds = Array.from(latestStatusByAccount.entries())
+        .filter(([accId, st]) => (st === 'Failed' || st === 'Action Required') && !publishedAccountIds.has(accId))
+        .map(([accId]) => accId);
+
+      if (targetAccountIdSet.size === 0) {
+        for (const id of failedAccountIds) targetAccountIdSet.add(id);
+      } else {
+        const failedSet = new Set(failedAccountIds);
+        for (const id of Array.from(targetAccountIdSet)) {
+          if (!failedSet.has(id)) targetAccountIdSet.delete(id);
+        }
+      }
+    }
+
+    if (targetAccountIdSet.size === 0) {
+      res.status(400).json({
+        error: data.onlyFailedPlatforms
+          ? 'Tidak ada platform gagal yang tersisa untuk dipublikasikan ulang.'
+          : 'Pilih minimal satu akun sosial media target.',
       });
       return;
     }
 
+    const accounts = db
+      .prepare(
+        `SELECT id, platform, display_name, connection_status, metadata_json
+         FROM social_accounts
+         WHERE workspace_id = ? AND id IN (${Array.from(targetAccountIdSet)
+           .map(() => '?')
+           .join(',')})`
+      )
+      .all(wsId, ...Array.from(targetAccountIdSet)) as Array<{
+      id: string;
+      platform: string;
+      display_name: string;
+      connection_status: string;
+      metadata_json: string;
+    }>;
+
+    if (!accounts.length) {
+      res.status(400).json({ error: 'Akun media sosial target tidak ditemukan.' });
+      return;
+    }
+
+    // 1. Guard against duplicate concurrent active jobs on the same media + account
+    const activeConflicts = accounts.filter((a) => activeAccountIds.has(a.id));
+    if (activeConflicts.length > 0) {
+      res.status(409).json({
+        error: `Media ini sudah memiliki antrean aktif pada akun: ${activeConflicts
+          .map((a) => `${a.display_name} (${a.platform})`)
+          .join(', ')}.`,
+        errorCode: 'ACTIVE_JOB_EXISTS',
+        conflictingAccounts: activeConflicts.map((a) => ({
+          id: a.id,
+          platform: a.platform,
+          displayName: a.display_name,
+        })),
+      });
+      return;
+    }
+
+    // 2. Guard against accidental republishing to already-published platforms without explicit confirmation
+    const alreadyPublishedTargets = accounts.filter((a) => publishedAccountIds.has(a.id));
+    if (alreadyPublishedTargets.length > 0 && !data.confirmRepublish) {
+      res.status(409).json({
+        error: `Media ini sudah pernah dipublikasikan ke: ${alreadyPublishedTargets
+          .map((a) => `${a.display_name} (${a.platform})`)
+          .join(', ')}. Konfirmasi publikasi ulang secara eksplisit jika ingin melanjutkan.`,
+        errorCode: 'REPUBLISH_CONFIRMATION_REQUIRED',
+        alreadyPublishedAccounts: alreadyPublishedTargets.map((a) => ({
+          id: a.id,
+          platform: a.platform,
+          displayName: a.display_name,
+        })),
+      });
+      return;
+    }
+
+    // 3. Persist new post + targets + publish_jobs reusing existing mediaAssetId (no re-upload!)
     const ts = nowIso();
+    const scheduledIso =
+      data.scheduleMode === 'scheduled' && data.scheduledAt
+        ? normalizeUtcIso(data.scheduledAt) || ts
+        : ts;
+    const settings = db
+      .prepare(`SELECT default_max_retries FROM app_settings WHERE workspace_id = ?`)
+      .get(wsId) as { default_max_retries: number } | undefined;
+    const maxRetries = settings?.default_max_retries ?? 3;
+
+    const postId = newId();
+    const initialStatus = data.scheduleMode === 'scheduled' ? 'Scheduled' : 'Queued';
+
     db.prepare(
-      `UPDATE publish_jobs SET status = 'Cancelled', updated_at = ?
-       WHERE workspace_id = ? AND media_asset_id = ? AND status IN ('Draft', 'Queued', 'Scheduled')`
-    ).run(ts, wsId, asset.id);
+      `INSERT INTO posts (
+        id, workspace_id, media_asset_id, title, universal_caption, hashtags, tags,
+        source_type, schedule_mode, scheduled_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'manual', ?, ?, ?, ?)`
+    ).run(
+      postId,
+      wsId,
+      asset.id,
+      data.title.trim(),
+      data.universalCaption,
+      data.hashtags,
+      data.tags,
+      data.scheduleMode,
+      data.scheduleMode === 'scheduled' ? scheduledIso : null,
+      ts,
+      ts
+    );
+
+    const createdTargetIds: string[] = [];
+    const createdJobs: Array<{
+      id: string;
+      postTargetId: string;
+      platform: string;
+      socialAccountId: string;
+      accountName: string;
+      status: string;
+      scheduledFor: string;
+    }> = [];
+
+    for (const acc of accounts) {
+      const targetId = newId();
+      const jobId = newId();
+      const customCaption = data.platformCaptions?.[acc.platform] ?? null;
+      const platformOpts = data.platformOptions?.[acc.platform] ?? {};
+
+      db.prepare(
+        `INSERT INTO post_targets (
+          id, post_id, social_account_id, platform, custom_caption, privacy_status, platform_options_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(targetId, postId, acc.id, acc.platform, customCaption, data.privacyStatus, JSON.stringify(platformOpts), ts);
+
+      db.prepare(
+        `INSERT INTO publish_jobs (
+          id, workspace_id, post_id, post_target_id, media_asset_id, social_account_id,
+          platform, status, processing_stage, progress_pct, idempotency_key, max_retries,
+          scheduled_for, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`
+      ).run(
+        jobId,
+        wsId,
+        postId,
+        targetId,
+        asset.id,
+        acc.id,
+        acc.platform,
+        initialStatus,
+        initialStatus,
+        `reuse-${postId}-${acc.id}-${newId().slice(0, 8)}`,
+        maxRetries,
+        scheduledIso,
+        ts,
+        ts
+      );
+
+      createdTargetIds.push(targetId);
+      createdJobs.push({
+        id: jobId,
+        postTargetId: targetId,
+        platform: acc.platform,
+        socialAccountId: acc.id,
+        accountName: acc.display_name,
+        status: initialStatus,
+        scheduledFor: scheduledIso,
+      });
+    }
 
     try {
-      const deleted = await deleteMediaAssetSafely(asset.id);
-      await syncAfterWriteStrict(wsId);
-      res.json({ ok: deleted || Boolean(asset.deleted_at), mediaAssetId: asset.id });
+      await persistNewPostAndJobsAuthoritative({
+        workspaceId: wsId,
+        postId,
+        mediaAssetId: asset.id,
+      });
     } catch (err) {
-      sendRouteError(res, err, 'Gagal menghapus aset media di database.');
+      sendRouteError(res, err, 'Gagal menyimpan tugas publikasi ke Supabase.');
+      return;
     }
+
+    await recordMediaAuditLog({
+      workspaceId: wsId,
+      mediaAssetId: asset.id,
+      actorId: req.session!.userId,
+      actorType: 'super_admin',
+      action: data.scheduleMode === 'scheduled' ? 'media_reused_scheduled' : 'media_reused_published',
+      status: 'success',
+      summary: `Media "${asset.title || asset.original_filename}" digunakan ulang untuk ${accounts.length} akun (${data.scheduleMode}).`,
+      details: {
+        postId,
+        platforms: accounts.map((a) => a.platform),
+        onlyFailedPlatforms: data.onlyFailedPlatforms,
+        confirmRepublish: data.confirmRepublish,
+      },
+    });
+
+    if (data.scheduleMode === 'scheduled') {
+      await notifyTelegramPublishingScheduled(wsId, {
+        postId,
+        title: data.title.trim(),
+        scheduledFor: scheduledIso,
+        sourceType: 'manual',
+        targets: accounts.map((a) => ({ platform: a.platform, accountName: a.display_name, scheduledFor: scheduledIso })),
+      }).catch(() => {});
+    } else {
+      // Non-blocking background queue kick (same architecture as /posts)
+      setImmediate(() => {
+        void processPendingQueue(`reuse-${wsId.slice(0, 8)}`, 6, 'reuse-publish').catch(() => undefined);
+      });
+    }
+
+    res.status(202).json({
+      ok: true,
+      accepted: true,
+      postId,
+      mediaAssetId: asset.id,
+      targetIds: createdTargetIds,
+      jobs: createdJobs,
+      message:
+        data.scheduleMode === 'scheduled'
+          ? `Video dijadwalkan untuk ${createdJobs.length} akun tanpa mengunggah ulang.`
+          : `Video masuk antrean publikasi untuk ${createdJobs.length} akun tanpa mengunggah ulang.`,
+    });
+  });
+
+  router.delete('/media/:id', async (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    const result = await safeDeleteMediaAsset({
+      workspaceId: wsId,
+      mediaAssetId: req.params.id,
+      actorId: req.session!.userId,
+      actorType: 'super_admin',
+      reason: 'manual_single_delete',
+    });
+
+    if (result.blocked) {
+      res.status(409).json({
+        error: result.message,
+        errorCode: 'MEDIA_IN_USE',
+        blockingJobs: result.blockingJobs,
+      });
+      return;
+    }
+
+    if (result.partialFailure) {
+      res.status(502).json({
+        error: result.message,
+        errorCode: 'MEDIA_DELETE_VERIFICATION_FAILED',
+        partialFailure: true,
+      });
+      return;
+    }
+
+    if (!result.ok && !result.alreadyDeleted) {
+      res.status(404).json({ error: result.message || 'Aset media tidak ditemukan.' });
+      return;
+    }
+
+    res.json({
+      ok: true,
+      deleted: result.deleted,
+      alreadyDeleted: result.alreadyDeleted,
+      mediaAssetId: result.mediaAssetId,
+      message: result.message,
+    });
   });
 
   router.post('/media/cleanup', async (req: AuthedRequest, res) => {
     const wsId = req.session!.workspaceId;
     try {
       const expiredCleaned = await cleanupExpiredMedia();
-
-      const candidates = db
-        .prepare(
-          `SELECT id FROM media_assets
-           WHERE workspace_id = ? AND deleted_at IS NULL
-             AND id NOT IN (
-               SELECT DISTINCT media_asset_id FROM publish_jobs
-               WHERE status IN ('Draft', 'Queued', 'Scheduled', 'Uploading', 'Processing', 'Failed', 'Action Required')
-             )`
-        )
-        .all(wsId) as Array<{ id: string }>;
-
+      const preview = await previewManualStorageCleanup(wsId, getPreviewOrigin(req));
       let manualCleaned = 0;
-      for (const c of candidates) {
-        if (await deleteMediaAssetSafely(c.id)) manualCleaned++;
+      for (const c of preview.candidates) {
+        const result = await safeDeleteMediaAsset({
+          workspaceId: wsId,
+          mediaAssetId: c.id,
+          actorId: req.session!.userId,
+          actorType: 'super_admin',
+          reason: 'legacy_manual_cleanup',
+        });
+        if (result.deleted) manualCleaned++;
       }
-
-      await syncAfterWriteStrict(wsId);
       res.json({ ok: true, deletedCount: expiredCleaned + manualCleaned });
     } catch (err) {
       sendRouteError(res, err, 'Gagal membersihkan penyimpanan media.');
@@ -1511,8 +2739,9 @@ export function createAppRouter(): express.Router {
   router.get('/media', (req: AuthedRequest, res) => {
     const rows = db
       .prepare(
-        `SELECT id, original_filename, mime_type, file_size_bytes, duration_seconds, width, height,
-                storage_provider, source_type, status, retention_hours, expires_at, deleted_at, created_at
+        `SELECT id, original_filename, title, mime_type, file_size_bytes, duration_seconds, width, height,
+                storage_provider, source_type, status, storage_status, protect_from_auto_delete,
+                retention_hours, expires_at, deleted_at, created_at
          FROM media_assets WHERE workspace_id = ? ORDER BY created_at DESC LIMIT 100`
       )
       .all(req.session!.workspaceId);
