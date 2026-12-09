@@ -18,6 +18,7 @@ import {
   recordApiActivityLogInSupabase,
   refreshMediaAssetsFromSupabase,
   refreshPublishJobsFromSupabase,
+  refreshSingleMediaAssetFromSupabase,
   scheduleBackgroundSync,
   syncAfterWrite,
   syncPublishJobRowAuthoritative,
@@ -975,8 +976,23 @@ export function createV1Router(): express.Router {
         ts,
         ts
       );
-      await upsertMediaAssetAuthoritative(mediaAssetId).catch(() => undefined);
-      await syncAfterWrite(workspaceId);
+      try {
+        await upsertMediaAssetAuthoritative(mediaAssetId);
+      } catch (persistErr) {
+        try {
+          db.prepare(`DELETE FROM media_assets WHERE id = ?`).run(mediaAssetId);
+        } catch {
+          // Best-effort local rollback
+        }
+        res.status(503).json({
+          error:
+            persistErr instanceof Error
+              ? persistErr.message
+              : 'Gagal menyimpan metadata aset media ke Supabase.',
+          code: 'PERSISTENCE_ERROR',
+        });
+        return;
+      }
 
       res.json({
         mediaAssetId,
@@ -1112,7 +1128,23 @@ export function createV1Router(): express.Router {
             ts,
             ts
           );
-          await upsertMediaAssetAuthoritative(mediaAssetId).catch(() => undefined);
+          try {
+            await upsertMediaAssetAuthoritative(mediaAssetId);
+          } catch (persistErr) {
+            try {
+              db.prepare(`DELETE FROM media_assets WHERE id = ?`).run(mediaAssetId);
+            } catch {
+              // Best-effort local rollback
+            }
+            res.status(503).json({
+              error:
+                persistErr instanceof Error
+                  ? persistErr.message
+                  : 'Gagal menyimpan metadata aset media remote ke Supabase.',
+              code: 'PERSISTENCE_ERROR',
+            });
+            return;
+          }
           await recordMediaAuditLog({
             workspaceId,
             mediaAssetId,
@@ -1123,7 +1155,6 @@ export function createV1Router(): express.Router {
             summary: `Video Muse AI (URL remote) "${title}" berhasil disimpan (${buf.byteLength} byte).`,
             details: { filename: fname, sizeBytes: buf.byteLength, sourceType: 'remote_url' },
           });
-          await syncAfterWrite(workspaceId);
           await notifyTelegramVideoReceived(workspaceId, {
             mediaAssetId,
             filename: fname,
@@ -1152,22 +1183,29 @@ export function createV1Router(): express.Router {
         return;
       }
 
-      const asset = db
+      type CompleteAssetRow = {
+        id: string;
+        storage_provider: string;
+        object_key: string;
+        sha256_hash: string;
+        original_filename: string;
+        title: string | null;
+        source_type: string;
+        duration_seconds: number | null;
+        deleted_at: string | null;
+      };
+      let asset = db
         .prepare(`SELECT * FROM media_assets WHERE id = ? AND workspace_id = ?`)
-        .get(mediaAssetIdInput, workspaceId) as
-        | {
-            id: string;
-            storage_provider: string;
-            object_key: string;
-            sha256_hash: string;
-            original_filename: string;
-            title: string | null;
-            source_type: string;
-            duration_seconds: number | null;
-          }
-        | undefined;
+        .get(mediaAssetIdInput, workspaceId) as CompleteAssetRow | undefined;
 
-      if (!asset) {
+      if (!asset && getInfraStatus().supabaseConfigured) {
+        await refreshSingleMediaAssetFromSupabase(workspaceId, mediaAssetIdInput);
+        asset = db
+          .prepare(`SELECT * FROM media_assets WHERE id = ? AND workspace_id = ?`)
+          .get(mediaAssetIdInput, workspaceId) as CompleteAssetRow | undefined;
+      }
+
+      if (!asset || asset.deleted_at) {
         res.status(404).json({ error: 'Aset media tidak ditemukan.' });
         return;
       }
@@ -1207,7 +1245,19 @@ export function createV1Router(): express.Router {
         asset.id
       );
 
-      await upsertMediaAssetAuthoritative(asset.id).catch(() => undefined);
+      try {
+        await upsertMediaAssetAuthoritative(asset.id);
+      } catch (persistErr) {
+        res.status(503).json({
+          error:
+            persistErr instanceof Error
+              ? persistErr.message
+              : 'Gagal menyinkronkan konfirmasi media ke Supabase.',
+          code: 'PERSISTENCE_ERROR',
+        });
+        return;
+      }
+
       await recordMediaAuditLog({
         workspaceId,
         mediaAssetId: asset.id,
@@ -1219,9 +1269,7 @@ export function createV1Router(): express.Router {
         details: { filename: asset.original_filename, sizeBytes: verified.sizeBytes ?? null },
       });
 
-      if (IS_SERVERLESS) {
-        await flushPendingSync(workspaceId).catch(() => undefined);
-      } else {
+      if (!IS_SERVERLESS) {
         scheduleBackgroundSync(workspaceId);
       }
 
@@ -1337,6 +1385,9 @@ export function createV1Router(): express.Router {
       }
     }
 
+    if (getInfraStatus().supabaseConfigured) {
+      await refreshSingleMediaAssetFromSupabase(workspaceId, payload.mediaAssetId);
+    }
     const asset = db
       .prepare(`SELECT * FROM media_assets WHERE id = ? AND workspace_id = ? AND deleted_at IS NULL`)
       .get(payload.mediaAssetId, workspaceId) as { id: string; status: string } | undefined;

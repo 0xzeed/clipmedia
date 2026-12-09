@@ -22,6 +22,8 @@ import { getWorkspaceRetentionPolicy, safeDeleteMediaAsset } from './mediaLibrar
 import { dispatchWebhookEvent } from './webhooks.ts';
 import {
   fetchQueueWorkerRunsAuthoritative,
+  hydrateClaimedJobsContextFromSupabase,
+  hydratePublishJobContextFromSupabase,
   recordQueueWorkerRunAuthoritative,
   refreshPublishJobsFromSupabase,
   scheduleBackgroundSync,
@@ -482,7 +484,7 @@ async function executeSingleClaimedJob(
     ).run(attemptId, job.id, attemptNum, job.platform === 'instagram' ? 'Creating Container' : 'Uploading', startIso);
   }
 
-  const jobMeta = db
+  let jobMeta = db
     .prepare(
       `SELECT p.title, sa.display_name AS account_name
        FROM posts p
@@ -490,6 +492,18 @@ async function executeSingleClaimedJob(
        WHERE p.id = ?`
     )
     .get(job.social_account_id, job.post_id) as { title?: string; account_name?: string } | undefined;
+
+  if (!jobMeta && getInfraStatus().supabaseConfigured) {
+    await hydratePublishJobContextFromSupabase(job).catch(() => undefined);
+    jobMeta = db
+      .prepare(
+        `SELECT p.title, sa.display_name AS account_name
+         FROM posts p
+         JOIN social_accounts sa ON sa.id = ?
+         WHERE p.id = ?`
+      )
+      .get(job.social_account_id, job.post_id) as { title?: string; account_name?: string } | undefined;
+  }
 
   // Send deduplicated publishing_started notification only on initial start/retry (not on IG status polling ticks)
   if (!isIgContainerCheck) {
@@ -795,6 +809,12 @@ export async function processPendingQueue(
     claimed = claimRes.jobs;
     recovered = claimRes.recovered;
     claimingMode = claimRes.claimingMode;
+
+    // Cold-start serverless guarantee: hydrate parent posts, post_targets, media_assets,
+    // social_accounts, and oauth_credentials from Supabase BEFORE running any publisher adapter.
+    if (claimed.length > 0 && getInfraStatus().supabaseConfigured) {
+      await hydrateClaimedJobsContextFromSupabase(claimed);
+    }
 
     // Execute independent platform jobs with bounded concurrency so Instagram never blocks YouTube/Facebook/TikTok
     let cursor = 0;
@@ -1176,6 +1196,184 @@ export async function cleanupExpiredMedia(): Promise<number> {
     if (deleted) cleaned++;
   }
   return cleaned;
+}
+
+export interface SafeRetryVerificationResult {
+  ok: boolean;
+  httpStatus: number;
+  error?: string;
+  errorCode?: string;
+  recoveredFromSupabase?: boolean;
+  job?: {
+    id: string;
+    status: string;
+    publish_submitted_at: string | null;
+    error_code: string | null;
+  };
+}
+
+/**
+ * Safely validates and hydrates a failed/overdue publish job before retrying.
+ * Specifically designed to recover legacy/cold-start `POST_NOT_FOUND` jobs ONLY when
+ * the authoritative `posts`, `post_targets`, and active `media_assets` records are verified
+ * in Supabase and no duplicate publication exists for the same (media_asset_id, social_account_id).
+ */
+export async function verifyAndPrepareJobForSafeRetry(
+  workspaceId: string,
+  jobId: string
+): Promise<SafeRetryVerificationResult> {
+  if (getInfraStatus().supabaseConfigured) {
+    await refreshPublishJobsFromSupabase(workspaceId).catch(() => undefined);
+  }
+
+  const job = db
+    .prepare(
+      `SELECT id, workspace_id, post_id, post_target_id, media_asset_id, social_account_id,
+              platform, status, publish_submitted_at, platform_post_id, published_url, error_code
+       FROM publish_jobs
+       WHERE id = ? AND workspace_id = ?`
+    )
+    .get(jobId, workspaceId) as
+    | {
+        id: string;
+        workspace_id: string;
+        post_id: string;
+        post_target_id: string;
+        media_asset_id: string;
+        social_account_id: string;
+        platform: string;
+        status: string;
+        publish_submitted_at: string | null;
+        platform_post_id: string | null;
+        published_url: string | null;
+        error_code: string | null;
+      }
+    | undefined;
+
+  if (!job) {
+    return { ok: false, httpStatus: 404, error: 'Job tidak ditemukan.', errorCode: 'JOB_NOT_FOUND' };
+  }
+
+  if (job.status === 'Published' || job.platform_post_id || job.published_url) {
+    return {
+      ok: false,
+      httpStatus: 409,
+      error: 'Job ini sudah terpublikasi dan tidak boleh dijalankan ulang untuk mencegah duplikasi.',
+      errorCode: 'ALREADY_PUBLISHED',
+    };
+  }
+
+  if (!['Failed', 'Action Required', 'Retry Scheduled', 'Draft'].includes(job.status)) {
+    return {
+      ok: false,
+      httpStatus: 409,
+      error: `Job berstatus ${job.status} tidak dapat diulang saat ini.`,
+      errorCode: 'JOB_NOT_RETRYABLE',
+    };
+  }
+
+  // Hydrate parent post, target, media asset, and social account directly from Supabase
+  let recoveredFromSupabase = false;
+  if (getInfraStatus().supabaseConfigured) {
+    const ctx = await hydratePublishJobContextFromSupabase(job);
+    if (ctx.fetchError) {
+      return {
+        ok: false,
+        httpStatus: 503,
+        error: `Gagal memverifikasi data postingan di Supabase sebelum retry: ${ctx.fetchError}`,
+        errorCode: 'SUPABASE_CONTEXT_FETCH_ERROR',
+      };
+    }
+    recoveredFromSupabase = ctx.hydrated && ctx.postFound && ctx.targetFound && ctx.mediaFound;
+  }
+
+  // Prevent duplicate publications: reject if any OTHER job for the same (media_asset_id, social_account_id)
+  // is already Published or actively running.
+  const siblingConflict = db
+    .prepare(
+      `SELECT id, status, published_url
+       FROM publish_jobs
+       WHERE workspace_id = ?
+         AND media_asset_id = ?
+         AND social_account_id = ?
+         AND id != ?
+         AND status IN ('Published', 'Queued', 'Scheduled', 'Creating Container', 'Uploading', 'Processing', 'Ready to Publish', 'Publishing', 'Retry Scheduled')
+       ORDER BY updated_at DESC
+       LIMIT 1`
+    )
+    .get(workspaceId, job.media_asset_id, job.social_account_id, job.id) as
+    | { id: string; status: string; published_url: string | null }
+    | undefined;
+
+  if (siblingConflict) {
+    return {
+      ok: false,
+      httpStatus: 409,
+      error:
+        siblingConflict.status === 'Published'
+          ? 'Media ini sudah terpublikasi di akun target melalui job lain — retry diblokir demi mencegah publikasi ganda.'
+          : `Akun target sudah memiliki job aktif (${siblingConflict.status}) untuk media ini — retry diblokir demi mencegah publikasi ganda.`,
+      errorCode: 'DUPLICATE_PUBLICATION_PREVENTED',
+    };
+  }
+
+  // Verify original publication intent: post, post_target, and non-deleted media_asset MUST exist
+  const postExists = db
+    .prepare(`SELECT id FROM posts WHERE id = ? AND workspace_id = ?`)
+    .get(job.post_id, workspaceId);
+  if (!postExists) {
+    return {
+      ok: false,
+      httpStatus: 409,
+      error:
+        'Data postingan asli tidak ditemukan di Supabase sehingga niat publikasi tidak dapat diverifikasi. Buat publikasi baru dari Pustaka Media jika video masih tersedia.',
+      errorCode: 'POST_NOT_FOUND',
+    };
+  }
+
+  const targetExists = db
+    .prepare(`SELECT id FROM post_targets WHERE id = ? AND post_id = ?`)
+    .get(job.post_target_id, job.post_id);
+  if (!targetExists) {
+    return {
+      ok: false,
+      httpStatus: 409,
+      error: 'Target akun postingan asli tidak ditemukan di Supabase sehingga retry tidak dapat dipulihkan secara aman.',
+      errorCode: 'TARGET_NOT_FOUND',
+    };
+  }
+
+  const mediaRow = db
+    .prepare(`SELECT id, deleted_at, status, storage_status FROM media_assets WHERE id = ? AND workspace_id = ?`)
+    .get(job.media_asset_id, workspaceId) as
+    | { id: string; deleted_at: string | null; status: string; storage_status: string | null }
+    | undefined;
+  if (
+    !mediaRow ||
+    mediaRow.deleted_at ||
+    mediaRow.status === 'deleted' ||
+    mediaRow.storage_status === 'deleted' ||
+    mediaRow.storage_status === 'missing_in_storage'
+  ) {
+    return {
+      ok: false,
+      httpStatus: 409,
+      error: 'File video untuk job ini sudah dihapus atau hilang di penyimpanan sehingga tidak dapat dipublikasikan ulang.',
+      errorCode: 'MEDIA_UNAVAILABLE',
+    };
+  }
+
+  return {
+    ok: true,
+    httpStatus: 200,
+    recoveredFromSupabase,
+    job: {
+      id: job.id,
+      status: job.status,
+      publish_submitted_at: job.publish_submitted_at,
+      error_code: job.error_code,
+    },
+  };
 }
 
 export { syncPublishJobRowAuthoritative };

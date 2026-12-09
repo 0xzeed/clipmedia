@@ -74,6 +74,7 @@ import {
   deleteMediaAssetSafely,
   getQueueDiagnostics,
   processPendingQueue,
+  verifyAndPrepareJobForSafeRetry,
 } from '../queue.ts';
 import {
   createWebhookEndpoint,
@@ -93,6 +94,7 @@ import {
   persistNewPostAndJobsAuthoritative,
   refreshMediaAssetsFromSupabase,
   refreshPublishJobsFromSupabase,
+  refreshSingleMediaAssetFromSupabase,
   SupabasePersistenceError,
   syncAfterWriteStrict,
   syncProfilesAndWorkspacesFromSupabase,
@@ -1681,6 +1683,9 @@ export function createAppRouter(): express.Router {
           markExpiredPendingAborted: z.boolean().optional(),
           completeVerifiedPending: z.boolean().optional(),
           importOrphanedVideos: z.boolean().optional(),
+          cleanDeletedDbRemainingR2: z.boolean().optional(),
+          retryFailedDeletions: z.boolean().optional(),
+          clearMissingThumbnails: z.boolean().optional(),
         })
         .optional(),
     });
@@ -1701,7 +1706,7 @@ export function createAppRouter(): express.Router {
         actorId: req.session!.userId,
         actions: parsed.data.actions,
       });
-      res.json({ ok: true, report });
+      res.json({ ok: report.failedActions.length === 0, report });
     } catch (err) {
       sendRouteError(res, err, 'Gagal menjalankan rekonsiliasi penyimpanan Cloudflare R2.');
     }
@@ -1720,8 +1725,10 @@ export function createAppRouter(): express.Router {
 
     const wsId = req.session!.workspaceId;
     let deletedCount = 0;
+    let alreadyDeletedCount = 0;
     let blockedCount = 0;
     let failedCount = 0;
+    let pendingReconciliationCount = 0;
     const results = [];
 
     for (const id of parsed.data.mediaAssetIds) {
@@ -1734,15 +1741,21 @@ export function createAppRouter(): express.Router {
       });
       results.push(result);
       if (result.deleted) deletedCount += 1;
+      else if (result.alreadyDeleted) alreadyDeletedCount += 1;
       else if (result.blocked) blockedCount += 1;
-      else failedCount += 1;
+      else {
+        failedCount += 1;
+        if (result.pendingReconciliation) pendingReconciliationCount += 1;
+      }
     }
 
     res.json({
       ok: failedCount === 0,
       deletedCount,
+      alreadyDeletedCount,
       blockedCount,
       failedCount,
+      pendingReconciliationCount,
       results,
     });
   });
@@ -1887,21 +1900,27 @@ export function createAppRouter(): express.Router {
     const parsedBody = bodySchema.safeParse(req.body || {});
     const meta = parsedBody.success ? parsedBody.data : {};
 
-    const asset = db
+    type CompleteRow = {
+      id: string;
+      storage_provider: string;
+      object_key: string;
+      thumbnail_object_key: string | null;
+      original_filename: string;
+      title: string | null;
+      source_type: string;
+      file_size_bytes: number;
+      duration_seconds: number | null;
+    };
+    let asset = db
       .prepare(`SELECT * FROM media_assets WHERE id = ? AND workspace_id = ?`)
-      .get(req.params.id, wsId) as
-      | {
-          id: string;
-          storage_provider: string;
-          object_key: string;
-          thumbnail_object_key: string | null;
-          original_filename: string;
-          title: string | null;
-          source_type: string;
-          file_size_bytes: number;
-          duration_seconds: number | null;
-        }
-      | undefined;
+      .get(req.params.id, wsId) as CompleteRow | undefined;
+
+    if (!asset && getInfraStatus().supabaseConfigured) {
+      await refreshSingleMediaAssetFromSupabase(wsId, req.params.id);
+      asset = db
+        .prepare(`SELECT * FROM media_assets WHERE id = ? AND workspace_id = ?`)
+        .get(req.params.id, wsId) as CompleteRow | undefined;
+    }
 
     if (!asset) {
       res.status(404).json({ error: 'Aset media tidak ditemukan.' });
@@ -2024,7 +2043,17 @@ export function createAppRouter(): express.Router {
        WHERE id = ? AND workspace_id = ?`
     ).run(ts, ts, asset.id, wsId);
 
-    await upsertMediaAssetAuthoritative(asset.id).catch(() => undefined);
+    try {
+      await upsertMediaAssetAuthoritative(asset.id, { verifyDeleted: true });
+    } catch (err) {
+      db.prepare(
+        `UPDATE media_assets
+         SET status = 'pending_upload', storage_status = 'pending_upload', deleted_at = NULL, updated_at = ?
+         WHERE id = ? AND workspace_id = ?`
+      ).run(ts, asset.id, wsId);
+      sendRouteError(res, err, 'Gagal menyimpan pembatalan unggahan ke Supabase.');
+      return;
+    }
     await recordMediaAuditLog({
       workspaceId: wsId,
       mediaAssetId: asset.id,
@@ -2142,6 +2171,9 @@ export function createAppRouter(): express.Router {
     }
 
     const wsId = req.session!.workspaceId;
+    if (getInfraStatus().supabaseConfigured) {
+      await refreshSingleMediaAssetFromSupabase(wsId, req.params.id);
+    }
     const asset = db
       .prepare(
         `SELECT id, title, original_filename, caption, hashtags, tags, protect_from_auto_delete, created_at, deleted_at
@@ -2162,7 +2194,7 @@ export function createAppRouter(): express.Router {
       | undefined;
 
     if (!asset || asset.deleted_at) {
-      res.status(404).json({ error: 'Aset media tidak ditemukan.' });
+      res.status(404).json({ error: 'Aset media tidak ditemukan atau sudah dihapus.' });
       return;
     }
 
@@ -2374,6 +2406,9 @@ export function createAppRouter(): express.Router {
 
     const wsId = req.session!.workspaceId;
     const data = parsed.data;
+    if (getInfraStatus().supabaseConfigured) {
+      await refreshSingleMediaAssetFromSupabase(wsId, req.params.id);
+    }
     const asset = db
       .prepare(
         `SELECT id, status, storage_status, deleted_at, original_filename, title
@@ -2390,7 +2425,7 @@ export function createAppRouter(): express.Router {
         }
       | undefined;
 
-    if (!asset || asset.deleted_at) {
+    if (!asset || asset.deleted_at || asset.status === 'deleted' || asset.storage_status === 'deleted') {
       res.status(404).json({ error: 'Aset media tidak ditemukan atau sudah dihapus.' });
       return;
     }
@@ -2616,6 +2651,13 @@ export function createAppRouter(): express.Router {
       });
     }
 
+    const prevAssetStatus = asset.status || 'ready';
+    db.prepare(`UPDATE media_assets SET status = 'in_use', updated_at = ? WHERE id = ? AND workspace_id = ?`).run(
+      ts,
+      asset.id,
+      wsId
+    );
+
     try {
       await persistNewPostAndJobsAuthoritative({
         workspaceId: wsId,
@@ -2623,6 +2665,17 @@ export function createAppRouter(): express.Router {
         mediaAssetId: asset.id,
       });
     } catch (err) {
+      try {
+        db.prepare(`DELETE FROM posts WHERE id = ?`).run(postId);
+        db.prepare(`UPDATE media_assets SET status = ?, updated_at = ? WHERE id = ? AND workspace_id = ?`).run(
+          prevAssetStatus,
+          nowIso(),
+          asset.id,
+          wsId
+        );
+      } catch {
+        // Best-effort local rollback
+      }
       sendRouteError(res, err, 'Gagal menyimpan tugas publikasi ke Supabase.');
       return;
     }
@@ -2651,8 +2704,8 @@ export function createAppRouter(): express.Router {
         sourceType: 'manual',
         targets: accounts.map((a) => ({ platform: a.platform, accountName: a.display_name, scheduledFor: scheduledIso })),
       }).catch(() => {});
-    } else {
-      // Non-blocking background queue kick (same architecture as /posts)
+    } else if (!IS_SERVERLESS) {
+      // Non-blocking background queue kick on persistent servers; on Vercel serverless cron/worker claims cleanly
       setImmediate(() => {
         void processPendingQueue(`reuse-${wsId.slice(0, 8)}`, 6, 'reuse-publish').catch(() => undefined);
       });
@@ -2696,6 +2749,9 @@ export function createAppRouter(): express.Router {
         error: result.message,
         errorCode: 'MEDIA_DELETE_VERIFICATION_FAILED',
         partialFailure: true,
+        pendingReconciliation: Boolean(result.pendingReconciliation),
+        verifiedInStorage: Boolean(result.verifiedInStorage),
+        verifiedInDatabase: Boolean(result.verifiedInDatabase),
       });
       return;
     }
@@ -2709,6 +2765,9 @@ export function createAppRouter(): express.Router {
       ok: true,
       deleted: result.deleted,
       alreadyDeleted: result.alreadyDeleted,
+      pendingReconciliation: false,
+      verifiedInStorage: Boolean(result.verifiedInStorage),
+      verifiedInDatabase: Boolean(result.verifiedInDatabase),
       mediaAssetId: result.mediaAssetId,
       message: result.message,
     });
@@ -2736,7 +2795,11 @@ export function createAppRouter(): express.Router {
     }
   });
 
-  router.get('/media', (req: AuthedRequest, res) => {
+  router.get('/media', async (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    if (getInfraStatus().supabaseConfigured) {
+      await refreshMediaAssetsFromSupabase(wsId).catch(() => undefined);
+    }
     const rows = db
       .prepare(
         `SELECT id, original_filename, title, mime_type, file_size_bytes, duration_seconds, width, height,
@@ -2744,7 +2807,7 @@ export function createAppRouter(): express.Router {
                 retention_hours, expires_at, deleted_at, created_at
          FROM media_assets WHERE workspace_id = ? ORDER BY created_at DESC LIMIT 100`
       )
-      .all(req.session!.workspaceId);
+      .all(wsId);
     res.json({ media: rows });
   });
 
@@ -3483,24 +3546,16 @@ export function createAppRouter(): express.Router {
 
   router.post('/queue/:id/retry', async (req: AuthedRequest, res) => {
     const wsId = req.session!.workspaceId;
-    if (IS_SERVERLESS) {
-      await refreshPublishJobsFromSupabase(wsId).catch(() => undefined);
-    }
-    const existing = db
-      .prepare(`SELECT id, status, publish_submitted_at FROM publish_jobs WHERE id = ? AND workspace_id = ?`)
-      .get(req.params.id, wsId) as { id: string; status: string; publish_submitted_at: string | null } | undefined;
-
-    if (!existing) {
-      res.status(404).json({ error: 'Job tidak ditemukan.' });
-      return;
-    }
-    if (!['Failed', 'Action Required', 'Retry Scheduled', 'Draft'].includes(existing.status)) {
-      res.status(409).json({
-        error: `Job berstatus ${existing.status} tidak dapat diulang saat ini.`,
+    const verification = await verifyAndPrepareJobForSafeRetry(wsId, req.params.id);
+    if (!verification.ok || !verification.job) {
+      res.status(verification.httpStatus).json({
+        error: verification.error || 'Job tidak dapat diulang saat ini.',
+        errorCode: verification.errorCode,
       });
       return;
     }
 
+    const existing = verification.job;
     const ts = nowIso();
     const keepContainer = existing.publish_submitted_at ? 1 : 0;
     db.prepare(
@@ -3530,7 +3585,12 @@ export function createAppRouter(): express.Router {
       if (!IS_SERVERLESS) {
         void processPendingQueue('ui-retry', 5, 'ui-retry');
       }
-      res.status(202).json({ ok: true, accepted: true, status: 'Queued' });
+      res.status(202).json({
+        ok: true,
+        accepted: true,
+        status: 'Queued',
+        recoveredFromSupabase: Boolean(verification.recoveredFromSupabase),
+      });
     } catch (err) {
       sendRouteError(res, err, 'Gagal menyinkronkan status antrean ke Supabase.');
     }

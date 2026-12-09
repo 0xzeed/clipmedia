@@ -10,6 +10,8 @@ import {
 } from './storage.ts';
 import {
   insertMediaAuditLogAuthoritative,
+  refreshMediaAssetsFromSupabase,
+  refreshSingleMediaAssetFromSupabase,
   upsertMediaAssetAuthoritative,
 } from './sync.ts';
 
@@ -67,6 +69,9 @@ export interface SafeDeleteMediaResult {
   alreadyDeleted: boolean;
   blocked: boolean;
   partialFailure: boolean;
+  pendingReconciliation?: boolean;
+  verifiedInStorage?: boolean;
+  verifiedInDatabase?: boolean;
   mediaAssetId: string;
   message: string;
   blockingJobs: ActiveMediaJobRef[];
@@ -200,6 +205,9 @@ export interface StorageReconciliationReport {
     expiredPendingUploads: number;
     incorrectFileSizes: number;
     duplicateRecordGroups: number;
+    deletedDbWithRemainingR2Objects: number;
+    failedDeletions: number;
+    missingThumbnails: number;
   };
   missingR2Objects: Array<{
     mediaAssetId: string;
@@ -209,6 +217,7 @@ export interface StorageReconciliationReport {
     fileSizeBytes: number;
     sourceType: string;
     createdAt: string;
+    pendingSupabaseDelete?: boolean;
   }>;
   orphanedR2Objects: Array<{
     objectKey: string;
@@ -249,7 +258,31 @@ export interface StorageReconciliationReport {
       createdAt: string;
     }>;
   }>;
+  deletedDbWithRemainingR2Objects: Array<{
+    mediaAssetId: string;
+    title: string;
+    originalFilename: string;
+    objectKey: string;
+    storageSizeBytes: number;
+    deletedAt: string | null;
+  }>;
+  failedDeletions: Array<{
+    mediaAssetId: string;
+    title: string;
+    originalFilename: string;
+    objectKey: string;
+    pendingSupabaseDelete: boolean;
+    lastDeleteError: string | null;
+    updatedAt: string;
+  }>;
+  missingThumbnails: Array<{
+    mediaAssetId: string;
+    title: string;
+    originalFilename: string;
+    thumbnailObjectKey: string;
+  }>;
   appliedActions: string[];
+  failedActions: string[];
 }
 
 type PlatformKey = 'youtube' | 'tiktok' | 'facebook' | 'instagram';
@@ -483,6 +516,18 @@ export function getActiveMediaJobReferences(
   }));
 }
 
+function parseMetadataObj(raw: string | null | undefined): Record<string, unknown> {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
 export async function safeDeleteMediaAsset(params: {
   workspaceId: string;
   mediaAssetId: string;
@@ -492,10 +537,36 @@ export async function safeDeleteMediaAsset(params: {
 }): Promise<SafeDeleteMediaResult> {
   const { workspaceId, mediaAssetId, actorId = null, actorType = 'super_admin', reason = 'manual_delete' } = params;
 
+  // Always consult authoritative Supabase state first when configured so serverless containers
+  // never act on stale SQLite or miss active jobs created on another instance.
+  if (getInfraStatus().supabaseConfigured) {
+    const refresh = await refreshSingleMediaAssetFromSupabase(workspaceId, mediaAssetId);
+    if (refresh.fetchError) {
+      const localCheck = db
+        .prepare(`SELECT id FROM media_assets WHERE id = ? AND workspace_id = ?`)
+        .get(mediaAssetId, workspaceId);
+      if (!localCheck) {
+        return {
+          ok: false,
+          deleted: false,
+          alreadyDeleted: false,
+          blocked: false,
+          partialFailure: true,
+          pendingReconciliation: true,
+          verifiedInStorage: false,
+          verifiedInDatabase: false,
+          mediaAssetId,
+          message: `Gagal memeriksa status media di Supabase sebelum menghapus: ${refresh.fetchError}`,
+          blockingJobs: [],
+        };
+      }
+    }
+  }
+
   const asset = db
     .prepare(
       `SELECT id, workspace_id, storage_provider, object_key, thumbnail_object_key,
-              original_filename, title, status, storage_status, deleted_at
+              original_filename, title, status, storage_status, metadata_json, deleted_at
        FROM media_assets
        WHERE id = ? AND workspace_id = ?`
     )
@@ -510,6 +581,7 @@ export async function safeDeleteMediaAsset(params: {
         title: string | null;
         status: string;
         storage_status: string | null;
+        metadata_json: string | null;
         deleted_at: string | null;
       }
     | undefined;
@@ -527,13 +599,23 @@ export async function safeDeleteMediaAsset(params: {
     };
   }
 
-  if (asset.deleted_at && asset.storage_status === 'deleted') {
+  if (asset.deleted_at && asset.status === 'deleted' && asset.storage_status === 'deleted') {
+    // Ensure lingering R2 object (if any) is cleaned up idempotently
+    if (isValidWorkspaceObjectKey(workspaceId, asset.object_key)) {
+      await deleteStoredObjectVerified({
+        storageProvider: asset.storage_provider,
+        objectKey: asset.object_key,
+      }).catch(() => undefined);
+    }
     return {
       ok: true,
       deleted: false,
       alreadyDeleted: true,
       blocked: false,
       partialFailure: false,
+      pendingReconciliation: false,
+      verifiedInStorage: true,
+      verifiedInDatabase: true,
       mediaAssetId,
       message: 'Media ini sudah dihapus sebelumnya.',
       blockingJobs: [],
@@ -595,7 +677,9 @@ export async function safeDeleteMediaAsset(params: {
     };
   }
 
-  // Verify deletion from Cloudflare R2 / local storage BEFORE marking database as deleted
+  const prevMeta = parseMetadataObj(asset.metadata_json);
+
+  // Step 1: Verify deletion from Cloudflare R2 / local storage BEFORE marking database as deleted
   const deleteCheck = await deleteStoredObjectVerified({
     storageProvider: asset.storage_provider,
     objectKey: asset.object_key,
@@ -604,16 +688,28 @@ export async function safeDeleteMediaAsset(params: {
   const ts = nowIso();
 
   if (!deleteCheck.deleted) {
-    db.prepare(
-      `UPDATE media_assets
-       SET storage_status = 'delete_failed', updated_at = ?
-       WHERE id = ? AND workspace_id = ?`
-    ).run(ts, asset.id, workspaceId);
-    await upsertMediaAssetAuthoritative(asset.id).catch(() => undefined);
-
-    const errMsg =
+    const r2ErrMsg =
       deleteCheck.error ||
       `Gagal memverifikasi penghapusan objek penyimpanan untuk "${asset.title || asset.original_filename}". Metadata database tetap dipertahankan agar dapat dicoba lagi.`;
+    const failedMeta = {
+      ...prevMeta,
+      lastDeleteError: r2ErrMsg,
+      lastDeleteAttemptAt: ts,
+      pendingSupabaseDelete: false,
+    };
+
+    db.prepare(
+      `UPDATE media_assets
+       SET storage_status = 'delete_failed', metadata_json = ?, updated_at = ?
+       WHERE id = ? AND workspace_id = ?`
+    ).run(JSON.stringify(failedMeta), ts, asset.id, workspaceId);
+
+    let dbSyncNote = '';
+    try {
+      await upsertMediaAssetAuthoritative(asset.id);
+    } catch (syncErr) {
+      dbSyncNote = ` (Status delete_failed juga gagal disinkronkan ke Supabase: ${syncErr instanceof Error ? syncErr.message : 'kesalahan database'})`;
+    }
 
     await recordMediaAuditLog({
       workspaceId,
@@ -622,7 +718,7 @@ export async function safeDeleteMediaAsset(params: {
       actorType,
       action: 'delete_failed',
       status: 'failed',
-      summary: errMsg,
+      summary: `${r2ErrMsg}${dbSyncNote}`,
       details: { reason, objectKey: asset.object_key, storageProvider: asset.storage_provider },
     });
 
@@ -632,8 +728,11 @@ export async function safeDeleteMediaAsset(params: {
       alreadyDeleted: false,
       blocked: false,
       partialFailure: true,
+      pendingReconciliation: true,
+      verifiedInStorage: false,
+      verifiedInDatabase: false,
       mediaAssetId: asset.id,
-      message: errMsg,
+      message: `${r2ErrMsg}${dbSyncNote}`,
       blockingJobs: [],
     };
   }
@@ -646,21 +745,95 @@ export async function safeDeleteMediaAsset(params: {
     }).catch(() => undefined);
   }
 
-  // Soft-mark media_assets as deleted while preserving posts, publish_jobs, published_url, and audit logs
+  // Step 2: Persist permanent soft-delete to Supabase and VERIFY persisted state before reporting success
+  const prevStatus = asset.status || 'ready';
+  const prevMetaJson = asset.metadata_json || '{}';
+  const deletedMeta: Record<string, unknown> = {
+    ...prevMeta,
+    r2DeletedAt: ts,
+    r2AlreadyMissing: deleteCheck.alreadyMissing,
+  };
+  delete deletedMeta.pendingSupabaseDelete;
+  delete deletedMeta.lastDeleteError;
+
   db.prepare(
     `UPDATE media_assets
      SET status = 'deleted',
          storage_status = 'deleted',
          deleted_at = ?,
+         metadata_json = ?,
          updated_at = ?
      WHERE id = ? AND workspace_id = ?`
-  ).run(ts, ts, asset.id, workspaceId);
+  ).run(ts, JSON.stringify(deletedMeta), ts, asset.id, workspaceId);
 
-  await upsertMediaAssetAuthoritative(asset.id).catch(() => undefined);
+  try {
+    await upsertMediaAssetAuthoritative(asset.id, { verifyDeleted: true });
+  } catch (persistErr) {
+    // Recoverable partial failure: R2 object is verified deleted, but Supabase update/verification failed!
+    // NEVER report success — mark recoverable delete_failed with pendingSupabaseDelete flag.
+    const persistErrMsg =
+      persistErr instanceof Error
+        ? persistErr.message
+        : 'Gagal menyimpan atau memverifikasi status penghapusan di Supabase.';
+    const recoverableMeta = {
+      ...parseMetadataObj(prevMetaJson),
+      pendingSupabaseDelete: true,
+      r2DeletedAt: ts,
+      r2AlreadyMissing: deleteCheck.alreadyMissing,
+      lastDeleteError: persistErrMsg,
+      lastDeleteAttemptAt: ts,
+    };
+    const fallbackStatus = prevStatus === 'deleted' ? 'ready' : prevStatus;
+
+    db.prepare(
+      `UPDATE media_assets
+       SET status = ?,
+           storage_status = 'delete_failed',
+           deleted_at = NULL,
+           metadata_json = ?,
+           updated_at = ?
+       WHERE id = ? AND workspace_id = ?`
+    ).run(fallbackStatus, JSON.stringify(recoverableMeta), ts, asset.id, workspaceId);
+
+    const partialMsg = `File "${asset.title || asset.original_filename}" sudah terhapus di penyimpanan, tetapi pembaruan database Supabase gagal diverifikasi (${persistErrMsg}). Klik "Coba Hapus Ulang" atau jalankan Rekonsiliasi Penyimpanan untuk menuntaskannya.`;
+
+    await recordMediaAuditLog({
+      workspaceId,
+      mediaAssetId: asset.id,
+      actorId,
+      actorType,
+      action: 'delete_partial_failure',
+      status: 'failed',
+      summary: partialMsg,
+      details: {
+        reason,
+        objectKey: asset.object_key,
+        storageProvider: asset.storage_provider,
+        r2Deleted: true,
+        r2AlreadyMissing: deleteCheck.alreadyMissing,
+        supabasePersisted: false,
+        error: persistErrMsg,
+      },
+    });
+
+    return {
+      ok: false,
+      deleted: false,
+      alreadyDeleted: false,
+      blocked: false,
+      partialFailure: true,
+      pendingReconciliation: true,
+      verifiedInStorage: true,
+      verifiedInDatabase: false,
+      mediaAssetId: asset.id,
+      message: partialMsg,
+      blockingJobs: [],
+    };
+  }
 
   const okMsg = deleteCheck.alreadyMissing
-    ? `File "${asset.title || asset.original_filename}" sudah tidak ada di penyimpanan; status database disinkronkan menjadi dihapus dan riwayat publikasi tetap terjaga.`
-    : `File "${asset.title || asset.original_filename}" berhasil dihapus dari penyimpanan dan diverifikasi; riwayat publikasi tetap terjaga.`;
+    ? `File "${asset.title || asset.original_filename}" sudah tidak ada di penyimpanan; status penghapusan telah diverifikasi di Supabase dan riwayat publikasi tetap terjaga.`
+    : `File "${asset.title || asset.original_filename}" berhasil dihapus permanen dari penyimpanan dan diverifikasi di Supabase; riwayat publikasi tetap terjaga.`;
 
   await recordMediaAuditLog({
     workspaceId,
@@ -675,6 +848,8 @@ export async function safeDeleteMediaAsset(params: {
       objectKey: asset.object_key,
       storageProvider: asset.storage_provider,
       alreadyMissingInStorage: deleteCheck.alreadyMissing,
+      verifiedInStorage: true,
+      verifiedInDatabase: true,
     },
   });
 
@@ -684,6 +859,9 @@ export async function safeDeleteMediaAsset(params: {
     alreadyDeleted: false,
     blocked: false,
     partialFailure: false,
+    pendingReconciliation: false,
+    verifiedInStorage: true,
+    verifiedInDatabase: true,
     mediaAssetId: asset.id,
     message: okMsg,
     blockingJobs: [],
@@ -1195,22 +1373,32 @@ export async function reconcileWorkspaceStorage(params: {
     markExpiredPendingAborted?: boolean;
     completeVerifiedPending?: boolean;
     importOrphanedVideos?: boolean;
+    cleanDeletedDbRemainingR2?: boolean;
+    retryFailedDeletions?: boolean;
+    clearMissingThumbnails?: boolean;
   };
 }): Promise<StorageReconciliationReport> {
   const { workspaceId, actorId, actions = {} } = params;
   const ranAt = nowIso();
+
+  // Pull authoritative Supabase state BEFORE reconciling so stale SQLite never resurrects deleted rows
+  if (getInfraStatus().supabaseConfigured) {
+    await refreshMediaAssetsFromSupabase(workspaceId);
+  }
+
   const listing = await listStoredObjectsPaginated({ workspaceId, maxObjects: 5000 });
   const storageMap = new Map(listing.objects.map((o) => [o.key, o]));
 
   const dbRows = db
     .prepare(
-      `SELECT id, object_key, thumbnail_object_key, original_filename, title, file_size_bytes,
-              sha256_hash, source_type, status, storage_status, deleted_at, created_at
+      `SELECT id, storage_provider, object_key, thumbnail_object_key, original_filename, title, file_size_bytes,
+              sha256_hash, source_type, status, storage_status, metadata_json, deleted_at, created_at, updated_at
        FROM media_assets
        WHERE workspace_id = ?`
     )
     .all(workspaceId) as Array<{
     id: string;
+    storage_provider: string;
     object_key: string;
     thumbnail_object_key: string | null;
     original_filename: string;
@@ -1220,8 +1408,10 @@ export async function reconcileWorkspaceStorage(params: {
     source_type: string;
     status: string;
     storage_status: string | null;
+    metadata_json: string | null;
     deleted_at: string | null;
     created_at: string;
+    updated_at: string;
   }>;
 
   const knownObjectKeys = new Set<string>();
@@ -1231,18 +1421,80 @@ export async function reconcileWorkspaceStorage(params: {
   }
 
   const activeDbRows = dbRows.filter((r) => !r.deleted_at && r.status !== 'deleted' && r.status !== 'aborted');
+  const deletedDbRows = dbRows.filter((r) => Boolean(r.deleted_at) || r.status === 'deleted');
 
   const missingR2Objects: StorageReconciliationReport['missingR2Objects'] = [];
   const incompleteUploads: StorageReconciliationReport['incompleteUploads'] = [];
   const expiredPendingUploads: StorageReconciliationReport['expiredPendingUploads'] = [];
   const incorrectFileSizes: StorageReconciliationReport['incorrectFileSizes'] = [];
+  const deletedDbWithRemainingR2Objects: StorageReconciliationReport['deletedDbWithRemainingR2Objects'] = [];
+  const failedDeletions: StorageReconciliationReport['failedDeletions'] = [];
+  const missingThumbnails: StorageReconciliationReport['missingThumbnails'] = [];
   const appliedActions: string[] = [];
+  const failedActions: string[] = [];
 
   const nowMs = Date.now();
   const expiredPendingCutoffHours = 24;
 
+  // 1. Inspect deleted DB rows whose R2 objects still remain in storage (never auto-deleted on dry scan!)
+  for (const r of deletedDbRows) {
+    const stored = storageMap.get(r.object_key);
+    if (!stored) continue;
+    deletedDbWithRemainingR2Objects.push({
+      mediaAssetId: r.id,
+      title: r.title || cleanDefaultTitle(r.original_filename),
+      originalFilename: r.original_filename,
+      objectKey: r.object_key,
+      storageSizeBytes: stored.sizeBytes,
+      deletedAt: r.deleted_at,
+    });
+    if (actions.cleanDeletedDbRemainingR2 && isValidWorkspaceObjectKey(workspaceId, r.object_key)) {
+      const del = await deleteStoredObjectVerified({
+        storageProvider: r.storage_provider || listing.storageProvider,
+        objectKey: r.object_key,
+      });
+      if (del.deleted) {
+        storageMap.delete(r.object_key);
+        appliedActions.push(`Membersihkan objek R2 sisa dari media yang sudah dihapus: ${r.original_filename}`);
+      } else {
+        failedActions.push(`Gagal menghapus sisa objek R2 ${r.original_filename}: ${del.error || 'verifikasi gagal'}`);
+      }
+    }
+  }
+
+  // 2. Inspect active DB rows (pending uploads, failed deletions, missing objects, missing thumbnails, size drift)
   for (const r of activeDbRows) {
     const stored = storageMap.get(r.object_key);
+    const meta = parseMetadataObj(r.metadata_json);
+    const pendingSupabaseDelete = Boolean(meta.pendingSupabaseDelete);
+
+    if (r.storage_status === 'delete_failed' || pendingSupabaseDelete) {
+      failedDeletions.push({
+        mediaAssetId: r.id,
+        title: r.title || cleanDefaultTitle(r.original_filename),
+        originalFilename: r.original_filename,
+        objectKey: r.object_key,
+        pendingSupabaseDelete,
+        lastDeleteError: typeof meta.lastDeleteError === 'string' ? meta.lastDeleteError : null,
+        updatedAt: r.updated_at,
+      });
+
+      if (actions.retryFailedDeletions) {
+        const retryRes = await safeDeleteMediaAsset({
+          workspaceId,
+          mediaAssetId: r.id,
+          actorId,
+          actorType: 'super_admin',
+          reason: 'reconciliation_retry_delete',
+        });
+        if (retryRes.deleted || retryRes.alreadyDeleted) {
+          appliedActions.push(`Menuntaskan penghapusan tertunda: ${r.original_filename}`);
+          continue;
+        } else {
+          failedActions.push(`Gagal menuntaskan penghapusan ${r.original_filename}: ${retryRes.message}`);
+        }
+      }
+    }
 
     if (r.status === 'pending_upload') {
       const ageHours = Math.max(0, Number(((nowMs - new Date(r.created_at).getTime()) / 3_600_000).toFixed(1)));
@@ -1262,8 +1514,14 @@ export async function reconcileWorkspaceStorage(params: {
                file_size_bytes = ?, updated_at = ?
            WHERE id = ? AND workspace_id = ?`
         ).run(ranAt, stored.sizeBytes, ranAt, r.id, workspaceId);
-        await upsertMediaAssetAuthoritative(r.id).catch(() => undefined);
-        appliedActions.push(`Menyelesaikan unggahan tertunda yang sudah ada di penyimpanan: ${r.original_filename}`);
+        try {
+          await upsertMediaAssetAuthoritative(r.id);
+          appliedActions.push(`Menyelesaikan unggahan tertunda yang sudah ada di penyimpanan: ${r.original_filename}`);
+        } catch (err) {
+          failedActions.push(
+            `Gagal menyinkronkan penyelesaian pending ${r.original_filename} ke Supabase: ${err instanceof Error ? err.message : 'kesalahan database'}`
+          );
+        }
       } else if (!stored && ageHours >= expiredPendingCutoffHours) {
         expiredPendingUploads.push({
           mediaAssetId: r.id,
@@ -1278,11 +1536,40 @@ export async function reconcileWorkspaceStorage(params: {
              SET status = 'aborted', storage_status = 'deleted', deleted_at = ?, updated_at = ?
              WHERE id = ? AND workspace_id = ?`
           ).run(ranAt, ranAt, r.id, workspaceId);
-          await upsertMediaAssetAuthoritative(r.id).catch(() => undefined);
-          appliedActions.push(`Menandai unggahan tertunda kedaluwarsa sebagai dibatalkan: ${r.original_filename}`);
+          try {
+            await upsertMediaAssetAuthoritative(r.id, { verifyDeleted: true });
+            appliedActions.push(`Menandai unggahan tertunda kedaluwarsa sebagai dibatalkan: ${r.original_filename}`);
+          } catch (err) {
+            failedActions.push(
+              `Gagal menyimpan status aborted ${r.original_filename} ke Supabase: ${err instanceof Error ? err.message : 'kesalahan database'}`
+            );
+          }
         }
       }
       continue;
+    }
+
+    // Check missing thumbnail on active rows
+    if (r.thumbnail_object_key && !storageMap.has(r.thumbnail_object_key)) {
+      missingThumbnails.push({
+        mediaAssetId: r.id,
+        title: r.title || cleanDefaultTitle(r.original_filename),
+        originalFilename: r.original_filename,
+        thumbnailObjectKey: r.thumbnail_object_key,
+      });
+      if (actions.clearMissingThumbnails) {
+        db.prepare(
+          `UPDATE media_assets SET thumbnail_object_key = NULL, updated_at = ? WHERE id = ? AND workspace_id = ?`
+        ).run(ranAt, r.id, workspaceId);
+        try {
+          await upsertMediaAssetAuthoritative(r.id);
+          appliedActions.push(`Membersihkan referensi thumbnail hilang: ${r.original_filename}`);
+        } catch (err) {
+          failedActions.push(
+            `Gagal membersihkan referensi thumbnail ${r.original_filename} di Supabase: ${err instanceof Error ? err.message : 'kesalahan database'}`
+          );
+        }
+      }
     }
 
     if (!stored) {
@@ -1294,15 +1581,37 @@ export async function reconcileWorkspaceStorage(params: {
         fileSizeBytes: Number(r.file_size_bytes || 0),
         sourceType: r.source_type,
         createdAt: r.created_at,
+        pendingSupabaseDelete,
       });
-      if (actions.markMissingInStorage && r.storage_status !== 'missing_in_storage') {
-        db.prepare(
-          `UPDATE media_assets
-           SET storage_status = 'missing_in_storage', updated_at = ?
-           WHERE id = ? AND workspace_id = ?`
-        ).run(ranAt, r.id, workspaceId);
-        await upsertMediaAssetAuthoritative(r.id).catch(() => undefined);
-        appliedActions.push(`Menandai media hilang di penyimpanan: ${r.original_filename}`);
+      if (actions.markMissingInStorage) {
+        if (pendingSupabaseDelete) {
+          const fin = await safeDeleteMediaAsset({
+            workspaceId,
+            mediaAssetId: r.id,
+            actorId,
+            actorType: 'super_admin',
+            reason: 'reconciliation_finalize_deleted',
+          });
+          if (fin.deleted || fin.alreadyDeleted) {
+            appliedActions.push(`Menuntaskan penghapusan DB untuk objek yang sudah terhapus di R2: ${r.original_filename}`);
+          } else {
+            failedActions.push(`Gagal menuntaskan penghapusan ${r.original_filename}: ${fin.message}`);
+          }
+        } else if (r.storage_status !== 'missing_in_storage') {
+          db.prepare(
+            `UPDATE media_assets
+             SET storage_status = 'missing_in_storage', updated_at = ?
+             WHERE id = ? AND workspace_id = ?`
+          ).run(ranAt, r.id, workspaceId);
+          try {
+            await upsertMediaAssetAuthoritative(r.id);
+            appliedActions.push(`Menandai media hilang di penyimpanan: ${r.original_filename}`);
+          } catch (err) {
+            failedActions.push(
+              `Gagal menyimpan status missing_in_storage ${r.original_filename} ke Supabase: ${err instanceof Error ? err.message : 'kesalahan database'}`
+            );
+          }
+        }
       }
     } else if (stored.sizeBytes > 0 && Number(r.file_size_bytes || 0) !== stored.sizeBytes) {
       incorrectFileSizes.push({
@@ -1318,15 +1627,21 @@ export async function reconcileWorkspaceStorage(params: {
            SET file_size_bytes = ?, storage_status = 'available', storage_verified_at = ?, updated_at = ?
            WHERE id = ? AND workspace_id = ?`
         ).run(stored.sizeBytes, ranAt, ranAt, r.id, workspaceId);
-        await upsertMediaAssetAuthoritative(r.id).catch(() => undefined);
-        appliedActions.push(
-          `Menyesuaikan ukuran berkas ${r.original_filename} (${r.file_size_bytes} -> ${stored.sizeBytes} byte)`
-        );
+        try {
+          await upsertMediaAssetAuthoritative(r.id);
+          appliedActions.push(
+            `Menyesuaikan ukuran berkas ${r.original_filename} (${r.file_size_bytes} -> ${stored.sizeBytes} byte)`
+          );
+        } catch (err) {
+          failedActions.push(
+            `Gagal menyimpan ukuran berkas ${r.original_filename} ke Supabase: ${err instanceof Error ? err.message : 'kesalahan database'}`
+          );
+        }
       }
     }
   }
 
-  // Detect orphaned objects in R2 / local storage — NEVER auto-delete them!
+  // 3. Detect orphaned objects in R2 / local storage — NEVER auto-delete them!
   const orphanedR2Objects: StorageReconciliationReport['orphanedR2Objects'] = [];
   const policy = getWorkspaceRetentionPolicy(workspaceId);
   const { retentionHours, expiresAt } = computeExpirationForRetention(policy);
@@ -1378,13 +1693,20 @@ export async function reconcileWorkspaceStorage(params: {
           obj.lastModified || ranAt,
           ranAt
         );
-        await upsertMediaAssetAuthoritative(importId).catch(() => undefined);
-        appliedActions.push(`Mengimpor objek video yatim ke Pustaka Media: ${fname}`);
+        try {
+          await upsertMediaAssetAuthoritative(importId);
+          appliedActions.push(`Mengimpor objek video yatim ke Pustaka Media: ${fname}`);
+        } catch (err) {
+          db.prepare(`DELETE FROM media_assets WHERE id = ?`).run(importId);
+          failedActions.push(
+            `Gagal menyimpan video yatim ${fname} ke Supabase: ${err instanceof Error ? err.message : 'kesalahan database'}`
+          );
+        }
       }
     }
   }
 
-  // Detect duplicate active records by SHA-256 hash
+  // 4. Detect duplicate active records by SHA-256 hash
   const byHash = new Map<string, typeof activeDbRows>();
   for (const r of activeDbRows) {
     if (!r.sha256_hash || r.status === 'pending_upload') continue;
@@ -1415,8 +1737,8 @@ export async function reconcileWorkspaceStorage(params: {
     actorId,
     actorType: 'super_admin',
     action: 'storage_reconciled',
-    status: 'success',
-    summary: `Rekonsiliasi penyimpanan selesai (${listing.objects.length} objek dipindai, ${missingR2Objects.length} hilang, ${orphanedR2Objects.length} yatim, ${appliedActions.length} tindakan diterapkan).`,
+    status: failedActions.length > 0 ? 'warning' : 'success',
+    summary: `Rekonsiliasi penyimpanan selesai (${listing.objects.length} objek dipindai, ${missingR2Objects.length} hilang, ${orphanedR2Objects.length} yatim, ${failedDeletions.length} gagal hapus, ${deletedDbWithRemainingR2Objects.length} sisa R2, ${appliedActions.length} diterapkan${failedActions.length > 0 ? `, ${failedActions.length} gagal` : ''}).`,
     details: {
       storageProvider: listing.storageProvider,
       pagesScanned: listing.pagesScanned,
@@ -1424,7 +1746,11 @@ export async function reconcileWorkspaceStorage(params: {
       orphanedCount: orphanedR2Objects.length,
       incompleteCount: incompleteUploads.length,
       incorrectSizeCount: incorrectFileSizes.length,
+      deletedDbWithRemainingR2Count: deletedDbWithRemainingR2Objects.length,
+      failedDeletionsCount: failedDeletions.length,
+      missingThumbnailsCount: missingThumbnails.length,
       appliedActionsCount: appliedActions.length,
+      failedActionsCount: failedActions.length,
     },
   });
 
@@ -1443,6 +1769,9 @@ export async function reconcileWorkspaceStorage(params: {
       expiredPendingUploads: expiredPendingUploads.length,
       incorrectFileSizes: incorrectFileSizes.length,
       duplicateRecordGroups: duplicateRecordGroups.length,
+      deletedDbWithRemainingR2Objects: deletedDbWithRemainingR2Objects.length,
+      failedDeletions: failedDeletions.length,
+      missingThumbnails: missingThumbnails.length,
     },
     missingR2Objects,
     orphanedR2Objects,
@@ -1450,7 +1779,11 @@ export async function reconcileWorkspaceStorage(params: {
     expiredPendingUploads,
     incorrectFileSizes,
     duplicateRecordGroups,
+    deletedDbWithRemainingR2Objects,
+    failedDeletions,
+    missingThumbnails,
     appliedActions,
+    failedActions,
   };
 }
 

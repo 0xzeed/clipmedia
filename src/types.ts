@@ -854,6 +854,9 @@ export interface StorageReconciliationReport {
     expiredPendingUploads: number;
     incorrectFileSizes: number;
     duplicateRecordGroups: number;
+    deletedDbWithRemainingR2Objects?: number;
+    failedDeletions?: number;
+    missingThumbnails?: number;
   };
   missingR2Objects: Array<{
     mediaAssetId: string;
@@ -863,6 +866,7 @@ export interface StorageReconciliationReport {
     fileSizeBytes: number;
     sourceType: string;
     createdAt: string;
+    pendingSupabaseDelete?: boolean;
   }>;
   orphanedR2Objects: Array<{
     objectKey: string;
@@ -903,6 +907,30 @@ export interface StorageReconciliationReport {
       createdAt: string;
     }>;
   }>;
+  deletedDbWithRemainingR2Objects?: Array<{
+    mediaAssetId: string;
+    title: string;
+    originalFilename: string;
+    objectKey: string;
+    storageSizeBytes: number;
+    deletedAt: string | null;
+  }>;
+  failedDeletions?: Array<{
+    mediaAssetId: string;
+    title: string;
+    originalFilename: string;
+    objectKey: string;
+    pendingSupabaseDelete: boolean;
+    lastDeleteError: string | null;
+    updatedAt: string;
+  }>;
+  missingThumbnails?: Array<{
+    mediaAssetId: string;
+    title: string;
+    originalFilename: string;
+    thumbnailObjectKey: string;
+  }>;
   appliedActions: string[];
+  failedActions?: string[];
 }
 

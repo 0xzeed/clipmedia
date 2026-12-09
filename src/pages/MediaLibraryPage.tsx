@@ -239,18 +239,25 @@ export function MediaLibraryPage({
 
   const handleConfirmSingleDelete = async () => {
     if (!singleDeleteTarget || !singleDeleteConfirmed) return;
+    const target = singleDeleteTarget;
     setSingleDeleting(true);
     setBanner(null);
     try {
-      const res = await apiRequest<{ ok: boolean; message: string }>(
-        `/api/media/${singleDeleteTarget.id}`,
-        { method: 'DELETE' }
-      );
+      const res = await apiRequest<{
+        ok: boolean;
+        deleted?: boolean;
+        alreadyDeleted?: boolean;
+        message: string;
+      }>(`/api/media/${target.id}`, { method: 'DELETE' });
       setBanner({
         type: 'success',
-        text: res.message || `Video "${singleDeleteTarget.title}" berhasil dihapus.`,
+        text: res.message || `Video "${target.title}" berhasil dihapus permanen.`,
       });
-      if (detailMediaId === singleDeleteTarget.id) setDetailMediaId(null);
+      if (detailMediaId === target.id) setDetailMediaId(null);
+      if (storageFilter !== 'deleted' && storageFilter !== 'all') {
+        setItems((prev) => prev.filter((it) => it.id !== target.id));
+      }
+      setSelectedIds((prev) => prev.filter((id) => id !== target.id));
       setSingleDeleteTarget(null);
       setSingleDeleteConfirmed(false);
       await loadLibrary();
@@ -259,6 +266,9 @@ export function MediaLibraryPage({
         type: 'error',
         text: err instanceof Error ? err.message : 'Penghapusan video gagal.',
       });
+      setSingleDeleteTarget(null);
+      setSingleDeleteConfirmed(false);
+      await loadLibrary();
     } finally {
       setSingleDeleting(false);
     }
@@ -272,8 +282,11 @@ export function MediaLibraryPage({
       const res = await apiRequest<{
         ok: boolean;
         deletedCount: number;
+        alreadyDeletedCount?: number;
         blockedCount: number;
         failedCount: number;
+        pendingReconciliationCount?: number;
+        results?: Array<{ mediaAssetId: string; deleted?: boolean; alreadyDeleted?: boolean }>;
       }>('/api/media/bulk-delete', {
         method: 'POST',
         body: JSON.stringify({
@@ -281,10 +294,26 @@ export function MediaLibraryPage({
           confirmed: true,
         }),
       });
-      const summary = `Hapus massal selesai: ${res.deletedCount} dihapus, ${res.blockedCount} dilindungi tugas aktif, ${res.failedCount} gagal.`;
+      const removedIds = new Set(
+        (res.results || [])
+          .filter((r) => r.deleted || r.alreadyDeleted)
+          .map((r) => r.mediaAssetId)
+      );
+      if (removedIds.size > 0 && storageFilter !== 'deleted' && storageFilter !== 'all') {
+        setItems((prev) => prev.filter((it) => !removedIds.has(it.id)));
+      }
+      const parts = [
+        `${res.deletedCount} dihapus permanen`,
+        ...(res.alreadyDeletedCount ? [`${res.alreadyDeletedCount} sudah terhapus sebelumnya`] : []),
+        `${res.blockedCount} dilindungi tugas aktif`,
+        `${res.failedCount} gagal`,
+        ...(res.pendingReconciliationCount
+          ? [`${res.pendingReconciliationCount} perlu coba ulang / rekonsiliasi`]
+          : []),
+      ];
       setBanner({
-        type: res.failedCount > 0 && res.deletedCount === 0 ? 'error' : 'success',
-        text: summary,
+        type: res.failedCount > 0 ? 'error' : 'success',
+        text: `Hapus massal selesai: ${parts.join(', ')}.`,
       });
       setBulkDeleteOpen(false);
       setBulkDeleteConfirmed(false);
@@ -295,6 +324,7 @@ export function MediaLibraryPage({
         type: 'error',
         text: err instanceof Error ? err.message : 'Hapus massal gagal dijalankan.',
       });
+      await loadLibrary();
     } finally {
       setBulkDeleting(false);
     }
@@ -888,15 +918,29 @@ export function MediaLibraryPage({
 
                   {/* Card Actions */}
                   <div className="pt-2.5 border-t border-zinc-200 dark:border-zinc-800 flex items-center justify-between gap-1">
-                    <button
-                      type="button"
-                      disabled={unavailable}
-                      onClick={() => setPublishItem(item)}
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold rounded-lg bg-yellow-400 hover:bg-yellow-300 text-zinc-950 disabled:opacity-40"
-                    >
-                      <Send className="w-3 h-3" />
-                      <span>Publikasikan</span>
-                    </button>
+                    {item.storageStatus === 'delete_failed' ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSingleDeleteTarget(item);
+                          setSingleDeleteConfirmed(false);
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold rounded-lg bg-red-600 hover:bg-red-500 text-white"
+                      >
+                        <RefreshCw className="w-3 h-3" />
+                        <span>Coba Hapus Ulang</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={unavailable}
+                        onClick={() => setPublishItem(item)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold rounded-lg bg-yellow-400 hover:bg-yellow-300 text-zinc-950 disabled:opacity-40"
+                      >
+                        <Send className="w-3 h-3" />
+                        <span>Publikasikan</span>
+                      </button>
+                    )}
 
                     <div className="flex items-center gap-1">
                       <button

@@ -221,6 +221,9 @@ export function StorageManagementModal({
     markExpiredPendingAborted?: boolean;
     completeVerifiedPending?: boolean;
     importOrphanedVideos?: boolean;
+    cleanDeletedDbRemainingR2?: boolean;
+    retryFailedDeletions?: boolean;
+    clearMissingThumbnails?: boolean;
   }) => {
     setRunningReconcile(true);
     setNotice(null);
@@ -233,10 +236,14 @@ export function StorageManagementModal({
         }
       );
       setReconcileReport(res.report);
-      if (actions && res.report.appliedActions.length > 0) {
+      const failedCount = res.report.failedActions?.length || 0;
+      if (actions && (res.report.appliedActions.length > 0 || failedCount > 0)) {
         setNotice({
-          type: 'success',
-          text: `Rekonsiliasi selesai: ${res.report.appliedActions.join(' · ')}`,
+          type: failedCount > 0 ? 'error' : 'success',
+          text:
+            failedCount > 0
+              ? `Sebagian rekonsiliasi gagal: ${(res.report.failedActions || []).join(' · ')}`
+              : `Rekonsiliasi selesai: ${res.report.appliedActions.join(' · ')}`,
         });
         await loadStats();
         onChanged();
@@ -668,9 +675,72 @@ export function StorageManagementModal({
                         Indeks Video Yatim ke Pustaka (Aman, Non-Destruktif)
                       </button>
                     )}
+                    {(reconcileReport.totals.failedDeletions || 0) > 0 && (
+                      <button
+                        type="button"
+                        disabled={runningReconcile}
+                        onClick={() => void runReconcile({ retryFailedDeletions: true })}
+                        className="px-3 py-1.5 rounded-lg border border-red-400/70 text-red-700 dark:text-red-400 font-medium"
+                      >
+                        Tuntaskan Penghapusan Gagal ({reconcileReport.totals.failedDeletions})
+                      </button>
+                    )}
+                    {(reconcileReport.totals.deletedDbWithRemainingR2Objects || 0) > 0 && (
+                      <button
+                        type="button"
+                        disabled={runningReconcile}
+                        onClick={() => void runReconcile({ cleanDeletedDbRemainingR2: true })}
+                        className="px-3 py-1.5 rounded-lg border border-red-400/60 text-red-700 dark:text-red-400 font-medium"
+                      >
+                        Bersihkan Sisa R2 Media Terhapus ({reconcileReport.totals.deletedDbWithRemainingR2Objects})
+                      </button>
+                    )}
+                    {(reconcileReport.totals.missingThumbnails || 0) > 0 && (
+                      <button
+                        type="button"
+                        disabled={runningReconcile}
+                        onClick={() => void runReconcile({ clearMissingThumbnails: true })}
+                        className="px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 hover:border-yellow-400 font-medium"
+                      >
+                        Bersihkan Ref Thumbnail Hilang ({reconcileReport.totals.missingThumbnails})
+                      </button>
+                    )}
                   </div>
 
                   {/* Detailed Findings */}
+                  {(reconcileReport.failedDeletions?.length || 0) > 0 && (
+                    <div className="p-3.5 rounded-xl border border-red-200 dark:border-red-900/60 bg-red-50/50 dark:bg-red-950/10 space-y-1.5 text-xs">
+                      <p className="font-semibold text-red-700 dark:text-red-400 flex items-center gap-1.5">
+                        <AlertTriangle className="w-3.5 h-3.5" />
+                        <span>Penghapusan Gagal / Menunggu Rekonsiliasi ({reconcileReport.failedDeletions!.length})</span>
+                      </p>
+                      <div className="space-y-1 max-h-36 overflow-y-auto font-mono-tabular text-[11px]">
+                        {reconcileReport.failedDeletions!.map((f) => (
+                          <p key={f.mediaAssetId} className="truncate">
+                            {f.title} — {f.pendingSupabaseDelete ? '[R2 terhapus, DB menunggu sinkron]' : '[Gagal hapus R2]'}
+                            {f.lastDeleteError ? ` (${f.lastDeleteError})` : ''}
+                          </p>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {(reconcileReport.deletedDbWithRemainingR2Objects?.length || 0) > 0 && (
+                    <div className="p-3.5 rounded-xl border border-amber-200 dark:border-yellow-900/60 bg-amber-50/50 dark:bg-yellow-950/10 space-y-1.5 text-xs">
+                      <p className="font-semibold text-amber-800 dark:text-yellow-300 flex items-center gap-1.5">
+                        <AlertTriangle className="w-3.5 h-3.5" />
+                        <span>Media Terhapus di DB tetapi Objek R2 Masih Tersisa ({reconcileReport.deletedDbWithRemainingR2Objects!.length})</span>
+                      </p>
+                      <div className="space-y-1 max-h-36 overflow-y-auto font-mono-tabular text-[11px]">
+                        {reconcileReport.deletedDbWithRemainingR2Objects!.map((d) => (
+                          <p key={d.mediaAssetId} className="truncate">
+                            {d.title} — {d.objectKey} ({formatBytes(d.storageSizeBytes)})
+                          </p>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
                   {reconcileReport.missingR2Objects.length > 0 && (
                     <div className="p-3.5 rounded-xl border border-red-200 dark:border-red-900/60 bg-red-50/50 dark:bg-red-950/10 space-y-1.5 text-xs">
                       <p className="font-semibold text-red-700 dark:text-red-400 flex items-center gap-1.5">
@@ -737,7 +807,10 @@ export function StorageManagementModal({
                     reconcileReport.totals.orphanedR2Objects === 0 &&
                     reconcileReport.totals.incompleteUploads === 0 &&
                     reconcileReport.totals.expiredPendingUploads === 0 &&
-                    reconcileReport.totals.incorrectFileSizes === 0 && (
+                    reconcileReport.totals.incorrectFileSizes === 0 &&
+                    (reconcileReport.totals.deletedDbWithRemainingR2Objects || 0) === 0 &&
+                    (reconcileReport.totals.failedDeletions || 0) === 0 &&
+                    (reconcileReport.totals.missingThumbnails || 0) === 0 && (
                       <div className="p-4 rounded-xl bg-emerald-50 dark:bg-emerald-950/20 border border-emerald-200 dark:border-emerald-900/60 text-xs text-emerald-700 dark:text-emerald-300 flex items-center gap-2">
                         <CheckCircle2 className="w-4 h-4 shrink-0" />
                         <span>

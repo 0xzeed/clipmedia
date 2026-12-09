@@ -18,7 +18,8 @@ import {
 } from '../tiktokOAuth.ts';
 import { executeInstagramAsyncStep } from '../instagramPublisher.ts';
 import type { InstagramStepPending } from '../instagramPublisher.ts';
-import { updatePublishJobAuthoritative } from '../sync.ts';
+import { getInfraStatus } from '../config.ts';
+import { hydratePublishJobContextFromSupabase, updatePublishJobAuthoritative } from '../sync.ts';
 
 export interface PublishJobRow {
   id: string;
@@ -160,34 +161,20 @@ async function handlePostCommitProviderFailure(params: {
 }
 
 export async function publishToOfficialPlatform(job: PublishJobRow): Promise<AdapterPublishResult> {
-  const post = db.prepare(`SELECT * FROM posts WHERE id = ?`).get(job.post_id) as {
+  type PostRow = {
     id: string;
     title: string;
     universal_caption: string;
     hashtags: string;
     tags?: string;
-  } | undefined;
-  if (!post) {
-    throw new PublishAdapterError('Data postingan tidak ditemukan.', {
-      code: 'POST_NOT_FOUND',
-      transient: false,
-    });
-  }
-
-  const target = db.prepare(`SELECT * FROM post_targets WHERE id = ?`).get(job.post_target_id) as {
+  };
+  type TargetRow = {
     custom_caption: string | null;
     custom_title: string | null;
     privacy_status: string;
     platform_options_json: string;
-  } | undefined;
-  if (!target) {
-    throw new PublishAdapterError('Target akun postingan tidak ditemukan.', {
-      code: 'TARGET_NOT_FOUND',
-      transient: false,
-    });
-  }
-
-  const media = db.prepare(`SELECT * FROM media_assets WHERE id = ?`).get(job.media_asset_id) as {
+  };
+  type MediaRow = {
     id: string;
     storage_provider: string;
     object_key: string;
@@ -198,7 +185,43 @@ export async function publishToOfficialPlatform(job: PublishJobRow): Promise<Ada
     width?: number | null;
     height?: number | null;
     deleted_at: string | null;
-  } | undefined;
+  };
+
+  let post = db.prepare(`SELECT * FROM posts WHERE id = ?`).get(job.post_id) as PostRow | undefined;
+  let target = db.prepare(`SELECT * FROM post_targets WHERE id = ?`).get(job.post_target_id) as TargetRow | undefined;
+  let media = db.prepare(`SELECT * FROM media_assets WHERE id = ?`).get(job.media_asset_id) as MediaRow | undefined;
+
+  // Authoritative serverless cold-start fallback: if any parent record is missing locally,
+  // hydrate directly from Supabase before ever reporting POST_NOT_FOUND / TARGET_NOT_FOUND / MEDIA_UNAVAILABLE.
+  if ((!post || !target || !media) && getInfraStatus().supabaseConfigured) {
+    const ctx = await hydratePublishJobContextFromSupabase(job);
+    if (ctx.fetchError) {
+      throw new PublishAdapterError(
+        `Gagal memuat konteks postingan dari Supabase (${ctx.fetchError}). Tugas akan dijadwalkan ulang otomatis.`,
+        {
+          code: 'SUPABASE_CONTEXT_FETCH_ERROR',
+          transient: true,
+        }
+      );
+    }
+    post = db.prepare(`SELECT * FROM posts WHERE id = ?`).get(job.post_id) as PostRow | undefined;
+    target = db.prepare(`SELECT * FROM post_targets WHERE id = ?`).get(job.post_target_id) as TargetRow | undefined;
+    media = db.prepare(`SELECT * FROM media_assets WHERE id = ?`).get(job.media_asset_id) as MediaRow | undefined;
+  }
+
+  if (!post) {
+    throw new PublishAdapterError('Data postingan tidak ditemukan.', {
+      code: 'POST_NOT_FOUND',
+      transient: false,
+    });
+  }
+
+  if (!target) {
+    throw new PublishAdapterError('Target akun postingan tidak ditemukan.', {
+      code: 'TARGET_NOT_FOUND',
+      transient: false,
+    });
+  }
 
   if (!media || media.deleted_at) {
     throw new PublishAdapterError('File video sementara sudah tidak tersedia di penyimpanan.', {
