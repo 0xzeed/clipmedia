@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { apiRequest, formatBytes, formatDurationSec } from '../api';
 import { PlatformIcon, platformLabel } from './PlatformIcons';
+import { PublishingTextPreview } from './PublishingTextPreview';
 import type {
   AccountGroup,
   CaptionTemplate,
@@ -39,11 +40,9 @@ export function MediaReusePublishModal({
   const [templates, setTemplates] = useState<CaptionTemplate[]>([]);
   const [loading, setLoading] = useState(true);
 
-  // Content fields
-  const [title, setTitle] = useState(item.title);
+  // Content fields (simplified: Caption + Hashtags only)
   const [universalCaption, setUniversalCaption] = useState(item.caption || '');
   const [hashtags, setHashtags] = useState(item.hashtags || '');
-  const [tags, setTags] = useState(item.tags || '');
   const [useCustomCaptions, setUseCustomCaptions] = useState(false);
   const [platformCaptions, setPlatformCaptions] = useState<Partial<Record<PlatformId, string>>>({});
 
@@ -198,10 +197,6 @@ export function MediaReusePublishModal({
     e.preventDefault();
     setError(null);
 
-    if (!title.trim()) {
-      setError('Judul publikasi wajib diisi.');
-      return;
-    }
     if (selectedAccountIds.length === 0) {
       setError('Pilih minimal satu akun media sosial tujuan.');
       return;
@@ -252,10 +247,8 @@ export function MediaReusePublishModal({
       }>(`/api/media/${item.id}/publish`, {
         method: 'POST',
         body: JSON.stringify({
-          title: title.trim(),
           universalCaption,
           hashtags,
-          tags,
           platformCaptions: cleanedCustomCaptions,
           platformOptions,
           accountIds: selectedAccountIds,
@@ -485,7 +478,7 @@ export function MediaReusePublishModal({
               {/* Metadata & Caption */}
               <div className="space-y-3 pt-2 border-t border-zinc-200 dark:border-zinc-800">
                 <div className="flex items-center justify-between gap-2">
-                  <label className="text-xs font-semibold">Judul, Caption & Hashtag</label>
+                  <label className="text-xs font-semibold">Caption & Tagar (Hashtags)</label>
                   {templates.length > 0 && (
                     <select
                       defaultValue=""
@@ -505,36 +498,34 @@ export function MediaReusePublishModal({
                   )}
                 </div>
 
-                <input
-                  type="text"
-                  value={title}
-                  onChange={(e) => setTitle(e.target.value)}
-                  placeholder="Judul video"
-                  className="w-full px-3 py-2 text-sm rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900"
-                />
-                <textarea
-                  rows={3}
-                  value={universalCaption}
-                  onChange={(e) => setUniversalCaption(e.target.value)}
-                  placeholder="Caption universal untuk semua platform..."
-                  className="w-full px-3 py-2 text-sm rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900"
-                />
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="space-y-1.5">
+                  <label className="text-xs font-medium text-zinc-600 dark:text-zinc-400">Caption</label>
+                  <textarea
+                    rows={3}
+                    value={universalCaption}
+                    onChange={(e) => setUniversalCaption(e.target.value)}
+                    placeholder="Tulis caption untuk semua platform..."
+                    className="w-full px-3 py-2 text-sm rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-medium text-zinc-600 dark:text-zinc-400">Tagar (Hashtags)</label>
                   <input
                     type="text"
                     value={hashtags}
                     onChange={(e) => setHashtags(e.target.value)}
-                    placeholder="Hashtag (misal #shorts #reels)"
-                    className="w-full px-3 py-2 text-sm rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900"
-                  />
-                  <input
-                    type="text"
-                    value={tags}
-                    onChange={(e) => setTags(e.target.value)}
-                    placeholder="Tag YouTube (pisahkan koma)"
+                    placeholder="#shorts #reels #tiktok"
                     className="w-full px-3 py-2 text-sm rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900"
                   />
                 </div>
+
+                <PublishingTextPreview
+                  caption={universalCaption}
+                  hashtags={hashtags}
+                  fallbackLabel={item.originalFilename}
+                  showYouTubeTitle={selectedPlatforms.length === 0 || selectedPlatforms.includes('youtube')}
+                />
 
                 {selectedPlatforms.length > 0 && (
                   <div className="space-y-2">
@@ -560,7 +551,7 @@ export function MediaReusePublishModal({
                               onChange={(e) =>
                                 setPlatformCaptions((prev) => ({ ...prev, [plat]: e.target.value }))
                               }
-                              placeholder={`Kosongkan untuk memakai caption universal`}
+                              placeholder="Kosongkan untuk memakai caption utama"
                               className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900"
                             />
                           </div>
@@ -737,7 +728,7 @@ export function MediaReusePublishModal({
                 />
                 <span>
                   Saya mengonfirmasi untuk {scheduleMode === 'scheduled' ? 'menjadwalkan' : 'mempublikasikan'}{' '}
-                  <strong>{title.trim() || item.title}</strong> ke{' '}
+                  <strong>{item.originalFilename}</strong> ke{' '}
                   <strong>{selectedAccountIds.length} akun</strong> menggunakan file yang sudah ada di penyimpanan.
                 </span>
               </label>

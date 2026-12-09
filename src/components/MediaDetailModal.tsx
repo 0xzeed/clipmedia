@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { apiRequest, formatBytes, formatDateId, formatDurationSec } from '../api';
 import { PlatformIcon, platformLabel, StatusIndicator } from './PlatformIcons';
+import { PublishingTextPreview } from './PublishingTextPreview';
 import type { MediaDetailResponse, MediaLibraryItem } from '../types';
 
 export function MediaDetailModal({
@@ -42,11 +43,9 @@ export function MediaDetailModal({
   const [error, setError] = useState<string | null>(null);
   const [tab, setTab] = useState<'metadata' | 'history' | 'audit'>('metadata');
 
-  // Editable fields
-  const [title, setTitle] = useState('');
+  // Editable fields (simplified: Caption + Hashtags only)
   const [caption, setCaption] = useState('');
   const [hashtags, setHashtags] = useState('');
-  const [tags, setTags] = useState('');
   const [protectFromAutoDelete, setProtectFromAutoDelete] = useState(false);
   const [saving, setSaving] = useState(false);
   const [downloading, setDownloading] = useState(false);
@@ -64,10 +63,8 @@ export function MediaDetailModal({
       ]);
 
       setDetail(detailRes);
-      setTitle(detailRes.item.title);
       setCaption(detailRes.item.caption || '');
       setHashtags(detailRes.item.hashtags || '');
-      setTags(detailRes.item.tags || '');
       setProtectFromAutoDelete(detailRes.item.protectFromAutoDelete);
       setPreviewUrl(prevRes.previewUrl || null);
       setPreviewNote(prevRes.ok ? null : prevRes.message || 'Pratinjau video tidak tersedia.');
@@ -84,20 +81,14 @@ export function MediaDetailModal({
 
   const handleSaveMetadata = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!title.trim()) {
-      setNotice({ type: 'error', text: 'Judul video tidak boleh kosong.' });
-      return;
-    }
     setSaving(true);
     setNotice(null);
     try {
       await apiRequest(`/api/media/${mediaId}`, {
         method: 'PATCH',
         body: JSON.stringify({
-          title: title.trim(),
           caption,
           hashtags,
-          tags,
           protectFromAutoDelete,
         }),
       });
@@ -366,59 +357,37 @@ export function MediaDetailModal({
                 <form onSubmit={(e) => void handleSaveMetadata(e)} className="space-y-4">
                   <div className="space-y-1.5">
                     <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300">
-                      Judul Video
-                    </label>
-                    <input
-                      type="text"
-                      value={title}
-                      disabled={item.storageStatus === 'deleted'}
-                      onChange={(e) => setTitle(e.target.value)}
-                      className="w-full px-3 py-2 text-sm rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 disabled:opacity-60"
-                    />
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300">
-                      Caption Default
+                      Caption
                     </label>
                     <textarea
                       rows={4}
                       value={caption}
                       disabled={item.storageStatus === 'deleted'}
                       onChange={(e) => setCaption(e.target.value)}
-                      placeholder="Deskripsi atau caption default untuk digunakan saat publikasi ulang..."
+                      placeholder="Tulis caption untuk digunakan saat publikasi ke semua platform..."
                       className="w-full px-3 py-2 text-sm rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 disabled:opacity-60"
                     />
                   </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div className="space-y-1.5">
-                      <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300">
-                        Hashtag
-                      </label>
-                      <input
-                        type="text"
-                        value={hashtags}
-                        disabled={item.storageStatus === 'deleted'}
-                        onChange={(e) => setHashtags(e.target.value)}
-                        placeholder="#reels #shorts #tiktok"
-                        className="w-full px-3 py-2 text-sm rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 disabled:opacity-60"
-                      />
-                    </div>
-                    <div className="space-y-1.5">
-                      <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300">
-                        Tag Internal / YouTube
-                      </label>
-                      <input
-                        type="text"
-                        value={tags}
-                        disabled={item.storageStatus === 'deleted'}
-                        onChange={(e) => setTags(e.target.value)}
-                        placeholder="edukasi, alam, cerita"
-                        className="w-full px-3 py-2 text-sm rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 disabled:opacity-60"
-                      />
-                    </div>
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300">
+                      Tagar (Hashtags)
+                    </label>
+                    <input
+                      type="text"
+                      value={hashtags}
+                      disabled={item.storageStatus === 'deleted'}
+                      onChange={(e) => setHashtags(e.target.value)}
+                      placeholder="#reels #shorts #tiktok"
+                      className="w-full px-3 py-2 text-sm rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 disabled:opacity-60"
+                    />
                   </div>
+
+                  <PublishingTextPreview
+                    caption={caption}
+                    hashtags={hashtags}
+                    fallbackLabel={item.originalFilename}
+                  />
 
                   <label className="p-3.5 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/60 flex items-start gap-3 cursor-pointer">
                     <input

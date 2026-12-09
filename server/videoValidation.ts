@@ -7,6 +7,8 @@
  * actionable Indonesian validation errors before creating an Instagram container.
  */
 
+import { classifyR2SignedUrlHttpError, sanitizeSignedUrlForLogs } from './storage.ts';
+
 export interface MediaAssetValidationInput {
   id: string;
   storage_provider: string;
@@ -34,6 +36,12 @@ export interface VideoProbeDetails {
   urlReachable: boolean;
   urlHttpStatus: number | null;
   urlExpiresInSeconds: number | null;
+  urlExpiresAt: string | null;
+  probeHttpMethod: 'GET' | 'HEAD' | null;
+  signedHttpMethod: 'GET' | 'HEAD';
+  r2ErrorCode: string | null;
+  processingStage: string;
+  sanitizedUrl: string | null;
 }
 
 export interface VideoValidationIssue {
@@ -41,6 +49,7 @@ export interface VideoValidationIssue {
   field: string;
   message: string;
   transient?: boolean;
+  actionRequired?: boolean;
 }
 
 export interface VideoValidationReport {
@@ -103,6 +112,49 @@ export function inspectPresignedUrlRemainingSeconds(urlStr: string, nowMs = Date
   } catch {
     return null;
   }
+}
+
+/**
+ * Extracts total object size from an HTTP Content-Range header (e.g. "bytes 0-65535/1234567").
+ */
+function parseTotalSizeFromContentRange(header: string | null): number | null {
+  if (!header) return null;
+  const match = /\/(\d+)\s*$/.exec(header.trim());
+  if (!match) return null;
+  const total = Number(match[1]);
+  return Number.isFinite(total) && total > 0 ? total : null;
+}
+
+/**
+ * Reads up to `maxBytes` from a Fetch Response body and cancels any remaining stream
+ * so probing a large video never downloads the full file even if the origin responds with HTTP 200.
+ */
+async function readBoundedResponseBytes(resp: Response, maxBytes: number): Promise<Buffer> {
+  if (!resp.body) {
+    const arr = new Uint8Array(await resp.arrayBuffer());
+    return Buffer.from(arr.subarray(0, maxBytes));
+  }
+  const reader = resp.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (total < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done || !value) break;
+      const remaining = maxBytes - total;
+      if (value.byteLength > remaining) {
+        chunks.push(value.subarray(0, remaining));
+        total += remaining;
+        await reader.cancel().catch(() => undefined);
+        break;
+      }
+      chunks.push(value);
+      total += value.byteLength;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks.map((c) => Buffer.from(c)));
 }
 
 /**
@@ -256,14 +308,24 @@ export function parseMp4HeaderInfo(buf: Buffer): Mp4BoxInfo {
 
 /**
  * Validates an Instagram Reels media asset and its R2 presigned HTTPS URL before container creation.
+ *
+ * CRITICAL SIGV4 RULE:
+ * Presigned URLs generated with GetObjectCommand are signed strictly for HTTP GET.
+ * Probing a GET-signed URL with HTTP HEAD causes Cloudflare R2 to return HTTP 403
+ * (SignatureDoesNotMatch). Therefore, this validator ALWAYS probes using HTTP GET
+ * with a lightweight Range header (bytes=0-65535) matching the signed HTTP method.
  */
 export async function validateVideoForInstagram(params: {
   media: MediaAssetValidationInput;
   videoUrl: string;
+  signedMethod?: 'GET' | 'HEAD';
   expectedUrlExpiresInSeconds?: number | null;
+  urlExpiresAt?: string | null;
   skipNetworkProbe?: boolean;
+  allowInsecureHttpForTest?: boolean;
 }): Promise<VideoValidationReport> {
   const { media, videoUrl } = params;
+  const signedMethod: 'GET' | 'HEAD' = params.signedMethod || 'GET';
   const errors: VideoValidationIssue[] = [];
   const warnings: string[] = [];
 
@@ -276,6 +338,8 @@ export async function validateVideoForInstagram(params: {
   let urlHttpStatus: number | null = null;
   let remoteContentLength: number | null = null;
   let mp4Info: Mp4BoxInfo | null = null;
+  let probeHttpMethod: 'GET' | 'HEAD' | null = null;
+  let r2ErrorCode: string | null = null;
 
   // 1. Validate URL format and presigned TTL
   let parsedUrl: URL | null = null;
@@ -285,7 +349,12 @@ export async function validateVideoForInstagram(params: {
     parsedUrl = null;
   }
 
-  if (!parsedUrl || parsedUrl.protocol !== 'https:') {
+  const allowedProtocol =
+    parsedUrl &&
+    (parsedUrl.protocol === 'https:' ||
+      (params.allowInsecureHttpForTest && parsedUrl.protocol === 'http:'));
+
+  if (!allowedProtocol) {
     errors.push({
       code: 'IG_INVALID_MEDIA_URL',
       field: 'videoUrl',
@@ -296,6 +365,10 @@ export async function validateVideoForInstagram(params: {
 
   const inspectedTtl = inspectPresignedUrlRemainingSeconds(videoUrl);
   const effectiveTtl = inspectedTtl ?? params.expectedUrlExpiresInSeconds ?? null;
+  const resolvedUrlExpiresAt =
+    params.urlExpiresAt ||
+    (effectiveTtl !== null ? new Date(Date.now() + effectiveTtl * 1000).toISOString() : null);
+
   if (effectiveTtl !== null && effectiveTtl <= 0) {
     errors.push({
       code: 'IG_MEDIA_URL_EXPIRED',
@@ -324,35 +397,38 @@ export async function validateVideoForInstagram(params: {
     warnings.push(`Ekstensi file "${filename}" bukan .mp4; pastikan kontainer tetap MP4 H.264/AAC.`);
   }
 
-  // 3. Probe R2 URL accessibility, Content-Type, and MP4 header boxes via HEAD + lightweight Range GET
-  if (!params.skipNetworkProbe && parsedUrl && parsedUrl.protocol === 'https:' && !(effectiveTtl !== null && effectiveTtl <= 0)) {
+  // 3. Probe R2 URL accessibility, Content-Type, and MP4 header boxes via HTTP GET Range request
+  //    (NEVER use HTTP HEAD on a GET-signed SigV4 URL — Cloudflare R2 rejects HEAD with HTTP 403!)
+  if (!params.skipNetworkProbe && allowedProtocol && !(effectiveTtl !== null && effectiveTtl <= 0)) {
+    probeHttpMethod = signedMethod;
     try {
-      const headResp = await fetch(videoUrl, {
-        method: 'HEAD',
-        signal: AbortSignal.timeout(10_000),
+      const probeResp = await fetch(videoUrl, {
+        method: probeHttpMethod,
+        headers: probeHttpMethod === 'GET' ? { Range: 'bytes=0-65535' } : undefined,
+        signal: AbortSignal.timeout(12_000),
       });
-      urlHttpStatus = headResp.status;
+      urlHttpStatus = probeResp.status;
 
-      if (!headResp.ok) {
-        const isExpiredOrForbidden = headResp.status === 403 || headResp.status === 401;
-        const isMissing = headResp.status === 404;
+      if (!probeResp.ok && probeResp.status !== 206) {
+        const errBody = await probeResp.text().catch(() => '');
+        const classified = classifyR2SignedUrlHttpError({
+          httpStatus: probeResp.status,
+          responseBody: errBody,
+          requestMethod: probeHttpMethod,
+          signedMethod,
+          urlRemainingSeconds: effectiveTtl,
+        });
+        r2ErrorCode = classified.r2ErrorCode;
         errors.push({
-          code: isExpiredOrForbidden
-            ? 'IG_MEDIA_URL_EXPIRED'
-            : isMissing
-            ? 'IG_MEDIA_NOT_FOUND_IN_R2'
-            : 'IG_MEDIA_URL_UNREACHABLE',
+          code: classified.code,
           field: 'videoUrl',
-          message: isExpiredOrForbidden
-            ? `URL media Cloudflare R2 menolak akses (HTTP ${headResp.status} — kemungkinan presigned URL kedaluwarsa atau izin bucket tidak valid).`
-            : isMissing
-            ? 'Objek video tidak ditemukan di Cloudflare R2 (HTTP 404).'
-            : `URL media Cloudflare R2 tidak dapat diakses oleh Instagram (HTTP ${headResp.status}).`,
-          transient: !isMissing,
+          message: classified.message,
+          transient: classified.transient,
+          actionRequired: classified.actionRequired,
         });
       } else {
         urlReachable = true;
-        const hdrContentType = (headResp.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+        const hdrContentType = (probeResp.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
         if (hdrContentType) {
           contentType = hdrContentType;
           if (hdrContentType !== 'video/mp4' && hdrContentType !== 'application/octet-stream') {
@@ -366,56 +442,57 @@ export async function validateVideoForInstagram(params: {
             warnings.push('Header Content-Type R2 adalah application/octet-stream; disarankan video/mp4.');
           }
         }
-        const hdrLen = Number(headResp.headers.get('content-length') || 0);
-        if (Number.isFinite(hdrLen) && hdrLen > 0) {
+
+        const rangeTotal = parseTotalSizeFromContentRange(probeResp.headers.get('content-range'));
+        const hdrLen = Number(probeResp.headers.get('content-length') || 0);
+        if (rangeTotal && rangeTotal > 0) {
+          remoteContentLength = rangeTotal;
+        } else if (probeResp.status === 200 && Number.isFinite(hdrLen) && hdrLen > 0) {
           remoteContentLength = hdrLen;
         }
 
-        // Lightweight Range GET (first 64KB) to inspect MP4 ftyp & moov/codec atoms
-        try {
-          const headBytesResp = await fetch(videoUrl, {
-            method: 'GET',
-            headers: { Range: 'bytes=0-65535' },
-            signal: AbortSignal.timeout(10_000),
-          });
-          if (headBytesResp.ok || headBytesResp.status === 206) {
-            const firstChunk = Buffer.from(await headBytesResp.arrayBuffer());
-            mp4Info = parseMp4HeaderInfo(firstChunk);
+        // Inspect MP4 header atoms directly from the GET Range response (single round-trip!)
+        if (probeHttpMethod === 'GET') {
+          try {
+            const firstChunk = await readBoundedResponseBytes(probeResp, 65536);
+            if (firstChunk.byteLength >= 12) {
+              mp4Info = parseMp4HeaderInfo(firstChunk);
 
-            // If moov atom is placed at the tail of the file (non-faststart MP4), probe last 128KB too
-            const totalSize = remoteContentLength || fileSizeBytes;
-            if (!mp4Info.hasMoov && totalSize > 65536) {
-              const tailStart = Math.max(65536, totalSize - 131072);
-              const tailResp = await fetch(videoUrl, {
-                method: 'GET',
-                headers: { Range: `bytes=${tailStart}-${totalSize - 1}` },
-                signal: AbortSignal.timeout(10_000),
-              }).catch(() => null);
-              if (tailResp && (tailResp.ok || tailResp.status === 206)) {
-                const tailBuf = Buffer.from(await tailResp.arrayBuffer());
-                const tailInfo = parseMp4HeaderInfo(tailBuf);
-                mp4Info = {
-                  ...mp4Info,
-                  hasMoov: mp4Info.hasMoov || tailInfo.hasMoov,
-                  videoCodec: mp4Info.videoCodec || tailInfo.videoCodec,
-                  audioCodec: mp4Info.audioCodec || tailInfo.audioCodec,
-                  width: mp4Info.width || tailInfo.width,
-                  height: mp4Info.height || tailInfo.height,
-                  fps: mp4Info.fps || tailInfo.fps,
-                  durationSeconds: mp4Info.durationSeconds || tailInfo.durationSeconds,
-                };
+              // If moov atom is placed at the tail of the file (non-faststart MP4), probe last 128KB too
+              const totalSize = remoteContentLength || fileSizeBytes;
+              if (!mp4Info.hasMoov && totalSize > 65536) {
+                const tailStart = Math.max(65536, totalSize - 131072);
+                const tailResp = await fetch(videoUrl, {
+                  method: 'GET',
+                  headers: { Range: `bytes=${tailStart}-${totalSize - 1}` },
+                  signal: AbortSignal.timeout(10_000),
+                }).catch(() => null);
+                if (tailResp && (tailResp.ok || tailResp.status === 206)) {
+                  const tailBuf = await readBoundedResponseBytes(tailResp, 131072);
+                  const tailInfo = parseMp4HeaderInfo(tailBuf);
+                  mp4Info = {
+                    ...mp4Info,
+                    hasMoov: mp4Info.hasMoov || tailInfo.hasMoov,
+                    videoCodec: mp4Info.videoCodec || tailInfo.videoCodec,
+                    audioCodec: mp4Info.audioCodec || tailInfo.audioCodec,
+                    width: mp4Info.width || tailInfo.width,
+                    height: mp4Info.height || tailInfo.height,
+                    fps: mp4Info.fps || tailInfo.fps,
+                    durationSeconds: mp4Info.durationSeconds || tailInfo.durationSeconds,
+                  };
+                }
               }
             }
+          } catch {
+            // Non-fatal if MP4 header inspection cannot parse partial body
           }
-        } catch {
-          // Non-fatal if Range probe is unavailable on mock/proxy storage
         }
       }
     } catch (err) {
       errors.push({
         code: 'IG_MEDIA_URL_UNREACHABLE',
         field: 'videoUrl',
-        message: `Gagal memeriksa aksesibilitas URL media Cloudflare R2: ${err instanceof Error ? err.message : 'timeout jaringan'}.`,
+        message: `Gagal memeriksa aksesibilitas URL media Cloudflare R2 (${probeHttpMethod}): ${err instanceof Error ? err.message : 'timeout jaringan'}.`,
         transient: true,
       });
     }
@@ -563,6 +640,12 @@ export async function validateVideoForInstagram(params: {
       urlReachable,
       urlHttpStatus,
       urlExpiresInSeconds: effectiveTtl,
+      urlExpiresAt: resolvedUrlExpiresAt,
+      probeHttpMethod,
+      signedHttpMethod: signedMethod,
+      r2ErrorCode,
+      processingStage: 'preflight_media_url_validation',
+      sanitizedUrl: sanitizeSignedUrlForLogs(videoUrl),
     },
   };
 }

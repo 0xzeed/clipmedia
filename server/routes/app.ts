@@ -58,6 +58,10 @@ import {
   revokeWorkspaceApiKey,
   sanitizeApiKeyError,
 } from '../apiKeys.ts';
+import {
+  deriveInternalTitle,
+  normalizeAndDeduplicateHashtags,
+} from '../../shared/publishingText.ts';
 import type { ApiKeyFilterStatus } from '../apiKeys.ts';
 import {
   connectMetaPagesFromSession,
@@ -1823,7 +1827,8 @@ export function createAppRouter(): express.Router {
         ? `workspaces/${wsId}/thumbnails/thumb_${mediaAssetId}${thumbExt}`
         : null;
     const ts = nowIso();
-    const resolvedTitle = (title || '').trim() || cleanDefaultTitle(filename);
+    const resolvedTitle =
+      (title || '').trim() || deriveInternalTitle(caption, hashtags, filename) || cleanDefaultTitle(filename);
 
     const presigned = await createPresignedUpload({
       objectKey,
@@ -2158,7 +2163,7 @@ export function createAppRouter(): express.Router {
 
   router.patch('/media/:id', async (req: AuthedRequest, res) => {
     const schema = z.object({
-      title: z.string().min(1).max(220).optional(),
+      title: z.string().max(220).optional(),
       caption: z.string().max(5000).optional(),
       hashtags: z.string().max(1000).optional(),
       tags: z.string().max(1000).optional(),
@@ -2198,10 +2203,16 @@ export function createAppRouter(): express.Router {
       return;
     }
 
-    const nextTitle = parsed.data.title !== undefined ? parsed.data.title.trim() : (asset.title || cleanDefaultTitle(asset.original_filename));
     const nextCaption = parsed.data.caption !== undefined ? parsed.data.caption : asset.caption;
-    const nextHashtags = parsed.data.hashtags !== undefined ? parsed.data.hashtags : asset.hashtags;
+    const nextHashtags =
+      parsed.data.hashtags !== undefined
+        ? normalizeAndDeduplicateHashtags(parsed.data.hashtags).normalizedString
+        : asset.hashtags;
     const nextTags = parsed.data.tags !== undefined ? parsed.data.tags : asset.tags;
+    const nextTitle =
+      parsed.data.title !== undefined && parsed.data.title.trim()
+        ? parsed.data.title.trim()
+        : asset.title || deriveInternalTitle(nextCaption, nextHashtags, asset.original_filename) || cleanDefaultTitle(asset.original_filename);
     const nextProtect =
       parsed.data.protectFromAutoDelete !== undefined
         ? parsed.data.protectFromAutoDelete
@@ -2384,7 +2395,7 @@ export function createAppRouter(): express.Router {
 
   router.post('/media/:id/publish', async (req: AuthedRequest, res) => {
     const schema = z.object({
-      title: z.string().min(1).max(220),
+      title: z.string().max(220).optional(),
       universalCaption: z.string().max(5000).optional().default(''),
       hashtags: z.string().max(1000).optional().default(''),
       tags: z.string().max(1000).optional().default(''),
@@ -2573,6 +2584,10 @@ export function createAppRouter(): express.Router {
 
     const postId = newId();
     const initialStatus = data.scheduleMode === 'scheduled' ? 'Scheduled' : 'Queued';
+    const resolvedHashtags = normalizeAndDeduplicateHashtags(data.hashtags).normalizedString;
+    const resolvedTitle =
+      (data.title || '').trim() ||
+      deriveInternalTitle(data.universalCaption, resolvedHashtags, asset.title || asset.original_filename);
 
     db.prepare(
       `INSERT INTO posts (
@@ -2583,9 +2598,9 @@ export function createAppRouter(): express.Router {
       postId,
       wsId,
       asset.id,
-      data.title.trim(),
+      resolvedTitle,
       data.universalCaption,
-      data.hashtags,
+      resolvedHashtags,
       data.tags,
       data.scheduleMode,
       data.scheduleMode === 'scheduled' ? scheduledIso : null,
@@ -2699,7 +2714,7 @@ export function createAppRouter(): express.Router {
     if (data.scheduleMode === 'scheduled') {
       await notifyTelegramPublishingScheduled(wsId, {
         postId,
-        title: data.title.trim(),
+        title: resolvedTitle,
         scheduledFor: scheduledIso,
         sourceType: 'manual',
         targets: accounts.map((a) => ({ platform: a.platform, accountName: a.display_name, scheduledFor: scheduledIso })),
@@ -2819,7 +2834,7 @@ export function createAppRouter(): express.Router {
       .array(
         z.object({
           mediaAssetId: z.string().uuid(),
-          title: z.string().min(1).max(220),
+          title: z.string().max(220).optional(),
           universalCaption: z.string().max(5000).default(''),
           hashtags: z.string().max(1000).default(''),
           tags: z.string().max(1000).default(''),
@@ -2862,11 +2877,20 @@ export function createAppRouter(): express.Router {
     for (let itemIdx = 0; itemIdx < items.length; itemIdx++) {
       const item = items[itemIdx];
       const asset = db
-        .prepare(`SELECT id, status FROM media_assets WHERE id = ? AND workspace_id = ? AND deleted_at IS NULL`)
-        .get(item.mediaAssetId, wsId) as { id: string; status: string } | undefined;
+        .prepare(
+          `SELECT id, status, original_filename, title FROM media_assets WHERE id = ? AND workspace_id = ? AND deleted_at IS NULL`
+        )
+        .get(item.mediaAssetId, wsId) as
+        | { id: string; status: string; original_filename: string; title: string | null }
+        | undefined;
+
+      const resolvedHashtags = normalizeAndDeduplicateHashtags(item.hashtags).normalizedString;
+      const resolvedItemTitle =
+        (item.title || '').trim() ||
+        deriveInternalTitle(item.universalCaption, resolvedHashtags, asset?.title || asset?.original_filename);
 
       if (!asset || asset.status === 'pending_upload') {
-        res.status(400).json({ error: `Media untuk "${item.title}" belum selesai diunggah.` });
+        res.status(400).json({ error: `Media untuk "${resolvedItemTitle}" belum selesai diunggah.` });
         return;
       }
 
@@ -2883,7 +2907,7 @@ export function createAppRouter(): express.Router {
       }
 
       if (accountIdSet.size === 0) {
-        res.status(400).json({ error: `Pilih minimal satu akun sosial untuk "${item.title}".` });
+        res.status(400).json({ error: `Pilih minimal satu akun sosial untuk "${resolvedItemTitle}".` });
         return;
       }
 
@@ -2932,9 +2956,9 @@ export function createAppRouter(): express.Router {
         postId,
         wsId,
         asset.id,
-        item.title,
+        resolvedItemTitle,
         item.universalCaption,
-        item.hashtags,
+        resolvedHashtags,
         item.tags || '',
         scheduleMode,
         scheduleMode === 'now' || scheduleMode === 'draft' ? null : itemScheduledAt,
@@ -3004,12 +3028,12 @@ export function createAppRouter(): express.Router {
         await Promise.allSettled([
           dispatchWebhookEvent(wsId, 'scheduled.created', {
             post_id: postId,
-            title: item.title,
+            title: resolvedItemTitle,
             scheduled_for: itemScheduledAt,
           }),
           notifyTelegramPublishingScheduled(wsId, {
             postId,
-            title: item.title,
+            title: resolvedItemTitle,
             scheduledFor: itemScheduledAt,
             sourceType: 'manual',
             targets: accounts.map((acc) => ({
@@ -3212,7 +3236,7 @@ export function createAppRouter(): express.Router {
 
   router.patch('/posts/:id', async (req: AuthedRequest, res) => {
     const schema = z.object({
-      title: z.string().min(1).max(220),
+      title: z.string().max(220).optional(),
       universalCaption: z.string().max(5000).default(''),
       hashtags: z.string().max(1000).default(''),
       tags: z.string().max(1000).optional(),
@@ -3227,8 +3251,8 @@ export function createAppRouter(): express.Router {
 
     const wsId = req.session!.workspaceId;
     const post = db
-      .prepare(`SELECT id, tags FROM posts WHERE id = ? AND workspace_id = ?`)
-      .get(req.params.id, wsId) as { id: string; tags?: string } | undefined;
+      .prepare(`SELECT id, title, tags FROM posts WHERE id = ? AND workspace_id = ?`)
+      .get(req.params.id, wsId) as { id: string; title: string; tags?: string } | undefined;
     if (!post) {
       res.status(404).json({ error: 'Konten tidak ditemukan.' });
       return;
@@ -3249,12 +3273,17 @@ export function createAppRouter(): express.Router {
     }
 
     const ts = nowIso();
+    const resolvedHashtags = normalizeAndDeduplicateHashtags(parsed.data.hashtags).normalizedString;
+    const resolvedTitle =
+      (parsed.data.title || '').trim() ||
+      deriveInternalTitle(parsed.data.universalCaption, resolvedHashtags, post.title);
+
     db.prepare(
       `UPDATE posts SET title = ?, universal_caption = ?, hashtags = ?, tags = ?, updated_at = ? WHERE id = ? AND workspace_id = ?`
     ).run(
-      parsed.data.title,
+      resolvedTitle,
       parsed.data.universalCaption,
-      parsed.data.hashtags,
+      resolvedHashtags,
       parsed.data.tags !== undefined ? parsed.data.tags : post.tags || '',
       ts,
       post.id,

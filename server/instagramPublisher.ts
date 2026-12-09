@@ -11,7 +11,13 @@
  */
 
 import { db, getTrustedProductionUrl, nowIso } from './db.ts';
-import { getTemporaryDownloadUrlWithMeta } from './storage.ts';
+import {
+  DEFAULT_PUBLISHING_SIGNED_URL_TTL_SECONDS,
+  getPublishingSignedUrlTtlSeconds,
+  getTemporaryDownloadUrlWithMeta,
+  sanitizeSignedUrlForLogs,
+  verifyStoredObject,
+} from './storage.ts';
 import {
   classifyPlatformApiError,
   executeWithPlatformAuth,
@@ -97,9 +103,31 @@ export type InstagramStepResult =
   | InstagramStepPublished
   | InstagramStepRetryOrFail;
 
-export const IG_PRESIGNED_URL_TTL_SECONDS = 4 * 3600; // 4 hours so Meta never hits expired URLs
+export const IG_PRESIGNED_URL_TTL_SECONDS = DEFAULT_PUBLISHING_SIGNED_URL_TTL_SECONDS; // 24 hours default (86400s), configurable via IG_PRESIGNED_URL_TTL_SECONDS
 export const IG_MAX_PROCESSING_WAIT_MS = 20 * 60 * 1000; // 20 minutes max async container processing window
 export const IG_MAX_PROCESSING_CHECKS = 45;
+
+/**
+ * Detects whether a Meta Graph API container creation or processing error indicates
+ * that Instagram failed to fetch/ingest the remote media URL (e.g. R2 access, timeout,
+ * or expired URL) so we can classify it distinctly as IG_MEDIA_INGESTION_FAILED and
+ * safely regenerate a fresh presigned URL on retry.
+ */
+export function isInstagramMediaIngestionError(params: {
+  errorCode?: number | string | null;
+  errorSubcode?: number | string | null;
+  message?: string | null;
+}): boolean {
+  const subcode = Number(params.errorSubcode || 0);
+  const msg = String(params.message || '').toLowerCase();
+  // Meta Graph API known media download / URL fetch subcodes
+  if (subcode === 2207052 || subcode === 2207026 || subcode === 2207001 || subcode === 2207032) {
+    return true;
+  }
+  return /video_url|media.*url|unable to download|could not be downloaded|failed to download|fetch.*media|download.*failed|url.*expired|403|forbidden|timed out.*download|media download/i.test(
+    msg
+  );
+}
 
 export function computeNextInstagramCheckIntervalMs(processingAttempts: number): number {
   if (processingAttempts <= 2) return 20_000;
@@ -316,6 +344,9 @@ export async function executeInstagramAsyncStep(params: {
   onLog: (level: 'info' | 'warn' | 'error', message: string, context?: Record<string, unknown>) => void;
   onPersistRemote?: (patch: Record<string, unknown>) => Promise<void>;
   skipMediaNetworkProbe?: boolean;
+  skipR2ObjectVerify?: boolean;
+  overrideSignedUrlForTest?: { url: string; signedMethod: 'GET' | 'HEAD'; expiresInSeconds: number; expiresAt: string };
+  allowInsecureHttpForTest?: boolean;
 }): Promise<InstagramStepResult> {
   const { job, caption, media, onLog, onPersistRemote } = params;
   const existingMeta = parseProviderMeta(job.provider_metadata_json);
@@ -338,36 +369,106 @@ export async function executeInstagramAsyncStep(params: {
         };
       }
 
-      const urlInfo = await getTemporaryDownloadUrlWithMeta({
-        storageProvider: media.storage_provider,
-        objectKey: media.object_key,
-        baseUrl: getTrustedProductionUrl(job.workspace_id) || '',
-        mediaAssetId: media.id,
-        expiresInSeconds: IG_PRESIGNED_URL_TTL_SECONDS,
-      });
+      // 1A. Verify object existence in private R2 bucket using authenticated R2 SDK (HeadObjectCommand)
+      if (!params.skipR2ObjectVerify) {
+        try {
+          const verified = await verifyStoredObject({
+            storageProvider: media.storage_provider,
+            objectKey: media.object_key,
+          });
+          if (!verified.exists) {
+            onLog('error', 'Objek video tidak ditemukan di bucket Cloudflare R2 sebelum publikasi Instagram.', {
+              processingStage: 'r2_object_verification',
+              objectKey: media.object_key,
+            });
+            return {
+              outcome: 'retry_or_fail',
+              errorCode: 'R2_OBJECT_NOT_FOUND',
+              errorMessage:
+                'Objek video tidak ditemukan di Cloudflare R2. File mungkin sudah dihapus atau gagal tersimpan.',
+              transient: false,
+              actionRequired: false,
+              clearContainer: false,
+            };
+          }
+        } catch (r2Err) {
+          const sdkStatus = (r2Err as { $metadata?: { httpStatusCode?: number }; name?: string })?.$metadata
+            ?.httpStatusCode;
+          const sdkName = (r2Err as { name?: string })?.name || null;
+          const isPermDenied = sdkStatus === 403 || sdkStatus === 401 || sdkName === 'AccessDenied';
+          onLog(
+            'error',
+            `Verifikasi objek Cloudflare R2 gagal (${sdkName || sdkStatus || 'SDK_ERROR'}).`,
+            {
+              processingStage: 'r2_object_verification',
+              httpMethod: 'HEAD_SDK',
+              responseStatus: sdkStatus ?? null,
+              r2ErrorCode: sdkName,
+            }
+          );
+          return {
+            outcome: 'retry_or_fail',
+            errorCode: isPermDenied ? 'R2_PERMISSION_DENIED' : 'IG_MEDIA_URL_UNREACHABLE',
+            errorMessage: isPermDenied
+              ? `Cloudflare R2 menolak izin verifikasi objek media (HTTP ${sdkStatus || 403}). Periksa kredensial dan izin baca bucket R2.`
+              : `Gagal memverifikasi keberadaan file media di Cloudflare R2: ${sanitizeProviderError(r2Err, 'kesalahan R2')}.`,
+            transient: !isPermDenied,
+            actionRequired: isPermDenied,
+            httpStatus: sdkStatus,
+            clearContainer: false,
+          };
+        }
+      }
 
-      // Pre-flight video compatibility & R2 URL validation
+      // 1B. Always generate a FRESH presigned GET URL directly from permanent object_key immediately
+      //     before container creation (configurable TTL, default 24 hours). Never reuse expired URLs.
+      const configuredTtl = getPublishingSignedUrlTtlSeconds();
+      const urlInfo =
+        params.overrideSignedUrlForTest ||
+        (await getTemporaryDownloadUrlWithMeta({
+          storageProvider: media.storage_provider,
+          objectKey: media.object_key,
+          baseUrl: getTrustedProductionUrl(job.workspace_id) || '',
+          mediaAssetId: media.id,
+          expiresInSeconds: configuredTtl,
+        }));
+
+      const sanitizedMediaUrl = sanitizeSignedUrlForLogs(urlInfo.url);
+
+      // 1C. Pre-flight video compatibility & R2 URL validation using matching HTTP GET Range request
+      //     (NEVER HTTP HEAD on a GET-signed SigV4 URL!)
       const validation: VideoValidationReport = await validateVideoForInstagram({
         media,
         videoUrl: urlInfo.url,
+        signedMethod: urlInfo.signedMethod,
         expectedUrlExpiresInSeconds: urlInfo.expiresInSeconds,
+        urlExpiresAt: urlInfo.expiresAt,
         skipNetworkProbe: params.skipMediaNetworkProbe,
+        allowInsecureHttpForTest: params.allowInsecureHttpForTest,
       });
 
       if (!validation.valid) {
         const primaryErr = validation.errors[0];
         const allMsgs = validation.errors.map((e) => e.message).join(' ');
         const anyTransient = validation.errors.every((e) => Boolean(e.transient));
-        onLog('error', `Validasi kompatibilitas video Instagram gagal: ${allMsgs}`, {
+        const anyActionRequired = validation.errors.some((e) => Boolean(e.actionRequired));
+        onLog('error', `Validasi media & URL Cloudflare R2 untuk Instagram gagal: ${allMsgs}`, {
+          processingStage: 'preflight_media_url_validation',
+          httpMethod: validation.details.probeHttpMethod,
+          signedMethod: validation.details.signedHttpMethod,
+          responseStatus: validation.details.urlHttpStatus,
+          urlExpiresAt: urlInfo.expiresAt,
+          r2ErrorCode: validation.details.r2ErrorCode,
+          sanitizedUrl: sanitizedMediaUrl,
           validationErrors: validation.errors,
-          details: validation.details,
         });
         return {
           outcome: 'retry_or_fail',
           errorCode: primaryErr?.code || 'IG_VIDEO_VALIDATION_ERROR',
           errorMessage: allMsgs,
           transient: anyTransient,
-          actionRequired: false,
+          actionRequired: anyActionRequired,
+          httpStatus: validation.details.urlHttpStatus ?? undefined,
           clearContainer: false,
           providerMetadataPatch: {
             ...existingMeta,
@@ -378,7 +479,10 @@ export async function executeInstagramAsyncStep(params: {
 
       if (validation.warnings.length > 0) {
         onLog('warn', `Peringatan kompatibilitas video Instagram: ${validation.warnings.join(' ')}`, {
-          details: validation.details,
+          processingStage: 'preflight_media_url_validation',
+          httpMethod: validation.details.probeHttpMethod,
+          responseStatus: validation.details.urlHttpStatus,
+          urlExpiresAt: urlInfo.expiresAt,
         });
       }
 
@@ -402,66 +506,127 @@ export async function executeInstagramAsyncStep(params: {
       );
 
       onLog('info', 'Membuat container media Instagram Reels (asinkron)...', {
+        processingStage: 'Creating Container',
+        httpMethod: validation.details.probeHttpMethod || 'GET',
+        signedMethod: urlInfo.signedMethod,
+        responseStatus: validation.details.urlHttpStatus,
         urlExpiresAt: urlInfo.expiresAt,
+        urlTtlSeconds: urlInfo.expiresInSeconds,
         fileSizeBytes: validation.details.fileSizeBytes,
+        sanitizedUrl: sanitizedMediaUrl,
       });
 
-      const createResult = await executeWithPlatformAuth<{ igUserId: string; containerId: string }>({
-        socialAccountId: job.social_account_id,
-        platform: 'instagram',
-        stage: 'publish',
-        allowRetryAfterRefresh: true,
-        execute: async (ctx) => {
-          const igUserId = String(ctx.metadata.igUserId || ctx.account.platform_account_id || '');
-          if (!igUserId) {
-            return {
-              ok: false,
-              httpStatus: 400,
-              rawBody: 'MISSING_IG_USER_ID',
-              parsedBody: {
-                error: {
-                  code: 100,
-                  message: 'ID akun Instagram Business/Creator tidak ditemukan.',
+      let createResult: Awaited<
+        ReturnType<typeof executeWithPlatformAuth<{ igUserId: string; containerId: string }>>
+      >;
+      try {
+        createResult = await executeWithPlatformAuth<{ igUserId: string; containerId: string }>({
+          socialAccountId: job.social_account_id,
+          platform: 'instagram',
+          stage: 'publish',
+          allowRetryAfterRefresh: true,
+          execute: async (ctx) => {
+            const igUserId = String(ctx.metadata.igUserId || ctx.account.platform_account_id || '');
+            if (!igUserId) {
+              return {
+                ok: false,
+                httpStatus: 400,
+                rawBody: 'MISSING_IG_USER_ID',
+                parsedBody: {
+                  error: {
+                    code: 100,
+                    message: 'ID akun Instagram Business/Creator tidak ditemukan.',
+                  },
                 },
-              },
-            };
-          }
-
-          const resp = await fetch(
-            `https://graph.facebook.com/v21.0/${encodeURIComponent(igUserId)}/media`,
-            {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                media_type: 'REELS',
-                video_url: urlInfo.url,
-                caption: caption.slice(0, 2200),
-                access_token: ctx.accessToken,
-              }),
-              signal: AbortSignal.timeout(20_000),
+              };
             }
-          );
-          const rawBody = await resp.text();
-          let json: { id?: string; error?: Record<string, unknown> } = {};
-          try {
-            json = JSON.parse(rawBody);
-          } catch {
-            // non-json
-          }
-          if (!resp.ok || !json.id) {
+
+            // Pass the exact unmodified SigV4 GET presigned URL to Meta's /{igUserId}/media endpoint.
+            const resp = await fetch(
+              `https://graph.facebook.com/v21.0/${encodeURIComponent(igUserId)}/media`,
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  media_type: 'REELS',
+                  video_url: urlInfo.url,
+                  caption: caption.slice(0, 2200),
+                  access_token: ctx.accessToken,
+                }),
+                signal: AbortSignal.timeout(20_000),
+              }
+            );
+            const rawBody = await resp.text();
+            let json: {
+              id?: string;
+              error?: { code?: number; error_subcode?: number; message?: string };
+            } = {};
+            try {
+              json = JSON.parse(rawBody);
+            } catch {
+              // non-json
+            }
+            if (!resp.ok || !json.id) {
+              // Explicitly distinguish Instagram media URL ingestion/download failures
+              if (
+                isInstagramMediaIngestionError({
+                  errorCode: json.error?.code,
+                  errorSubcode: json.error?.error_subcode,
+                  message: json.error?.message || rawBody,
+                })
+              ) {
+                throw new PlatformTokenError({
+                  message: `Instagram gagal mengambil/mengunduh media video dari Cloudflare R2: ${sanitizeProviderError(
+                    json.error?.message || rawBody,
+                    'gagal mengunduh video dari URL media'
+                  )}. Antrean akan membuat presigned URL baru saat percobaan ulang.`,
+                  code: 'IG_MEDIA_INGESTION_FAILED',
+                  kind: 'transient',
+                  accountStatus: null,
+                  httpStatus: resp.status,
+                  retryable: true,
+                  actionRequired: false,
+                });
+              }
+              return {
+                ok: false,
+                httpStatus: resp.status,
+                rawBody,
+                parsedBody: json as unknown as Record<string, unknown>,
+              };
+            }
             return {
-              ok: false,
-              httpStatus: resp.status,
-              rawBody,
-              parsedBody: json as unknown as Record<string, unknown>,
+              ok: true,
+              data: { igUserId, containerId: json.id },
             };
-          }
+          },
+        });
+      } catch (createErr) {
+        if (createErr instanceof PlatformTokenError && createErr.code === 'IG_MEDIA_INGESTION_FAILED') {
+          onLog('error', createErr.message, {
+            processingStage: 'Creating Container',
+            httpMethod: 'POST',
+            responseStatus: createErr.httpStatus ?? null,
+            urlExpiresAt: urlInfo.expiresAt,
+            sanitizedUrl: sanitizedMediaUrl,
+          });
           return {
-            ok: true,
-            data: { igUserId, containerId: json.id },
+            outcome: 'retry_or_fail',
+            errorCode: 'IG_MEDIA_INGESTION_FAILED',
+            errorMessage: createErr.message,
+            transient: true,
+            actionRequired: false,
+            httpStatus: createErr.httpStatus,
+            clearContainer: true,
+            providerMetadataPatch: {
+              ...existingMeta,
+              lastIngestionErrorAt: nowIso(),
+              lastUrlExpiresAt: urlInfo.expiresAt,
+            },
           };
-        },
-      });
+        }
+        throw createErr;
+      }
 
       if (createResult.tokenCtx.refreshed) {
         onLog('info', 'Token Instagram/Meta diperbarui otomatis sebelum membuat container.');
@@ -729,22 +894,33 @@ export async function executeInstagramAsyncStep(params: {
     // -------------------------------------------------------------------------
     if (statusCode === 'ERROR') {
       const detailText = statusDetail ? ` Detail Meta: ${sanitizeProviderError(statusDetail, statusDetail)}` : '';
+      const isIngestionFailure = isInstagramMediaIngestionError({ message: statusDetail });
       const isPermanentMediaRejection =
+        !isIngestionFailure &&
         /codec|aspect|format|duration|corrupt|unsupported|resolution|bitrate|audio|video/i.test(
           statusDetail || ''
         );
 
-      onLog('error', `Instagram melaporkan ERROR saat memproses container ${existingContainerId}.${detailText}`, {
-        containerId: existingContainerId,
-        statusDetail,
-        isPermanentMediaRejection,
-      });
+      onLog(
+        'error',
+        `Instagram melaporkan ERROR saat memproses container ${existingContainerId}.${detailText}`,
+        {
+          processingStage: 'Processing',
+          containerId: existingContainerId,
+          statusDetail,
+          isIngestionFailure,
+          isPermanentMediaRejection,
+          urlExpiresAt: (existingMeta.videoUrlExpiresAt as string | undefined) || null,
+        }
+      );
 
       return {
         outcome: 'retry_or_fail',
-        errorCode: 'IG_PROCESSING_ERROR',
-        errorMessage: `Instagram gagal memproses media video.${detailText}`,
-        transient: !isPermanentMediaRejection,
+        errorCode: isIngestionFailure ? 'IG_MEDIA_INGESTION_FAILED' : 'IG_PROCESSING_ERROR',
+        errorMessage: isIngestionFailure
+          ? `Instagram gagal mengunduh/mengambil video dari URL media Cloudflare R2.${detailText} Antrean akan membuat presigned URL baru saat percobaan ulang.`
+          : `Instagram gagal memproses media video.${detailText}`,
+        transient: isIngestionFailure || !isPermanentMediaRejection,
         actionRequired: false,
         clearContainer: true,
         providerMetadataPatch: {
@@ -752,6 +928,7 @@ export async function executeInstagramAsyncStep(params: {
           lastContainerStatus: 'ERROR',
           lastStatusDetail: statusDetail,
           failedContainerId: existingContainerId,
+          ingestionFailureDetected: isIngestionFailure,
         },
       };
     }

@@ -19,16 +19,15 @@ import {
   formatDurationSec,
   uploadBlobWithProgress,
 } from '../api';
+import { PublishingTextPreview } from './PublishingTextPreview';
 
 const MAX_VIDEO_BYTES = 500 * 1024 * 1024;
 
 interface UploadQueueItem {
   localId: string;
   file: File;
-  title: string;
   caption: string;
   hashtags: string;
-  tags: string;
   protectFromAutoDelete: boolean;
   durationSeconds: number;
   width: number;
@@ -123,20 +122,11 @@ export function MediaUploadDrawer({
         computeFileSha256(file),
       ]);
 
-      const defaultTitle = file.name
-        .replace(/\.[^.]+$/, '')
-        .replace(/[_-]+/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim()
-        .slice(0, 180);
-
       prepared.push({
         localId: `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
         file,
-        title: defaultTitle || 'Video Baru',
         caption: '',
         hashtags: '',
-        tags: '',
         protectFromAutoDelete: false,
         durationSeconds: meta.durationSeconds,
         width: meta.width,
@@ -212,10 +202,8 @@ export function MediaUploadDrawer({
           durationSeconds: item.durationSeconds > 0 ? item.durationSeconds : undefined,
           width: item.width > 0 ? item.width : undefined,
           height: item.height > 0 ? item.height : undefined,
-          title: item.title.trim() || undefined,
           caption: item.caption,
           hashtags: item.hashtags,
-          tags: item.tags,
           protectFromAutoDelete: item.protectFromAutoDelete,
           thumbnailContentType: item.thumbnailBlob ? 'image/jpeg' : undefined,
           thumbnailSizeBytes: item.thumbnailBlob ? item.thumbnailBlob.size : undefined,
@@ -263,7 +251,6 @@ export function MediaUploadDrawer({
           durationSeconds: item.durationSeconds > 0 ? item.durationSeconds : undefined,
           width: item.width > 0 ? item.width : undefined,
           height: item.height > 0 ? item.height : undefined,
-          title: item.title.trim() || undefined,
         }),
       });
 
@@ -423,7 +410,7 @@ export function MediaUploadDrawer({
                         {item.thumbnailPreviewUrl ? (
                           <img
                             src={item.thumbnailPreviewUrl}
-                            alt={item.title}
+                            alt={item.file.name}
                             className="w-full h-full object-cover"
                           />
                         ) : (
@@ -484,42 +471,32 @@ export function MediaUploadDrawer({
                           </div>
                         </div>
 
-                        {/* Metadata Inputs */}
+                        {/* Metadata Inputs (Simplified: Caption + Hashtags only) */}
                         <div className="grid grid-cols-1 gap-2">
-                          <input
-                            type="text"
-                            value={item.title}
-                            disabled={isLocked}
-                            onChange={(e) => updateItem(item.localId, { title: e.target.value })}
-                            placeholder="Judul video"
-                            className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 disabled:opacity-60"
-                          />
                           <textarea
                             rows={2}
                             value={item.caption}
                             disabled={isLocked}
                             onChange={(e) => updateItem(item.localId, { caption: e.target.value })}
-                            placeholder="Caption default (opsional)"
+                            placeholder="Caption (opsional)"
                             className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 disabled:opacity-60 resize-none"
                           />
-                          <div className="grid grid-cols-2 gap-2">
-                            <input
-                              type="text"
-                              value={item.hashtags}
-                              disabled={isLocked}
-                              onChange={(e) => updateItem(item.localId, { hashtags: e.target.value })}
-                              placeholder="#reels #shorts"
-                              className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 disabled:opacity-60"
+                          <input
+                            type="text"
+                            value={item.hashtags}
+                            disabled={isLocked}
+                            onChange={(e) => updateItem(item.localId, { hashtags: e.target.value })}
+                            placeholder="Tagar / Hashtags (misal #reels #shorts #tiktok)"
+                            className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 disabled:opacity-60"
+                          />
+                          {(item.caption.trim() || item.hashtags.trim()) && (
+                            <PublishingTextPreview
+                              caption={item.caption}
+                              hashtags={item.hashtags}
+                              fallbackLabel={item.file.name}
+                              compact
                             />
-                            <input
-                              type="text"
-                              value={item.tags}
-                              disabled={isLocked}
-                              onChange={(e) => updateItem(item.localId, { tags: e.target.value })}
-                              placeholder="Tag (pisahkan koma)"
-                              className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 disabled:opacity-60"
-                            />
-                          </div>
+                          )}
                           <label className="inline-flex items-center gap-2 text-xs text-zinc-600 dark:text-zinc-300 cursor-pointer">
                             <input
                               type="checkbox"

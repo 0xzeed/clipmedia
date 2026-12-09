@@ -20,6 +20,49 @@ import { executeInstagramAsyncStep } from '../instagramPublisher.ts';
 import type { InstagramStepPending } from '../instagramPublisher.ts';
 import { getInfraStatus } from '../config.ts';
 import { hydratePublishJobContextFromSupabase, updatePublishJobAuthoritative } from '../sync.ts';
+import { composePublishingText, generateYouTubeTitle } from '../../shared/publishingText.ts';
+
+export interface PlatformPublishTexts {
+  publishedText: string;
+  youtubeTitle: string;
+  youtubeDescription: string;
+  tiktokTitle: string;
+  facebookDescription: string;
+  instagramCaption: string;
+  deduplicatedHashtags: string[];
+  duplicateHashtagsRemoved: number;
+}
+
+/**
+ * Computes exact per-platform publishing text strictly from caption + hashtags:
+ * - Instagram Reels: combined caption + deduplicated hashtags (no title prepended)
+ * - Facebook Reels: combined caption + deduplicated hashtags (no title prepended)
+ * - TikTok: combined caption + deduplicated hashtags (no title prepended)
+ * - YouTube Shorts: auto-generated token-safe title (<= 100 chars) + full combined description
+ */
+export function buildPlatformPublishTexts(params: {
+  caption?: string | null;
+  hashtags?: string | string[] | null;
+  fallbackLabel?: string | null;
+}): PlatformPublishTexts {
+  const composed = composePublishingText(params.caption, params.hashtags);
+  const youtubeTitle = generateYouTubeTitle(
+    params.caption,
+    params.hashtags,
+    params.fallbackLabel,
+    100
+  );
+  return {
+    publishedText: composed.text,
+    youtubeTitle,
+    youtubeDescription: composed.text,
+    tiktokTitle: composed.text.slice(0, 2200),
+    facebookDescription: composed.text,
+    instagramCaption: composed.text.slice(0, 2200),
+    deduplicatedHashtags: composed.deduplicatedHashtags,
+    duplicateHashtagsRemoved: composed.duplicateCountRemoved,
+  };
+}
 
 export interface PublishJobRow {
   id: string;
@@ -230,7 +273,6 @@ export async function publishToOfficialPlatform(job: PublishJobRow): Promise<Ada
     });
   }
 
-  const title = (target.custom_title || post.title).trim();
   const baseCaption = (target.custom_caption || post.universal_caption || '').trim();
   const hashtagsStr = (post.hashtags || '').trim();
   const parsedTags = (post.tags || '')
@@ -238,7 +280,11 @@ export async function publishToOfficialPlatform(job: PublishJobRow): Promise<Ada
     .map((t) => t.trim().replace(/^#/, ''))
     .filter(Boolean)
     .slice(0, 30);
-  const fullDescription = [baseCaption, hashtagsStr].filter(Boolean).join('\n\n');
+  const publishTexts = buildPlatformPublishTexts({
+    caption: baseCaption,
+    hashtags: hashtagsStr,
+    fallbackLabel: media.original_filename || post.title,
+  });
 
   appendJobLog(job.workspace_id, job.id, 'info', `Memulai unggahan resmi ke ${job.platform}.`);
 
@@ -252,10 +298,9 @@ export async function publishToOfficialPlatform(job: PublishJobRow): Promise<Ada
         objectKey: media.object_key,
       });
 
-      const snippetTitle = title.includes('#Shorts') ? title.slice(0, 100) : `${title} #Shorts`.slice(0, 100);
       const snippetPayload: Record<string, unknown> = {
-        title: snippetTitle,
-        description: fullDescription,
+        title: publishTexts.youtubeTitle,
+        description: publishTexts.youtubeDescription,
         categoryId: '22',
       };
       if (parsedTags.length > 0) {
@@ -430,7 +475,7 @@ export async function publishToOfficialPlatform(job: PublishJobRow): Promise<Ada
             mode === 'direct_publish'
               ? {
                   post_info: {
-                    title: [title, fullDescription].filter(Boolean).join(' — ').slice(0, 2200),
+                    title: publishTexts.tiktokTitle,
                     privacy_level: privacyMap[target.privacy_status] || 'SELF_ONLY',
                     disable_duet: false,
                     disable_comment: false,
@@ -708,7 +753,7 @@ export async function publishToOfficialPlatform(job: PublishJobRow): Promise<Ada
             upload_phase: 'finish',
             video_id: startResult.data.videoId,
             video_state: 'PUBLISHED',
-            description: [title, fullDescription].filter(Boolean).join('\n\n'),
+            description: publishTexts.facebookDescription,
             access_token: startResult.tokenCtx.accessToken,
           }),
           signal: AbortSignal.timeout(20_000),
@@ -741,7 +786,7 @@ export async function publishToOfficialPlatform(job: PublishJobRow): Promise<Ada
     // =========================================================================
     // 4. INSTAGRAM REELS (Meta Graph API v21.0 — Persistent Async Container)
     // =========================================================================
-    const igCaption = [title, fullDescription].filter(Boolean).join('\n\n').slice(0, 2200);
+    const igCaption = publishTexts.instagramCaption;
     const igStep = await executeInstagramAsyncStep({
       job,
       caption: igCaption,

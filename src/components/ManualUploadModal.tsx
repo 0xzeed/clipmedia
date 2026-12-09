@@ -15,6 +15,7 @@ import {
   formatDurationSec,
 } from '../api';
 import { PlatformIcon, platformLabel } from './PlatformIcons';
+import { PublishingTextPreview } from './PublishingTextPreview';
 import type {
   AccountGroup,
   CaptionTemplate,
@@ -27,7 +28,6 @@ interface DraftVideoItem {
   localId: string;
   file: File;
   previewUrl: string;
-  title: string;
   universalCaption: string;
   hashtags: string;
   platformCaptions: Partial<Record<PlatformId, string>>;
@@ -118,12 +118,10 @@ export function ManualUploadModal({
         computeFileSha256(file),
       ]);
 
-      const baseName = file.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ');
       newItems.push({
         localId: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
         file,
         previewUrl: meta.previewUrl,
-        title: baseName.slice(0, 120),
         universalCaption: '',
         hashtags: '',
         platformCaptions: {},
@@ -262,7 +260,6 @@ export function ManualUploadModal({
           intervalMinutes,
           items: uploadedIds.map(({ item, mediaAssetId }) => ({
             mediaAssetId,
-            title: item.title.trim() || item.file.name,
             universalCaption: item.universalCaption,
             hashtags: item.hashtags,
             platformCaptions: item.useCustomPlatformCaptions ? item.platformCaptions : {},
@@ -421,19 +418,8 @@ export function ManualUploadModal({
                     </div>
 
                     <div>
-                      <label className="block text-xs font-medium mb-1">Judul Video</label>
-                      <input
-                        type="text"
-                        required
-                        value={v.title}
-                        onChange={(e) => updateVideo(v.localId, { title: e.target.value })}
-                        className="w-full px-3 py-2 text-sm rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 focus:outline-none focus:ring-2 focus:ring-yellow-400"
-                      />
-                    </div>
-
-                    <div>
                       <div className="flex items-center justify-between mb-1">
-                        <label className="text-xs font-medium">Caption Universal</label>
+                        <label className="text-xs font-medium">Caption</label>
                         {templates.length > 0 && (
                           <select
                             defaultValue=""
@@ -452,10 +438,10 @@ export function ManualUploadModal({
                         )}
                       </div>
                       <textarea
-                        rows={2}
+                        rows={3}
                         value={v.universalCaption}
                         onChange={(e) => updateVideo(v.localId, { universalCaption: e.target.value })}
-                        placeholder="Tulis deskripsi atau caption utama..."
+                        placeholder="Tulis caption untuk semua platform..."
                         className="w-full px-3 py-2 text-sm rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 focus:outline-none focus:ring-2 focus:ring-yellow-400"
                       />
                     </div>
@@ -470,6 +456,13 @@ export function ManualUploadModal({
                         className="w-full px-3 py-2 text-sm rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 focus:outline-none focus:ring-2 focus:ring-yellow-400"
                       />
                     </div>
+
+                    <PublishingTextPreview
+                      caption={v.universalCaption}
+                      hashtags={v.hashtags}
+                      fallbackLabel={v.file.name}
+                      compact
+                    />
 
                     <div className="space-y-2">
                       <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">

@@ -222,6 +222,175 @@ export async function getReadableMediaStream(params: {
   return { buffer, sizeBytes: buffer.byteLength };
 }
 
+export const DEFAULT_PUBLISHING_SIGNED_URL_TTL_SECONDS = 24 * 3600; // 24 hours default for external platform ingestion
+export const MIN_PUBLISHING_SIGNED_URL_TTL_SECONDS = 300; // 5 minutes floor
+export const MAX_R2_SIGNED_URL_TTL_SECONDS = 7 * 24 * 3600; // 7 days (Cloudflare R2 SigV4 maximum)
+
+/**
+ * Returns the configured presigned GET URL lifetime (seconds) for external publishing
+ * platforms (e.g. Instagram Reels ingestion). Configurable via IG_PRESIGNED_URL_TTL_SECONDS
+ * or R2_PUBLISH_URL_TTL_SECONDS; defaults to 86400 seconds (24 hours).
+ */
+export function getPublishingSignedUrlTtlSeconds(): number {
+  const raw =
+    process.env.IG_PRESIGNED_URL_TTL_SECONDS?.trim() ||
+    process.env.R2_PUBLISH_URL_TTL_SECONDS?.trim() ||
+    '';
+  const parsed = Number(raw);
+  if (Number.isFinite(parsed) && parsed > 0) {
+    return Math.max(
+      MIN_PUBLISHING_SIGNED_URL_TTL_SECONDS,
+      Math.min(MAX_R2_SIGNED_URL_TTL_SECONDS, Math.floor(parsed))
+    );
+  }
+  return DEFAULT_PUBLISHING_SIGNED_URL_TTL_SECONDS;
+}
+
+/**
+ * Strips all AWS/R2 SigV4 credentials, signatures, and secret query tokens from a URL
+ * before logging or storing diagnostic metadata.
+ */
+export function sanitizeSignedUrlForLogs(urlStr: string): string {
+  try {
+    const parsed = new URL(urlStr);
+    const redactedKeys = [
+      'X-Amz-Signature',
+      'X-Amz-Credential',
+      'X-Amz-Security-Token',
+      'X-Amz-SignedHeaders',
+      'sig',
+      'signature',
+      'token',
+      'access_token',
+      'AWSAccessKeyId',
+    ];
+    for (const key of Array.from(parsed.searchParams.keys())) {
+      if (redactedKeys.some((rk) => rk.toLowerCase() === key.toLowerCase())) {
+        parsed.searchParams.set(key, '[REDACTED]');
+      }
+    }
+    return `${parsed.origin}${parsed.pathname}${parsed.search}`;
+  } catch {
+    return '[INVALID_URL]';
+  }
+}
+
+export interface R2SignedUrlErrorClassification {
+  code:
+    | 'R2_OBJECT_NOT_FOUND'
+    | 'IG_MEDIA_URL_EXPIRED'
+    | 'R2_INVALID_SIGNATURE'
+    | 'R2_HTTP_METHOD_MISMATCH'
+    | 'R2_PERMISSION_DENIED'
+    | 'IG_MEDIA_URL_UNREACHABLE';
+  r2ErrorCode: string | null;
+  message: string;
+  transient: boolean;
+  actionRequired: boolean;
+}
+
+/**
+ * Parses Cloudflare R2 / S3 XML error responses and HTTP status codes to accurately
+ * distinguish object missing, expired URL, invalid signature, HTTP method mismatch,
+ * and bucket/key permission errors instead of mislabeling every HTTP 403 as expired.
+ */
+export function classifyR2SignedUrlHttpError(params: {
+  httpStatus: number;
+  responseBody?: string | null;
+  requestMethod: string;
+  signedMethod: string;
+  urlRemainingSeconds?: number | null;
+}): R2SignedUrlErrorClassification {
+  const { httpStatus, requestMethod, signedMethod, urlRemainingSeconds } = params;
+  const body = (params.responseBody || '').slice(0, 4096);
+  const codeMatch = /<Code>\s*([^<\s]+)\s*<\/Code>/i.exec(body);
+  const msgMatch = /<Message>\s*([^<]+)\s*<\/Message>/i.exec(body);
+  const r2ErrorCode = codeMatch ? codeMatch[1].trim() : null;
+  const r2Message = msgMatch ? msgMatch[1].trim() : '';
+  const combined = `${r2ErrorCode || ''} ${r2Message} ${body}`.toLowerCase();
+
+  const reqMethod = requestMethod.toUpperCase();
+  const sigMethod = signedMethod.toUpperCase();
+
+  // 1. Object missing in R2
+  if (httpStatus === 404 || r2ErrorCode === 'NoSuchKey' || r2ErrorCode === 'NotFound') {
+    return {
+      code: 'R2_OBJECT_NOT_FOUND',
+      r2ErrorCode: r2ErrorCode || 'NoSuchKey',
+      message: `Objek video tidak ditemukan di bucket Cloudflare R2 (HTTP ${httpStatus}${r2ErrorCode ? ` / ${r2ErrorCode}` : ''}).`,
+      transient: false,
+      actionRequired: false,
+    };
+  }
+
+  // 2. Explicit HTTP method mismatch (e.g. HEAD sent against a GET-signed SigV4 URL)
+  if (httpStatus === 403 && reqMethod !== sigMethod) {
+    return {
+      code: 'R2_HTTP_METHOD_MISMATCH',
+      r2ErrorCode: r2ErrorCode || 'SignatureDoesNotMatch',
+      message: `Ketidakcocokan metode HTTP saat memvalidasi presigned URL Cloudflare R2: permintaan menggunakan ${reqMethod}, sedangkan URL ditandatangani untuk ${sigMethod} (HTTP 403).`,
+      transient: true,
+      actionRequired: false,
+    };
+  }
+
+  // 3. Explicitly expired presigned URL (RequestExpired XML or verified X-Amz-Date + X-Amz-Expires <= 0)
+  if (
+    r2ErrorCode === 'RequestExpired' ||
+    r2ErrorCode === 'ExpiredToken' ||
+    (httpStatus === 403 && /request has expired|url.*expired|expired.*request/i.test(combined)) ||
+    (httpStatus === 403 && urlRemainingSeconds !== null && urlRemainingSeconds !== undefined && urlRemainingSeconds <= 0)
+  ) {
+    return {
+      code: 'IG_MEDIA_URL_EXPIRED',
+      r2ErrorCode: r2ErrorCode || 'RequestExpired',
+      message: `Presigned URL media Cloudflare R2 sudah kedaluwarsa (HTTP ${httpStatus}). ClipMedia akan membuat URL bertanda tangan baru saat percobaan ulang.`,
+      transient: true,
+      actionRequired: false,
+    };
+  }
+
+  // 4. Invalid SigV4 signature (SignatureDoesNotMatch or Malformed/Invalid signature)
+  if (
+    r2ErrorCode === 'SignatureDoesNotMatch' ||
+    r2ErrorCode === 'InvalidArgument' ||
+    (httpStatus === 403 && /signaturedoesnotmatch|signature we calculated does not match/i.test(combined))
+  ) {
+    return {
+      code: 'R2_INVALID_SIGNATURE',
+      r2ErrorCode: r2ErrorCode || 'SignatureDoesNotMatch',
+      message: `Tanda tangan (SigV4 signature) presigned URL Cloudflare R2 ditolak (HTTP ${httpStatus} / ${r2ErrorCode || 'SignatureDoesNotMatch'}). Periksa kecocokan metode HTTP (${reqMethod}), encoding URL, dan kredensial R2_SECRET_ACCESS_KEY.`,
+      transient: false,
+      actionRequired: true,
+    };
+  }
+
+  // 5. Permission / Credential / Bucket access denied
+  if (
+    httpStatus === 403 ||
+    httpStatus === 401 ||
+    r2ErrorCode === 'AccessDenied' ||
+    r2ErrorCode === 'InvalidAccessKeyId'
+  ) {
+    return {
+      code: 'R2_PERMISSION_DENIED',
+      r2ErrorCode: r2ErrorCode || `HTTP_${httpStatus}`,
+      message: `Cloudflare R2 menolak izin akses objek media (HTTP ${httpStatus}${r2ErrorCode ? ` / ${r2ErrorCode}` : ''}). Periksa izin baca (Object Read) pada API Token R2 dan nama bucket.`,
+      transient: false,
+      actionRequired: true,
+    };
+  }
+
+  // 6. Other transient / network / 5xx status
+  return {
+    code: 'IG_MEDIA_URL_UNREACHABLE',
+    r2ErrorCode,
+    message: `URL media Cloudflare R2 mengembalikan HTTP ${httpStatus} saat pemeriksaan (${reqMethod}).`,
+    transient: httpStatus >= 500 || httpStatus === 429 || httpStatus === 408,
+    actionRequired: false,
+  };
+}
+
 export async function getTemporaryDownloadUrl(params: {
   storageProvider: string;
   objectKey: string;
@@ -241,10 +410,11 @@ export async function getTemporaryDownloadUrlWithMeta(params: {
   mediaAssetId: string;
   expiresInSeconds?: number;
   downloadFilename?: string | null;
-}): Promise<{ url: string; expiresInSeconds: number; expiresAt: string }> {
-  // Default 2 hours (7200s); callers like Instagram Reels pass 14400s (4 hours)
-  // so Meta's async fetcher & transcoder never encounter mid-processing URL expiration.
-  const ttl = Math.max(60, Math.min(86400, Math.floor(params.expiresInSeconds ?? 7200)));
+}): Promise<{ url: string; signedMethod: 'GET'; expiresInSeconds: number; expiresAt: string }> {
+  // Default 2 hours (7200s); callers like Instagram Reels pass getPublishingSignedUrlTtlSeconds()
+  // (default 24 hours / 86400s, configurable up to 7 days) so Meta's async fetcher & transcoder
+  // never encounter mid-processing URL expiration.
+  const ttl = Math.max(60, Math.min(MAX_R2_SIGNED_URL_TTL_SECONDS, Math.floor(params.expiresInSeconds ?? 7200)));
   const expiresAt = new Date(Date.now() + ttl * 1000).toISOString();
   const safeDownloadName = params.downloadFilename
     ? sanitizeDownloadFilename(params.downloadFilename)
@@ -262,12 +432,14 @@ export async function getTemporaryDownloadUrlWithMeta(params: {
           }
         : {}),
     });
+    // Preserve the exact SigV4 GET presigned URL without altering query parameters or encoding.
     const url = await getSignedUrl(client, command, { expiresIn: ttl });
-    return { url, expiresInSeconds: ttl, expiresAt };
+    return { url, signedMethod: 'GET', expiresInSeconds: ttl, expiresAt };
   }
   const downloadParam = safeDownloadName ? '?download=1' : '';
   return {
     url: `${params.baseUrl}/api/media/preview/${encodeURIComponent(params.mediaAssetId)}${downloadParam}`,
+    signedMethod: 'GET',
     expiresInSeconds: ttl,
     expiresAt,
   };

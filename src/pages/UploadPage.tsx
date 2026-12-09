@@ -15,6 +15,7 @@ import {
 import { apiRequest, formatBytes, formatDateId, formatDurationSec } from '../api';
 import { ManualUploadModal } from '../components/ManualUploadModal';
 import { PlatformIcon, StatusIndicator } from '../components/PlatformIcons';
+import { PublishingTextPreview } from '../components/PublishingTextPreview';
 import type { ContentItem, ContentListResponse, PageId } from '../types';
 
 type ContentFilter = 'all' | 'muse_agent' | 'manual' | 'draft' | 'scheduled';
@@ -35,7 +36,6 @@ export function UploadPage({
 
   const [previewItem, setPreviewItem] = useState<{ title: string; url: string } | null>(null);
   const [editingItem, setEditingItem] = useState<ContentItem | null>(null);
-  const [editTitle, setEditTitle] = useState('');
   const [editCaption, setEditCaption] = useState('');
   const [editHashtags, setEditHashtags] = useState('');
   const [editPrivacy, setEditPrivacy] = useState<'public' | 'unlisted' | 'private' | 'followers_only'>('public');
@@ -131,7 +131,6 @@ export function UploadPage({
 
   const openEditModal = (item: ContentItem) => {
     setEditingItem(item);
-    setEditTitle(item.title);
     setEditCaption(item.universalCaption);
     setEditHashtags(item.hashtags);
     const priv = (item.targets[0]?.privacy_status || 'public') as 'public' | 'unlisted' | 'private' | 'followers_only';
@@ -149,7 +148,6 @@ export function UploadPage({
       await apiRequest(`/api/posts/${editingItem.id}`, {
         method: 'PATCH',
         body: JSON.stringify({
-          title: editTitle.trim(),
           universalCaption: editCaption,
           hashtags: editHashtags,
           privacyStatus: editPrivacy,
@@ -654,21 +652,12 @@ export function UploadPage({
           >
             <h3 className="text-base font-bold">Edit Metadata Konten</h3>
             <div>
-              <label className="block text-xs font-medium mb-1">Judul Video</label>
-              <input
-                type="text"
-                required
-                value={editTitle}
-                onChange={(e) => setEditTitle(e.target.value)}
-                className="w-full px-3 py-2 text-xs rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-medium mb-1">Caption Universal</label>
+              <label className="block text-xs font-medium mb-1">Caption</label>
               <textarea
                 rows={4}
                 value={editCaption}
                 onChange={(e) => setEditCaption(e.target.value)}
+                placeholder="Tulis caption untuk semua platform..."
                 className="w-full px-3 py-2 text-xs rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950"
               />
             </div>
@@ -678,9 +667,16 @@ export function UploadPage({
                 type="text"
                 value={editHashtags}
                 onChange={(e) => setEditHashtags(e.target.value)}
+                placeholder="#shorts #reels #tiktok"
                 className="w-full px-3 py-2 text-xs rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950"
               />
             </div>
+            <PublishingTextPreview
+              caption={editCaption}
+              hashtags={editHashtags}
+              fallbackLabel={editingItem.media.filename}
+              compact
+            />
             <div>
               <label className="block text-xs font-medium mb-1">Visibilitas</label>
               <select

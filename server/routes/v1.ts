@@ -40,6 +40,10 @@ import {
   getWorkspaceRetentionPolicy,
   recordMediaAuditLog,
 } from '../mediaLibrary.ts';
+import {
+  deriveInternalTitle,
+  normalizeAndDeduplicateHashtags,
+} from '../../shared/publishingText.ts';
 
 interface ApiKeyRow {
   id: string;
@@ -272,7 +276,7 @@ const hashtagsSchema = z
 
 const publishSchema = z.object({
   mediaAssetId: z.string().uuid(),
-  title: z.string().min(1).max(220),
+  title: z.string().max(220).optional(),
   caption: z.string().max(5000).optional(),
   universalCaption: z.string().max(5000).optional(),
   hashtags: hashtagsSchema,
@@ -303,18 +307,7 @@ function normalizeCommaTags(val: string | string[] | undefined): string {
 }
 
 function normalizeHashtags(val: string | string[] | undefined): string {
-  if (!val) return '';
-  if (Array.isArray(val)) {
-    return val
-      .map((s) => {
-        const clean = s.trim();
-        if (!clean) return '';
-        return clean.startsWith('#') ? clean : `#${clean}`;
-      })
-      .filter(Boolean)
-      .join(' ');
-  }
-  return val.trim();
+  return normalizeAndDeduplicateHashtags(val).normalizedString;
 }
 
 export function createV1Router(): express.Router {
@@ -372,10 +365,15 @@ export function createV1Router(): express.Router {
           },
           PublishRequest: {
             type: 'object',
-            required: ['mediaAssetId', 'title'],
+            required: ['mediaAssetId'],
             properties: {
               mediaAssetId: { type: 'string', format: 'uuid' },
-              title: { type: 'string', minLength: 1, maxLength: 220 },
+              title: {
+                type: 'string',
+                maxLength: 220,
+                description:
+                  'Opsional (kompatibilitas mundur). Hanya digunakan sebagai label internal/pencarian dan tidak pernah ditambahkan di awal caption publikasi. Judul YouTube Shorts dibuat otomatis dari caption + tagar.',
+              },
               caption: { type: 'string', maxLength: 5000 },
               universalCaption: { type: 'string', maxLength: 5000 },
               hashtags: {
@@ -1389,8 +1387,10 @@ export function createV1Router(): express.Router {
       await refreshSingleMediaAssetFromSupabase(workspaceId, payload.mediaAssetId);
     }
     const asset = db
-      .prepare(`SELECT * FROM media_assets WHERE id = ? AND workspace_id = ? AND deleted_at IS NULL`)
-      .get(payload.mediaAssetId, workspaceId) as { id: string; status: string } | undefined;
+      .prepare(`SELECT id, status, original_filename, title FROM media_assets WHERE id = ? AND workspace_id = ? AND deleted_at IS NULL`)
+      .get(payload.mediaAssetId, workspaceId) as
+      | { id: string; status: string; original_filename: string; title: string | null }
+      | undefined;
     if (!asset || asset.status === 'pending_upload') {
       res.status(400).json({ error: 'Media asset tidak ditemukan atau unggahan belum dikonfirmasi.' });
       return;
@@ -1556,9 +1556,12 @@ export function createV1Router(): express.Router {
     const baseTime = normalizedScheduledAt ? new Date(normalizedScheduledAt).getTime() : Date.now();
     const intervalMs = (payload.intervalMinutes || 0) * 60 * 1000;
 
-    const resolvedCaption = payload.caption ?? payload.universalCaption ?? '';
+    const resolvedCaption = (payload.caption ?? payload.universalCaption ?? '').trim();
     const resolvedHashtags = normalizeHashtags(payload.hashtags);
     const resolvedTags = normalizeCommaTags(payload.tags);
+    const resolvedInternalTitle =
+      (payload.title || '').trim() ||
+      deriveInternalTitle(resolvedCaption, resolvedHashtags, asset.title || asset.original_filename);
     const instructionsPayload =
       typeof payload.instructions === 'string'
         ? { note: payload.instructions }
@@ -1573,7 +1576,7 @@ export function createV1Router(): express.Router {
       postId,
       workspaceId,
       asset.id,
-      payload.title,
+      resolvedInternalTitle,
       resolvedCaption,
       resolvedHashtags,
       resolvedTags,
@@ -1685,12 +1688,12 @@ export function createV1Router(): express.Router {
       await Promise.allSettled([
         dispatchWebhookEvent(workspaceId, 'scheduled.created', {
           post_id: postId,
-          title: payload.title,
+          title: resolvedInternalTitle,
           jobs: createdJobs,
         }),
         notifyTelegramPublishingScheduled(workspaceId, {
           postId,
-          title: payload.title,
+          title: resolvedInternalTitle,
           scheduledFor: new Date(baseTime).toISOString(),
           sourceType: 'muse_agent',
           targets: createdJobs.map((j) => ({
