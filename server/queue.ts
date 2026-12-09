@@ -1,9 +1,35 @@
-import { db, IS_SERVERLESS, newId, nowIso } from './db.ts';
+/**
+ * ClipMedia — Global Asynchronous Publishing Queue Worker & Diagnostics
+ *
+ * Key serverless guarantees:
+ * - Atomic job claiming via Supabase PostgreSQL RPC `claim_publish_jobs` (`FOR UPDATE SKIP LOCKED`)
+ *   with automatic fallback to conditional Supabase locking / local SQLite UTC locking.
+ * - Independent per-platform execution with bounded concurrency so Instagram async processing
+ *   never blocks YouTube, Facebook, or TikTok jobs.
+ * - Persistent Instagram container lifecycle (`Creating Container` -> `Processing` -> `Publishing` -> `Published`)
+ *   releasing worker locks cleanly between ticks without false failures or container recreation.
+ * - Automatic stale worker lock recovery (preserving IG container IDs without losing progress).
+ * - Persistent worker run telemetry in `queue_worker_runs` and comprehensive diagnostics API.
+ */
+
+import { db, IS_SERVERLESS, newId, normalizeUtcIso, nowIso } from './db.ts';
+import type { PlatformType } from './db.ts';
+import { getInfraStatus } from './config.ts';
+import { createSupabaseAdminClient } from './supabase.ts';
 import { appendJobLog, PublishAdapterError, publishToOfficialPlatform } from './adapters/publisher.ts';
 import type { PublishJobRow } from './adapters/publisher.ts';
 import { deleteStoredObject } from './storage.ts';
 import { dispatchWebhookEvent } from './webhooks.ts';
-import { scheduleBackgroundSync, syncAfterWrite } from './sync.ts';
+import {
+  fetchQueueWorkerRunsAuthoritative,
+  recordQueueWorkerRunAuthoritative,
+  refreshPublishJobsFromSupabase,
+  scheduleBackgroundSync,
+  syncAfterWrite,
+  syncPublishJobRowAuthoritative,
+  updatePublishJobAuthoritative,
+} from './sync.ts';
+import type { QueueWorkerRunRecord } from './sync.ts';
 import {
   notifyTelegramBatchSummary,
   notifyTelegramPublishingFailed,
@@ -11,77 +37,462 @@ import {
   notifyTelegramPublishingSuccess,
 } from './telegram.ts';
 
-export async function processPendingQueue(
-  workerId = `worker-${process.pid}`,
-  batchSize = 5
-): Promise<{ claimed: number; published: number; failed: number; recovered: number; cleanedMedia: number }> {
-  const ts = nowIso();
-  const tenMinsAgo = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+export const ACTIVE_JOB_STATUSES = new Set([
+  'Draft',
+  'Queued',
+  'Scheduled',
+  'Creating Container',
+  'Uploading',
+  'Processing',
+  'Ready to Publish',
+  'Publishing',
+  'Retry Scheduled',
+]);
 
-  // 1. Recover stale locked jobs
-  const staleRes = db
+export const DEFAULT_WORKER_BATCH_SIZE = Math.max(
+  1,
+  Math.min(20, Number(process.env.CRON_WORKER_BATCH_SIZE || (IS_SERVERLESS ? 6 : 10)) || 6)
+);
+export const WORKER_LOCK_LEASE_SECONDS = 150; // 2.5 minutes (> Vercel 60s maxDuration)
+export const WORKER_CONCURRENCY = 4; // Up to 4 independent platform jobs in parallel
+export const WORKER_TIME_BUDGET_MS = Number(
+  process.env.WORKER_MAX_EXECUTION_MS || (IS_SERVERLESS ? 42_000 : 120_000)
+);
+export const EXPECTED_SCHEDULER_INTERVAL_SECONDS = Math.max(
+  30,
+  Number(process.env.QUEUE_SCHEDULER_INTERVAL_SECONDS || 60) || 60
+);
+
+export interface QueueProcessSummary {
+  runId: string;
+  workerId: string;
+  triggerSource: string;
+  claimed: number;
+  published: number;
+  processing: number;
+  retried: number;
+  failed: number;
+  recovered: number;
+  cleanedMedia: number;
+  durationMs: number;
+  claimingMode: 'supabase_rpc' | 'supabase_conditional' | 'local_sqlite';
+}
+
+export interface QueueDiagnosticsReport {
+  generatedAt: string;
+  workerHealth: 'healthy' | 'delayed' | 'stale' | 'never_run';
+  healthMessage: string;
+  lastWorkerRun: QueueWorkerRunRecord | null;
+  nextExpectedRunAt: string | null;
+  recentRuns: QueueWorkerRunRecord[];
+  counts: {
+    queued: number;
+    scheduled: number;
+    processing: number;
+    retryScheduled: number;
+    overdueRetries: number;
+    staleJobs: number;
+    failed: number;
+    actionRequired: number;
+    published: number;
+  };
+  scheduler: {
+    intervalSeconds: number;
+    cronSecretConfigured: boolean;
+    batchSize: number;
+    serverlessMode: boolean;
+    vercelCronSchedule: string;
+    recommendedExternalScheduler: string;
+  };
+}
+
+function mapRemoteClaimedRowToLocal(row: Record<string, unknown>): PublishJobRow {
+  const fallbackTs = nowIso();
+  const providerMetaJson =
+    typeof row.provider_metadata === 'string'
+      ? row.provider_metadata
+      : JSON.stringify(row.provider_metadata || {});
+  const tgEventsJson =
+    typeof row.telegram_notified_events === 'string'
+      ? row.telegram_notified_events
+      : JSON.stringify(row.telegram_notified_events || []);
+
+  const mapped: PublishJobRow = {
+    id: String(row.id),
+    workspace_id: String(row.workspace_id),
+    post_id: String(row.post_id),
+    post_target_id: String(row.post_target_id),
+    media_asset_id: String(row.media_asset_id),
+    social_account_id: String(row.social_account_id),
+    platform: String(row.platform) as PlatformType,
+    status: String(row.status),
+    processing_stage: (row.processing_stage as string) || String(row.status),
+    progress_pct: Number(row.progress_pct ?? 0),
+    idempotency_key: String(row.idempotency_key),
+    retry_count: Number(row.retry_count ?? 0),
+    max_retries: Number(row.max_retries ?? 3),
+    scheduled_for: normalizeUtcIso(row.scheduled_for) || fallbackTs,
+    next_retry_at: normalizeUtcIso(row.next_retry_at),
+    external_container_id: (row.external_container_id as string) ?? null,
+    external_container_status: (row.external_container_status as string) ?? null,
+    processing_started_at: normalizeUtcIso(row.processing_started_at),
+    last_checked_at: normalizeUtcIso(row.last_checked_at),
+    next_check_at: normalizeUtcIso(row.next_check_at),
+    processing_attempts: Number(row.processing_attempts ?? 0),
+    publish_submitted_at: normalizeUtcIso(row.publish_submitted_at),
+    locked_at: normalizeUtcIso(row.locked_at),
+    locked_by: (row.locked_by as string) ?? null,
+    worker_lock_expires_at: normalizeUtcIso(row.worker_lock_expires_at),
+    provider_metadata_json: providerMetaJson,
+    telegram_notified_events_json: tgEventsJson,
+  };
+
+  // Mirror claimed job state locally so adapter queries see fresh container/attempt fields
+  try {
+    db.exec('PRAGMA foreign_keys = OFF;');
+    db.prepare(
+      `INSERT OR REPLACE INTO publish_jobs (
+        id, workspace_id, post_id, post_target_id, media_asset_id, social_account_id,
+        platform, status, processing_stage, progress_pct, idempotency_key, retry_count, max_retries,
+        scheduled_for, next_retry_at, external_container_id, external_container_status,
+        processing_started_at, last_checked_at, next_check_at, processing_attempts,
+        publish_submitted_at, locked_at, locked_by, worker_lock_expires_at,
+        started_at, completed_at, duration_ms, platform_post_id, published_url,
+        error_code, error_message, provider_metadata_json, telegram_notified_events_json,
+        created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      mapped.id,
+      mapped.workspace_id,
+      mapped.post_id,
+      mapped.post_target_id,
+      mapped.media_asset_id,
+      mapped.social_account_id,
+      mapped.platform,
+      mapped.status,
+      mapped.processing_stage || mapped.status,
+      mapped.progress_pct,
+      mapped.idempotency_key,
+      mapped.retry_count,
+      mapped.max_retries,
+      mapped.scheduled_for,
+      mapped.next_retry_at,
+      mapped.external_container_id ?? null,
+      mapped.external_container_status ?? null,
+      mapped.processing_started_at ?? null,
+      mapped.last_checked_at ?? null,
+      mapped.next_check_at ?? null,
+      mapped.processing_attempts ?? 0,
+      mapped.publish_submitted_at ?? null,
+      mapped.locked_at ?? null,
+      mapped.locked_by ?? null,
+      mapped.worker_lock_expires_at ?? null,
+      normalizeUtcIso(row.started_at),
+      normalizeUtcIso(row.completed_at),
+      row.duration_ms !== null && row.duration_ms !== undefined ? Number(row.duration_ms) : null,
+      (row.platform_post_id as string) ?? null,
+      (row.published_url as string) ?? null,
+      (row.error_code as string) ?? null,
+      (row.error_message as string) ?? null,
+      providerMetaJson,
+      tgEventsJson,
+      normalizeUtcIso(row.created_at) || fallbackTs,
+      normalizeUtcIso(row.updated_at) || fallbackTs
+    );
+  } finally {
+    db.exec('PRAGMA foreign_keys = ON;');
+  }
+
+  return mapped;
+}
+
+/**
+ * Atomically recovers stale locks and claims up to `batchSize` due jobs across all platforms.
+ * Prefers Supabase PostgreSQL `claim_publish_jobs` (`FOR UPDATE SKIP LOCKED`), falling back
+ * to conditional Supabase locking (pre-005 schema) or atomic local SQLite locking.
+ */
+async function claimDueJobsAtomically(
+  workerId: string,
+  batchSize: number
+): Promise<{
+  jobs: PublishJobRow[];
+  recovered: number;
+  claimingMode: 'supabase_rpc' | 'supabase_conditional' | 'local_sqlite';
+}> {
+  const admin = createSupabaseAdminClient();
+  const ts = nowIso();
+  const lockExpiresIso = new Date(Date.now() + WORKER_LOCK_LEASE_SECONDS * 1000).toISOString();
+  const staleCutoffIso = new Date(Date.now() - 3 * 60 * 1000).toISOString();
+
+  // TIER 1: Authoritative Supabase PostgreSQL FOR UPDATE SKIP LOCKED RPC
+  if (admin) {
+    try {
+      const { data, error } = await admin.rpc('claim_publish_jobs', {
+        p_worker_id: workerId,
+        p_batch_size: batchSize,
+        p_lock_seconds: WORKER_LOCK_LEASE_SECONDS,
+      });
+
+      if (!error && Array.isArray(data)) {
+        const rows = data as Array<Record<string, unknown>>;
+        const recovered = rows.length > 0 ? Number(rows[0].recovered_stale_count ?? 0) : 0;
+        const claimed = rows.map(mapRemoteClaimedRowToLocal);
+        return { jobs: claimed, recovered, claimingMode: 'supabase_rpc' };
+      }
+
+      // TIER 2: Fallback if migration 005 RPC doesn't exist yet in Supabase
+      if (error) {
+        let recovered = 0;
+        // Recover stale locks via Supabase direct query
+        const { data: staleRows } = await admin
+          .from('publish_jobs')
+          .select('id,retry_count,max_retries')
+          .in('status', ['Uploading', 'Processing'])
+          .lt('locked_at', staleCutoffIso)
+          .limit(20);
+
+        for (const sr of (staleRows || []) as Array<{ id: string; retry_count: number; max_retries: number }>) {
+          const canRetry = sr.retry_count < sr.max_retries;
+          const { data: upd } = await admin
+            .from('publish_jobs')
+            .update({
+              status: canRetry ? 'Queued' : 'Failed',
+              retry_count: canRetry ? sr.retry_count + 1 : sr.retry_count,
+              locked_at: null,
+              locked_by: null,
+              error_code: 'STALE_WORKER_LOCK',
+              error_message: 'Eksekusi worker sebelumnya terhenti sebelum selesai dan dipulihkan otomatis.',
+              next_retry_at: canRetry ? new Date(Date.now() + 30_000).toISOString() : null,
+              updated_at: ts,
+            })
+            .eq('id', sr.id)
+            .lt('locked_at', staleCutoffIso)
+            .select('id');
+          if (upd && upd.length > 0) recovered++;
+        }
+
+        const { data: dueRows } = await admin
+          .from('publish_jobs')
+          .select('*')
+          .in('status', ['Queued', 'Scheduled'])
+          .lte('scheduled_for', ts)
+          .is('locked_at', null)
+          .order('scheduled_for', { ascending: true })
+          .limit(batchSize * 2);
+
+        const claimed: PublishJobRow[] = [];
+        for (const cand of (dueRows || []) as Array<Record<string, unknown>>) {
+          if (claimed.length >= batchSize) break;
+          const nextRetryMs = cand.next_retry_at ? new Date(String(cand.next_retry_at)).getTime() : 0;
+          if (nextRetryMs > Date.now()) continue;
+
+          // Atomic conditional lock in Supabase: only ONE worker wins `locked_at IS NULL`
+          const { data: locked } = await admin
+            .from('publish_jobs')
+            .update({
+              locked_at: ts,
+              locked_by: workerId,
+              started_at: cand.started_at || ts,
+              updated_at: ts,
+            })
+            .eq('id', String(cand.id))
+            .is('locked_at', null)
+            .in('status', ['Queued', 'Scheduled'])
+            .select('*');
+
+          if (locked && locked.length > 0) {
+            claimed.push(mapRemoteClaimedRowToLocal(locked[0] as Record<string, unknown>));
+          }
+        }
+        return { jobs: claimed, recovered, claimingMode: 'supabase_conditional' };
+      }
+    } catch {
+      // Fall through to local SQLite atomic claim if Supabase is unreachable
+    }
+  }
+
+  // TIER 3: Local SQLite atomic recovery & claiming (used in local preview & unit tests)
+  // 3a. Recover stale Instagram jobs that ALREADY have a persisted container_id without losing container or counting retry
+  const staleIgRes = db
     .prepare(
       `UPDATE publish_jobs
-       SET status = CASE WHEN retry_count < max_retries THEN 'Queued' ELSE 'Failed' END,
-           retry_count = retry_count + 1,
+       SET status = 'Processing',
+           processing_stage = CASE WHEN publish_submitted_at IS NOT NULL THEN 'Publishing' ELSE 'Processing' END,
            locked_at = NULL,
            locked_by = NULL,
-           error_code = 'STALE_WORKER_LOCK',
-           error_message = 'Job melewati batas waktu eksekusi dan dipulihkan otomatis.',
-           next_retry_at = ?,
+           worker_lock_expires_at = NULL,
+           next_check_at = ?,
            updated_at = ?
-       WHERE status IN ('Uploading', 'Processing') AND locked_at < ?`
+       WHERE platform = 'instagram'
+         AND external_container_id IS NOT NULL
+         AND status IN ('Creating Container', 'Uploading', 'Processing', 'Ready to Publish', 'Publishing')
+         AND locked_at IS NOT NULL
+         AND (
+           (worker_lock_expires_at IS NOT NULL AND worker_lock_expires_at < ?)
+           OR (worker_lock_expires_at IS NULL AND locked_at < ?)
+         )`
     )
-    .run(new Date(Date.now() + 60_000).toISOString(), ts, tenMinsAgo);
+    .run(ts, ts, ts, staleCutoffIso);
 
-  // 2. Claim ready jobs atomically
+  // 3b. Recover other abandoned locked jobs
+  const staleOtherRes = db
+    .prepare(
+      `UPDATE publish_jobs
+       SET status = CASE WHEN retry_count < max_retries THEN 'Retry Scheduled' ELSE 'Failed' END,
+           processing_stage = CASE WHEN retry_count < max_retries THEN 'Retry Scheduled' ELSE 'Failed' END,
+           retry_count = CASE WHEN retry_count < max_retries THEN retry_count + 1 ELSE retry_count END,
+           locked_at = NULL,
+           locked_by = NULL,
+           worker_lock_expires_at = NULL,
+           error_code = 'STALE_WORKER_LOCK',
+           error_message = 'Eksekusi worker sebelumnya terhenti sebelum selesai dan dipulihkan otomatis.',
+           next_retry_at = CASE WHEN retry_count < max_retries THEN ? ELSE NULL END,
+           completed_at = CASE WHEN retry_count < max_retries THEN NULL ELSE ? END,
+           updated_at = ?
+       WHERE status IN ('Creating Container', 'Uploading', 'Processing', 'Ready to Publish', 'Publishing')
+         AND NOT (platform = 'instagram' AND external_container_id IS NOT NULL)
+         AND locked_at IS NOT NULL
+         AND (
+           (worker_lock_expires_at IS NOT NULL AND worker_lock_expires_at < ?)
+           OR (worker_lock_expires_at IS NULL AND locked_at < ?)
+         )`
+    )
+    .run(new Date(Date.now() + 30_000).toISOString(), ts, ts, ts, staleCutoffIso);
+
+  const recovered = Number(staleIgRes.changes || 0) + Number(staleOtherRes.changes || 0);
+
+  // 3c. Select due candidates (both standard queued/scheduled/retry jobs AND IG containers ready for status check)
   const candidates = db
     .prepare(
       `SELECT * FROM publish_jobs
-       WHERE status IN ('Queued', 'Scheduled')
-         AND scheduled_for <= ?
-         AND (next_retry_at IS NULL OR next_retry_at <= ?)
-         AND (locked_at IS NULL OR locked_at < ?)
-       ORDER BY scheduled_for ASC, created_at ASC
+       WHERE (
+         locked_at IS NULL
+         OR (worker_lock_expires_at IS NOT NULL AND worker_lock_expires_at < ?)
+         OR (worker_lock_expires_at IS NULL AND locked_at < ?)
+       )
+       AND (
+         (
+           status IN ('Queued', 'Scheduled', 'Retry Scheduled')
+           AND scheduled_for <= ?
+           AND (next_retry_at IS NULL OR next_retry_at <= ?)
+         )
+         OR (
+           platform = 'instagram'
+           AND external_container_id IS NOT NULL
+           AND status IN ('Processing', 'Ready to Publish', 'Publishing')
+           AND (next_check_at IS NULL OR next_check_at <= ?)
+         )
+       )
+       ORDER BY
+         CASE
+           WHEN platform = 'instagram' AND external_container_id IS NOT NULL THEN 0
+           WHEN status = 'Retry Scheduled' THEN 1
+           ELSE 2
+         END ASC,
+         COALESCE(next_check_at, next_retry_at, scheduled_for, created_at) ASC
        LIMIT ?`
     )
-    .all(ts, ts, new Date(Date.now() - 5 * 60 * 1000).toISOString(), batchSize) as unknown as PublishJobRow[];
+    .all(ts, staleCutoffIso, ts, ts, ts, batchSize) as unknown as PublishJobRow[];
 
-  let published = 0;
-  let failed = 0;
-
+  const claimed: PublishJobRow[] = [];
   for (const job of candidates) {
-    const startMs = Date.now();
-    const startIso = nowIso();
-
-    // Lock job
-    const lockResult = db
+    const lockRes = db
       .prepare(
         `UPDATE publish_jobs
-         SET status = 'Uploading', progress_pct = 20, locked_at = ?, locked_by = ?,
+         SET locked_at = ?, locked_by = ?, worker_lock_expires_at = ?,
              started_at = COALESCE(started_at, ?), updated_at = ?
-         WHERE id = ? AND status IN ('Queued', 'Scheduled')`
+         WHERE id = ?
+           AND (
+             locked_at IS NULL
+             OR (worker_lock_expires_at IS NOT NULL AND worker_lock_expires_at < ?)
+             OR (worker_lock_expires_at IS NULL AND locked_at < ?)
+           )`
       )
-      .run(startIso, workerId, startIso, startIso, job.id);
+      .run(ts, workerId, lockExpiresIso, ts, ts, job.id, ts, staleCutoffIso);
 
-    if (lockResult.changes === 0) continue;
+    if (lockRes.changes > 0) {
+      claimed.push({
+        ...job,
+        locked_at: ts,
+        locked_by: workerId,
+        worker_lock_expires_at: lockExpiresIso,
+      });
+    }
+  }
 
-    const attemptId = newId();
-    const attemptNum = job.retry_count + 1;
+  return { jobs: claimed, recovered, claimingMode: 'local_sqlite' };
+}
+
+async function releaseUnusedClaim(job: PublishJobRow): Promise<void> {
+  const ts = nowIso();
+  db.prepare(
+    `UPDATE publish_jobs SET locked_at = NULL, locked_by = NULL, worker_lock_expires_at = NULL, updated_at = ? WHERE id = ?`
+  ).run(ts, job.id);
+  await updatePublishJobAuthoritative(job.id, {
+    locked_at: null,
+    locked_by: null,
+    worker_lock_expires_at: null,
+    updated_at: ts,
+  });
+}
+
+function safeParseJsonObj(raw: string | null | undefined): Record<string, unknown> {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
+async function executeSingleClaimedJob(
+  job: PublishJobRow
+): Promise<'published' | 'processing' | 'retried' | 'failed'> {
+  const startMs = Date.now();
+  const startIso = nowIso();
+  const isIgContainerCheck = job.platform === 'instagram' && Boolean(job.external_container_id);
+
+  // Transition non-IG jobs (or initial IG jobs) to active status while preserving IG container stage
+  if (!isIgContainerCheck) {
+    const activeStatus = job.platform === 'instagram' ? 'Creating Container' : 'Uploading';
+    const activeProgress = job.platform === 'instagram' ? 20 : 25;
+    db.prepare(
+      `UPDATE publish_jobs
+       SET status = ?, processing_stage = ?, progress_pct = ?, updated_at = ?
+       WHERE id = ?`
+    ).run(activeStatus, activeStatus, activeProgress, startIso, job.id);
+    await updatePublishJobAuthoritative(job.id, {
+      status: activeStatus,
+      processing_stage: activeStatus,
+      progress_pct: activeProgress,
+      updated_at: startIso,
+    });
+  }
+
+  const attemptId = newId();
+  const attemptNum = isIgContainerCheck
+    ? Math.max(1, job.retry_count + 1)
+    : job.retry_count + 1;
+
+  if (!isIgContainerCheck) {
     db.prepare(
       `INSERT INTO publish_attempts (id, publish_job_id, attempt_number, status, started_at)
-       VALUES (?, ?, ?, 'Uploading', ?)`
-    ).run(attemptId, job.id, attemptNum, startIso);
+       VALUES (?, ?, ?, ?, ?)`
+    ).run(attemptId, job.id, attemptNum, job.platform === 'instagram' ? 'Creating Container' : 'Uploading', startIso);
+  }
 
-    const jobMeta = db
-      .prepare(
-        `SELECT p.title, sa.display_name AS account_name
-         FROM posts p
-         JOIN social_accounts sa ON sa.id = ?
-         WHERE p.id = ?`
-      )
-      .get(job.social_account_id, job.post_id) as { title?: string; account_name?: string } | undefined;
+  const jobMeta = db
+    .prepare(
+      `SELECT p.title, sa.display_name AS account_name
+       FROM posts p
+       JOIN social_accounts sa ON sa.id = ?
+       WHERE p.id = ?`
+    )
+    .get(job.social_account_id, job.post_id) as { title?: string; account_name?: string } | undefined;
 
+  // Send deduplicated publishing_started notification only on initial start/retry (not on IG status polling ticks)
+  if (!isIgContainerCheck) {
     await notifyTelegramPublishingStarted(job.workspace_id, {
       jobId: job.id,
       postId: job.post_id,
@@ -90,129 +501,528 @@ export async function processPendingQueue(
       accountName: jobMeta?.account_name || null,
       attemptNumber: attemptNum,
     }).catch(() => {});
+  }
 
-    try {
-      const result = await publishToOfficialPlatform(job);
-      const finishIso = nowIso();
-      const durationMs = Date.now() - startMs;
+  try {
+    const result = await publishToOfficialPlatform(job);
+
+    // =========================================================================
+    // ASYNC PROCESSING CONTINUATION (Instagram container IN_PROGRESS / reconciling)
+    // =========================================================================
+    if ('outcome' in result && result.outcome === 'pending_processing') {
+      const checkIso = nowIso();
+      const mergedMeta = {
+        ...safeParseJsonObj(job.provider_metadata_json),
+        ...result.providerMetadataPatch,
+      };
+      const metaStr = JSON.stringify(mergedMeta);
 
       db.prepare(
         `UPDATE publish_jobs
-         SET status = 'Published', progress_pct = 100, locked_at = NULL, locked_by = NULL,
-             completed_at = ?, duration_ms = ?, platform_post_id = ?, published_url = ?,
-             error_code = NULL, error_message = NULL, updated_at = ?
+         SET status = ?, processing_stage = ?, progress_pct = ?,
+             external_container_id = ?, external_container_status = ?,
+             processing_started_at = ?, last_checked_at = ?, next_check_at = ?,
+             processing_attempts = ?, publish_submitted_at = ?,
+             locked_at = NULL, locked_by = NULL, worker_lock_expires_at = NULL,
+             error_code = NULL, error_message = NULL,
+             provider_metadata_json = ?, updated_at = ?
          WHERE id = ?`
-      ).run(finishIso, durationMs, result.platformPostId, result.publishedUrl, finishIso, job.id);
+      ).run(
+        result.status,
+        result.processingStage,
+        result.progressPct,
+        result.containerId,
+        result.containerStatus,
+        result.processingStartedAt,
+        result.lastCheckedAt,
+        result.nextCheckAt,
+        result.processingAttempts,
+        result.publishSubmittedAt,
+        metaStr,
+        checkIso,
+        job.id
+      );
 
+      if (!isIgContainerCheck) {
+        db.prepare(
+          `UPDATE publish_attempts SET status = 'Processing', http_status = 200, finished_at = ? WHERE id = ?`
+        ).run(checkIso, attemptId);
+      }
+
+      await updatePublishJobAuthoritative(job.id, {
+        status: result.status,
+        processing_stage: result.processingStage,
+        progress_pct: result.progressPct,
+        external_container_id: result.containerId,
+        external_container_status: result.containerStatus,
+        processing_started_at: result.processingStartedAt,
+        last_checked_at: result.lastCheckedAt,
+        next_check_at: result.nextCheckAt,
+        processing_attempts: result.processingAttempts,
+        publish_submitted_at: result.publishSubmittedAt,
+        locked_at: null,
+        locked_by: null,
+        worker_lock_expires_at: null,
+        error_code: null,
+        error_message: null,
+        provider_metadata: mergedMeta,
+        updated_at: checkIso,
+      });
+
+      return 'processing';
+    }
+
+    // =========================================================================
+    // TERMINAL SUCCESS (PUBLISHED)
+    // =========================================================================
+    const finishIso = nowIso();
+    const durationMs = Date.now() - startMs;
+    const mergedMeta = {
+      ...safeParseJsonObj(job.provider_metadata_json),
+      ...(result.providerMetadataPatch || {}),
+    };
+
+    db.prepare(
+      `UPDATE publish_jobs
+       SET status = 'Published', processing_stage = 'Published', progress_pct = 100,
+           external_container_status = CASE WHEN platform = 'instagram' THEN 'PUBLISHED' ELSE external_container_status END,
+           next_check_at = NULL, next_retry_at = NULL,
+           locked_at = NULL, locked_by = NULL, worker_lock_expires_at = NULL,
+           completed_at = ?, duration_ms = ?, platform_post_id = ?, published_url = ?,
+           error_code = NULL, error_message = NULL,
+           provider_metadata_json = ?, updated_at = ?
+       WHERE id = ?`
+    ).run(
+      finishIso,
+      durationMs,
+      result.platformPostId,
+      result.publishedUrl,
+      JSON.stringify(mergedMeta),
+      finishIso,
+      job.id
+    );
+
+    if (!isIgContainerCheck) {
       db.prepare(
         `UPDATE publish_attempts SET status = 'Published', http_status = 200, finished_at = ? WHERE id = ?`
       ).run(finishIso, attemptId);
+    }
 
-      appendJobLog(job.workspace_id, job.id, 'info', 'Publikasi dikonfirmasi berhasil oleh platform.', {
-        platformPostId: result.platformPostId,
-        publishedUrl: result.publishedUrl,
-      });
+    appendJobLog(job.workspace_id, job.id, 'info', 'Publikasi dikonfirmasi berhasil oleh platform.', {
+      platformPostId: result.platformPostId,
+      publishedUrl: result.publishedUrl,
+      reconciled: Boolean(result.reconciled),
+    });
 
-      await notifyTelegramPublishingSuccess(job.workspace_id, {
+    await updatePublishJobAuthoritative(job.id, {
+      status: 'Published',
+      processing_stage: 'Published',
+      progress_pct: 100,
+      external_container_status: job.platform === 'instagram' ? 'PUBLISHED' : job.external_container_status ?? null,
+      next_check_at: null,
+      next_retry_at: null,
+      locked_at: null,
+      locked_by: null,
+      worker_lock_expires_at: null,
+      completed_at: finishIso,
+      duration_ms: durationMs,
+      platform_post_id: result.platformPostId,
+      published_url: result.publishedUrl,
+      error_code: null,
+      error_message: null,
+      provider_metadata: mergedMeta,
+      updated_at: finishIso,
+    });
+
+    await notifyTelegramPublishingSuccess(job.workspace_id, {
+      jobId: job.id,
+      postId: job.post_id,
+      title: jobMeta?.title || 'Konten Video',
+      platform: job.platform,
+      accountName: jobMeta?.account_name || null,
+      publishedUrl: result.publishedUrl,
+      durationMs,
+    }).catch(() => {});
+
+    await evaluatePostCompletionAndCleanup(job.workspace_id, job.post_id, job.media_asset_id).catch(
+      () => undefined
+    );
+    if (!IS_SERVERLESS) {
+      scheduleBackgroundSync(job.workspace_id);
+    }
+    return 'published';
+  } catch (err) {
+    const finishIso = nowIso();
+    const durationMs = Date.now() - startMs;
+    const isAdapterErr = err instanceof PublishAdapterError;
+    const errCode = isAdapterErr ? err.code : 'UNKNOWN_ERROR';
+    const errMsg = err instanceof Error ? err.message : 'Kesalahan tidak terduga saat publikasi.';
+    const httpStatus = isAdapterErr ? (err.httpStatus ?? null) : null;
+    const transient = isAdapterErr ? err.transient : false;
+    const actionRequired = isAdapterErr ? err.actionRequired : false;
+    const clearContainer = isAdapterErr ? Boolean(err.clearContainer) : false;
+
+    const settings = db
+      .prepare(`SELECT retry_backoff_seconds, failed_retention_hours FROM app_settings WHERE workspace_id = ?`)
+      .get(job.workspace_id) as { retry_backoff_seconds: number; failed_retention_hours: number } | undefined;
+
+    const baseBackoff = settings?.retry_backoff_seconds ?? 60;
+    const canRetry = transient && !actionRequired && attemptNum <= job.max_retries;
+    const nextStatus = actionRequired ? 'Action Required' : canRetry ? 'Retry Scheduled' : 'Failed';
+    const backoffSeconds = Math.min(900, baseBackoff * Math.pow(2, job.retry_count));
+    const nextRetryAt = canRetry ? new Date(Date.now() + backoffSeconds * 1000).toISOString() : null;
+    const nextContainerId = clearContainer ? null : (job.external_container_id ?? null);
+    const nextContainerStatus = clearContainer ? null : (job.external_container_status ?? null);
+    const nextPublishSubmitted = clearContainer ? null : (job.publish_submitted_at ?? null);
+    const mergedMeta = {
+      ...safeParseJsonObj(job.provider_metadata_json),
+      ...(isAdapterErr && err.providerMetadataPatch ? err.providerMetadataPatch : {}),
+    };
+
+    db.prepare(
+      `UPDATE publish_jobs
+       SET status = ?, processing_stage = ?, progress_pct = 0, retry_count = ?, next_retry_at = ?,
+           next_check_at = NULL,
+           external_container_id = ?, external_container_status = ?, publish_submitted_at = ?,
+           locked_at = NULL, locked_by = NULL, worker_lock_expires_at = NULL,
+           completed_at = ?, duration_ms = ?,
+           error_code = ?, error_message = ?, provider_metadata_json = ?, updated_at = ?
+       WHERE id = ?`
+    ).run(
+      nextStatus,
+      nextStatus,
+      canRetry ? attemptNum : job.retry_count,
+      nextRetryAt,
+      nextContainerId,
+      nextContainerStatus,
+      nextPublishSubmitted,
+      nextStatus === 'Failed' || nextStatus === 'Action Required' ? finishIso : null,
+      durationMs,
+      errCode,
+      errMsg,
+      JSON.stringify(mergedMeta),
+      finishIso,
+      job.id
+    );
+
+    if (!isIgContainerCheck) {
+      db.prepare(
+        `UPDATE publish_attempts
+         SET status = ?, http_status = ?, error_code = ?, error_message = ?, finished_at = ?
+         WHERE id = ?`
+      ).run(nextStatus === 'Retry Scheduled' ? 'Retry Scheduled' : nextStatus, httpStatus, errCode, errMsg, finishIso, attemptId);
+    }
+
+    appendJobLog(job.workspace_id, job.id, 'error', errMsg, { errCode, nextStatus, nextRetryAt, clearContainer });
+
+    await updatePublishJobAuthoritative(job.id, {
+      status: nextStatus,
+      processing_stage: nextStatus,
+      progress_pct: 0,
+      retry_count: canRetry ? attemptNum : job.retry_count,
+      next_retry_at: nextRetryAt,
+      next_check_at: null,
+      external_container_id: nextContainerId,
+      external_container_status: nextContainerStatus,
+      publish_submitted_at: nextPublishSubmitted,
+      locked_at: null,
+      locked_by: null,
+      worker_lock_expires_at: null,
+      completed_at: nextStatus === 'Failed' || nextStatus === 'Action Required' ? finishIso : null,
+      duration_ms: durationMs,
+      error_code: errCode,
+      error_message: errMsg,
+      provider_metadata: mergedMeta,
+      updated_at: finishIso,
+    });
+
+    if (nextStatus === 'Failed' || nextStatus === 'Action Required') {
+      const failedRetention = settings?.failed_retention_hours ?? 168;
+      const newExpiry = new Date(Date.now() + failedRetention * 3600 * 1000).toISOString();
+      db.prepare(`UPDATE media_assets SET expires_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL`).run(
+        newExpiry,
+        finishIso,
+        job.media_asset_id
+      );
+      await notifyTelegramPublishingFailed(job.workspace_id, {
         jobId: job.id,
         postId: job.post_id,
         title: jobMeta?.title || 'Konten Video',
         platform: job.platform,
         accountName: jobMeta?.account_name || null,
-        publishedUrl: result.publishedUrl,
-        durationMs,
+        status: nextStatus,
+        errorCode: errCode,
+        errorMessage: errMsg,
       }).catch(() => {});
-
-      published++;
-      await evaluatePostCompletionAndCleanup(job.workspace_id, job.post_id, job.media_asset_id);
-      await syncAfterWrite(job.workspace_id);
-    } catch (err) {
-      const finishIso = nowIso();
-      const durationMs = Date.now() - startMs;
-      const isAdapterErr = err instanceof PublishAdapterError;
-      const errCode = isAdapterErr ? err.code : 'UNKNOWN_ERROR';
-      const errMsg = err instanceof Error ? err.message : 'Kesalahan tidak terduga saat publikasi.';
-      const httpStatus = isAdapterErr ? (err.httpStatus ?? null) : null;
-      const transient = isAdapterErr ? err.transient : false;
-      const actionRequired = isAdapterErr ? err.actionRequired : false;
-
-      const settings = db
-        .prepare(`SELECT retry_backoff_seconds, failed_retention_hours FROM app_settings WHERE workspace_id = ?`)
-        .get(job.workspace_id) as { retry_backoff_seconds: number; failed_retention_hours: number } | undefined;
-
-      const baseBackoff = settings?.retry_backoff_seconds ?? 60;
-      const canRetry = transient && !actionRequired && attemptNum <= job.max_retries;
-      const nextStatus = actionRequired ? 'Action Required' : canRetry ? 'Queued' : 'Failed';
-      const nextRetryAt = canRetry
-        ? new Date(Date.now() + baseBackoff * Math.pow(2, job.retry_count) * 1000).toISOString()
-        : null;
-
-      db.prepare(
-        `UPDATE publish_jobs
-         SET status = ?, progress_pct = 0, retry_count = ?, next_retry_at = ?,
-             locked_at = NULL, locked_by = NULL, completed_at = ?, duration_ms = ?,
-             error_code = ?, error_message = ?, updated_at = ?
-         WHERE id = ?`
-      ).run(
-        nextStatus,
-        canRetry ? attemptNum : job.retry_count,
-        nextRetryAt,
-        nextStatus === 'Failed' || nextStatus === 'Action Required' ? finishIso : null,
-        durationMs,
-        errCode,
-        errMsg,
-        finishIso,
-        job.id
+      await evaluatePostCompletionAndCleanup(job.workspace_id, job.post_id, job.media_asset_id).catch(
+        () => undefined
       );
-
-      db.prepare(
-        `UPDATE publish_attempts
-         SET status = ?, http_status = ?, error_code = ?, error_message = ?, finished_at = ?
-         WHERE id = ?`
-      ).run(nextStatus === 'Queued' ? 'Failed' : nextStatus, httpStatus, errCode, errMsg, finishIso, attemptId);
-
-      appendJobLog(job.workspace_id, job.id, 'error', errMsg, { errCode, nextStatus, nextRetryAt });
-
-      // Preserve media, scheduled posts, and jobs for manual retry after auth recovery/reconnection
-      if (nextStatus === 'Failed' || nextStatus === 'Action Required') {
-        const failedRetention = settings?.failed_retention_hours ?? 168;
-        const newExpiry = new Date(Date.now() + failedRetention * 3600 * 1000).toISOString();
-        db.prepare(`UPDATE media_assets SET expires_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL`).run(
-          newExpiry,
-          finishIso,
-          job.media_asset_id
-        );
-        await notifyTelegramPublishingFailed(job.workspace_id, {
-          jobId: job.id,
-          postId: job.post_id,
-          title: jobMeta?.title || 'Konten Video',
-          platform: job.platform,
-          accountName: jobMeta?.account_name || null,
-          status: nextStatus,
-          errorCode: errCode,
-          errorMessage: errMsg,
-        }).catch(() => {});
-        failed++;
-        await evaluatePostCompletionAndCleanup(job.workspace_id, job.post_id, job.media_asset_id);
+      if (!IS_SERVERLESS) {
+        scheduleBackgroundSync(job.workspace_id);
       }
-      await syncAfterWrite(job.workspace_id);
+      return 'failed';
+    }
+
+    if (!IS_SERVERLESS) {
+      scheduleBackgroundSync(job.workspace_id);
+    }
+    return 'retried';
+  }
+}
+
+export async function processPendingQueue(
+  workerId = `worker-${process.pid}`,
+  batchSize = DEFAULT_WORKER_BATCH_SIZE,
+  triggerSource = 'cron'
+): Promise<QueueProcessSummary> {
+  const runId = newId();
+  const startedMs = Date.now();
+  const startedAt = nowIso();
+  const clampedBatch = Math.max(1, Math.min(20, Number(batchSize) || DEFAULT_WORKER_BATCH_SIZE));
+
+  let claimed: PublishJobRow[] = [];
+  let recovered = 0;
+  let claimingMode: 'supabase_rpc' | 'supabase_conditional' | 'local_sqlite' = 'local_sqlite';
+  let published = 0;
+  let processing = 0;
+  let retried = 0;
+  let failed = 0;
+  let cleanedMedia = 0;
+  let runError: string | null = null;
+
+  try {
+    const claimRes = await claimDueJobsAtomically(workerId, clampedBatch);
+    claimed = claimRes.jobs;
+    recovered = claimRes.recovered;
+    claimingMode = claimRes.claimingMode;
+
+    // Execute independent platform jobs with bounded concurrency so Instagram never blocks YouTube/Facebook/TikTok
+    let cursor = 0;
+    const concurrency = Math.min(WORKER_CONCURRENCY, Math.max(1, claimed.length));
+    const workers: Promise<void>[] = [];
+
+    for (let w = 0; w < concurrency; w++) {
+      workers.push(
+        (async () => {
+          while (cursor < claimed.length) {
+            const idx = cursor++;
+            const job = claimed[idx];
+            if (!job) break;
+
+            // Respect serverless execution time budget so worker finishes cleanly before Vercel kills it
+            if (Date.now() - startedMs >= WORKER_TIME_BUDGET_MS) {
+              await releaseUnusedClaim(job);
+              continue;
+            }
+
+            const outcome = await executeSingleClaimedJob(job);
+            if (outcome === 'published') published++;
+            else if (outcome === 'processing') processing++;
+            else if (outcome === 'retried') retried++;
+            else if (outcome === 'failed') failed++;
+          }
+        })()
+      );
+    }
+
+    await Promise.allSettled(workers);
+
+    if (Date.now() - startedMs < WORKER_TIME_BUDGET_MS) {
+      cleanedMedia = await cleanupExpiredMedia();
+    }
+
+    if (recovered > 0 || cleanedMedia > 0) {
+      if (IS_SERVERLESS) {
+        await syncAfterWrite();
+      } else {
+        scheduleBackgroundSync();
+      }
+    }
+  } catch (err) {
+    runError = err instanceof Error ? err.message : 'Kesalahan internal worker antrean.';
+  }
+
+  const finishedAt = nowIso();
+  const durationMs = Date.now() - startedMs;
+
+  await recordQueueWorkerRunAuthoritative({
+    id: runId,
+    worker_id: workerId,
+    trigger_source: triggerSource,
+    started_at: startedAt,
+    finished_at: finishedAt,
+    duration_ms: durationMs,
+    status: runError ? 'failed' : 'completed',
+    claimed_count: claimed.length,
+    published_count: published,
+    processing_count: processing,
+    retried_count: retried,
+    failed_count: failed,
+    recovered_count: recovered,
+    cleaned_media_count: cleanedMedia,
+    error_message: runError,
+    metadata: {
+      claimingMode,
+      batchSize: clampedBatch,
+      serverless: IS_SERVERLESS,
+    },
+    created_at: startedAt,
+  }).catch(() => undefined);
+
+  return {
+    runId,
+    workerId,
+    triggerSource,
+    claimed: claimed.length,
+    published,
+    processing,
+    retried,
+    failed,
+    recovered,
+    cleanedMedia,
+    durationMs,
+    claimingMode,
+  };
+}
+
+export async function getQueueDiagnostics(workspaceId: string): Promise<QueueDiagnosticsReport> {
+  if (IS_SERVERLESS && getInfraStatus().supabaseConfigured) {
+    await refreshPublishJobsFromSupabase(workspaceId).catch(() => undefined);
+  }
+
+  const nowMs = Date.now();
+  const nowStr = new Date(nowMs).toISOString();
+  const staleCutoffStr = new Date(nowMs - 3 * 60 * 1000).toISOString();
+  const overdueCutoffStr = new Date(nowMs - 2 * 60 * 1000).toISOString();
+
+  const recentRuns = await fetchQueueWorkerRunsAuthoritative(8);
+  const lastWorkerRun = recentRuns[0] ?? null;
+
+  const jobs = db
+    .prepare(
+      `SELECT id, status, processing_stage, scheduled_for, next_retry_at, next_check_at,
+              locked_at, worker_lock_expires_at, external_container_id
+       FROM publish_jobs
+       WHERE workspace_id = ?`
+    )
+    .all(workspaceId) as Array<{
+    id: string;
+    status: string;
+    processing_stage: string | null;
+    scheduled_for: string;
+    next_retry_at: string | null;
+    next_check_at: string | null;
+    locked_at: string | null;
+    worker_lock_expires_at: string | null;
+    external_container_id: string | null;
+  }>;
+
+  let queued = 0;
+  let scheduled = 0;
+  let processing = 0;
+  let retryScheduled = 0;
+  let overdueRetries = 0;
+  let staleJobs = 0;
+  let failed = 0;
+  let actionRequired = 0;
+  let published = 0;
+
+  for (const j of jobs) {
+    if (j.status === 'Queued') queued++;
+    else if (j.status === 'Scheduled') scheduled++;
+    else if (
+      j.status === 'Processing' ||
+      j.status === 'Uploading' ||
+      j.status === 'Creating Container' ||
+      j.status === 'Ready to Publish' ||
+      j.status === 'Publishing'
+    ) {
+      processing++;
+    } else if (j.status === 'Retry Scheduled') retryScheduled++;
+    else if (j.status === 'Failed') failed++;
+    else if (j.status === 'Action Required') actionRequired++;
+    else if (j.status === 'Published') published++;
+
+    // Detect overdue retries (or overdue queued/scheduled jobs past 2 min without pickup)
+    if (
+      (j.status === 'Retry Scheduled' || (j.status === 'Queued' && j.next_retry_at)) &&
+      j.next_retry_at &&
+      j.next_retry_at < overdueCutoffStr
+    ) {
+      overdueRetries++;
+    }
+
+    // Detect stale active worker locks
+    const lockExpired =
+      j.locked_at &&
+      ((j.worker_lock_expires_at && j.worker_lock_expires_at < nowStr) ||
+        (!j.worker_lock_expires_at && j.locked_at < staleCutoffStr));
+    if (lockExpired && ACTIVE_JOB_STATUSES.has(j.status)) {
+      staleJobs++;
     }
   }
 
-  const cleanedMedia = await cleanupExpiredMedia();
-  if (Number(staleRes.changes || 0) > 0 || cleanedMedia > 0) {
-    if (IS_SERVERLESS) {
-      await syncAfterWrite();
+  let workerHealth: QueueDiagnosticsReport['workerHealth'] = 'healthy';
+  let healthMessage = 'Worker antrean berjalan normal sesuai jadwal.';
+  let nextExpectedRunAt: string | null = null;
+
+  if (!lastWorkerRun) {
+    workerHealth = 'never_run';
+    healthMessage =
+      'Belum ada riwayat eksekusi worker otomatis. Pastikan scheduler pg_cron (Supabase) atau cron aktif, atau klik "Jalankan Antrean Sekarang".';
+    nextExpectedRunAt = new Date(nowMs + EXPECTED_SCHEDULER_INTERVAL_SECONDS * 1000).toISOString();
+  } else {
+    const lastMs = new Date(lastWorkerRun.started_at).getTime();
+    const ageSec = Math.max(0, Math.floor((nowMs - lastMs) / 1000));
+    const expectedNextMs = lastMs + EXPECTED_SCHEDULER_INTERVAL_SECONDS * 1000;
+    nextExpectedRunAt = new Date(Math.max(expectedNextMs, nowMs)).toISOString();
+
+    if (lastWorkerRun.status === 'failed') {
+      workerHealth = 'stale';
+      healthMessage = `Eksekusi worker terakhir gagal: ${lastWorkerRun.error_message || 'kesalahan tidak diketahui'}.`;
+    } else if (ageSec > EXPECTED_SCHEDULER_INTERVAL_SECONDS * 5 || overdueRetries > 0 || staleJobs > 0) {
+      workerHealth = 'stale';
+      healthMessage =
+        overdueRetries > 0
+          ? `${overdueRetries} job retry melewati jadwal eksekusi (terakhir worker aktif ${Math.round(ageSec / 60)} menit lalu). Periksa jadwal pg_cron Supabase.`
+          : staleJobs > 0
+          ? `${staleJobs} job memiliki lock worker kedaluwarsa dan siap dipulihkan pada eksekusi berikutnya.`
+          : `Worker tidak aktif selama ${Math.round(ageSec / 60)} menit. Vercel Hobby cron hanya berjalan harian; aktifkan Supabase pg_cron 1-menit.`;
+    } else if (ageSec > EXPECTED_SCHEDULER_INTERVAL_SECONDS * 2) {
+      workerHealth = 'delayed';
+      healthMessage = `Worker sedikit terlambat (${ageSec} detik sejak eksekusi terakhir).`;
     } else {
-      scheduleBackgroundSync();
+      workerHealth = 'healthy';
+      healthMessage = `Worker sehat — eksekusi terakhir ${ageSec} detik lalu (${lastWorkerRun.trigger_source}).`;
     }
   }
+
   return {
-    claimed: candidates.length,
-    published,
-    failed,
-    recovered: Number(staleRes.changes || 0),
-    cleanedMedia,
+    generatedAt: nowStr,
+    workerHealth,
+    healthMessage,
+    lastWorkerRun,
+    nextExpectedRunAt,
+    recentRuns,
+    counts: {
+      queued,
+      scheduled,
+      processing,
+      retryScheduled,
+      overdueRetries,
+      staleJobs,
+      failed,
+      actionRequired,
+      published,
+    },
+    scheduler: {
+      intervalSeconds: EXPECTED_SCHEDULER_INTERVAL_SECONDS,
+      cronSecretConfigured: getInfraStatus().cronSecretConfigured,
+      batchSize: DEFAULT_WORKER_BATCH_SIZE,
+      serverlessMode: IS_SERVERLESS,
+      vercelCronSchedule: '0 0 * * *',
+      recommendedExternalScheduler: 'Supabase pg_cron + pg_net (* * * * *)',
+    },
   };
 }
 
@@ -221,6 +1031,11 @@ export async function evaluatePostCompletionAndCleanup(
   postId: string,
   mediaAssetId: string
 ): Promise<void> {
+  // Refresh latest sibling job states from Supabase on serverless so batch summary is accurate
+  if (IS_SERVERLESS && getInfraStatus().supabaseConfigured) {
+    await refreshPublishJobsFromSupabase(workspaceId).catch(() => undefined);
+  }
+
   const jobs = db
     .prepare(
       `SELECT j.id, j.status, j.platform, j.published_url, j.error_message,
@@ -239,8 +1054,7 @@ export async function evaluatePostCompletionAndCleanup(
   }>;
 
   if (!jobs.length) return;
-  const activeStatuses = new Set(['Draft', 'Queued', 'Scheduled', 'Uploading', 'Processing']);
-  const stillActive = jobs.some((j) => activeStatuses.has(j.status));
+  const stillActive = jobs.some((j) => ACTIVE_JOB_STATUSES.has(j.status));
   if (stillActive) return;
 
   const postRow = db.prepare(`SELECT title FROM posts WHERE id = ?`).get(postId) as { title?: string } | undefined;
@@ -253,19 +1067,19 @@ export async function evaluatePostCompletionAndCleanup(
       post_id: postId,
       media_asset_id: mediaAssetId,
       jobs,
-    });
+    }).catch(() => undefined);
   } else if (publishedCount > 0 && failedCount > 0) {
     await dispatchWebhookEvent(workspaceId, 'publishing.partially_completed', {
       post_id: postId,
       media_asset_id: mediaAssetId,
       jobs,
-    });
+    }).catch(() => undefined);
   } else if (failedCount > 0) {
     await dispatchWebhookEvent(workspaceId, 'publishing.failed', {
       post_id: postId,
       media_asset_id: mediaAssetId,
       jobs,
-    });
+    }).catch(() => undefined);
   }
 
   await notifyTelegramBatchSummary(workspaceId, {
@@ -286,7 +1100,7 @@ export async function evaluatePostCompletionAndCleanup(
     .all(mediaAssetId) as Array<{ status: string }>;
 
   const hasPendingOrFailed = assetJobs.some(
-    (j) => activeStatuses.has(j.status) || j.status === 'Failed' || j.status === 'Action Required'
+    (j) => ACTIVE_JOB_STATUSES.has(j.status) || j.status === 'Failed' || j.status === 'Action Required'
   );
 
   if (!hasPendingOrFailed && assetJobs.some((j) => j.status === 'Published')) {
@@ -295,16 +1109,19 @@ export async function evaluatePostCompletionAndCleanup(
       .get(workspaceId) as { auto_cleanup_enabled: number } | undefined;
 
     if (settings?.auto_cleanup_enabled !== 0) {
-      await deleteMediaAssetSafely(mediaAssetId);
+      await deleteMediaAssetSafely(mediaAssetId).catch(() => false);
     }
   }
 }
 
 export async function deleteMediaAssetSafely(mediaAssetId: string): Promise<boolean> {
+  const activeStatusesList = Array.from(ACTIVE_JOB_STATUSES)
+    .map((s) => `'${s}'`)
+    .join(', ');
   const activeCount = db
     .prepare(
       `SELECT COUNT(*) AS cnt FROM publish_jobs
-       WHERE media_asset_id = ? AND status IN ('Draft', 'Queued', 'Scheduled', 'Uploading', 'Processing')`
+       WHERE media_asset_id = ? AND status IN (${activeStatusesList})`
     )
     .get(mediaAssetId) as { cnt: number };
 
@@ -351,3 +1168,5 @@ export async function cleanupExpiredMedia(): Promise<number> {
   }
   return cleaned;
 }
+
+export { syncPublishJobRowAuthoritative };

@@ -140,15 +140,27 @@ export interface AccountGroup {
 export interface PublishJob {
   id: string;
   post_id: string;
+  post_target_id?: string;
   media_asset_id: string;
   social_account_id: string;
   platform: PlatformId;
   status: string;
+  processing_stage?: string | null;
   progress_pct: number;
   retry_count: number;
   max_retries: number;
   scheduled_for: string;
   next_retry_at: string | null;
+  external_container_id?: string | null;
+  external_container_status?: string | null;
+  processing_started_at?: string | null;
+  last_checked_at?: string | null;
+  next_check_at?: string | null;
+  processing_attempts?: number;
+  publish_submitted_at?: string | null;
+  locked_at?: string | null;
+  locked_by?: string | null;
+  worker_lock_expires_at?: string | null;
   completed_at: string | null;
   duration_ms: number | null;
   platform_post_id: string | null;
@@ -165,6 +177,68 @@ export interface PublishJob {
   account_username: string | null;
   original_filename: string;
   file_size_bytes: number;
+}
+
+export interface QueueWorkerRun {
+  id: string;
+  worker_id: string;
+  trigger_source: string;
+  started_at: string;
+  finished_at: string | null;
+  duration_ms: number | null;
+  status: 'running' | 'completed' | 'failed' | 'skipped';
+  claimed_count: number;
+  published_count: number;
+  processing_count: number;
+  retried_count: number;
+  failed_count: number;
+  recovered_count: number;
+  cleaned_media_count: number;
+  error_message: string | null;
+  created_at: string;
+}
+
+export interface QueueDiagnostics {
+  generatedAt: string;
+  workerHealth: 'healthy' | 'delayed' | 'stale' | 'never_run';
+  healthMessage: string;
+  lastWorkerRun: QueueWorkerRun | null;
+  nextExpectedRunAt: string | null;
+  recentRuns: QueueWorkerRun[];
+  counts: {
+    queued: number;
+    scheduled: number;
+    processing: number;
+    retryScheduled: number;
+    overdueRetries: number;
+    staleJobs: number;
+    failed: number;
+    actionRequired: number;
+    published: number;
+  };
+  scheduler: {
+    intervalSeconds: number;
+    cronSecretConfigured: boolean;
+    batchSize: number;
+    serverlessMode: boolean;
+    vercelCronSchedule: string;
+    recommendedExternalScheduler: string;
+  };
+}
+
+export interface QueueRunSummary {
+  runId: string;
+  workerId: string;
+  triggerSource: string;
+  claimed: number;
+  published: number;
+  processing: number;
+  retried: number;
+  failed: number;
+  recovered: number;
+  cleanedMedia: number;
+  durationMs: number;
+  claimingMode: string;
 }
 
 export interface HistoryItem {

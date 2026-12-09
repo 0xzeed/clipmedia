@@ -82,9 +82,13 @@ const STATUS_LABEL_ID: Record<string, string> = {
   Draft: 'Draf',
   Queued: 'Dalam Antrean',
   Scheduled: 'Terjadwal',
+  'Creating Container': 'Membuat Kontainer',
   Uploading: 'Mengunggah',
   Processing: 'Memproses',
+  'Ready to Publish': 'Siap Dipublikasikan',
+  Publishing: 'Memublikasikan',
   Published: 'Terpublikasi',
+  'Retry Scheduled': 'Retry Terjadwal',
   Failed: 'Gagal',
   Partial: 'Sebagian Terbit',
   Cancelled: 'Dibatalkan',
@@ -106,7 +110,14 @@ export function StatusIndicator({ status }: { status: string }) {
       </span>
     );
   }
-  if (status === 'Uploading' || status === 'Processing' || status === 'Refreshing Token') {
+  if (
+    status === 'Creating Container' ||
+    status === 'Uploading' ||
+    status === 'Processing' ||
+    status === 'Ready to Publish' ||
+    status === 'Publishing' ||
+    status === 'Refreshing Token'
+  ) {
     return (
       <span className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-700 dark:text-amber-400 whitespace-nowrap">
         <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin" />
@@ -114,7 +125,13 @@ export function StatusIndicator({ status }: { status: string }) {
       </span>
     );
   }
-  if (status === 'Scheduled' || status === 'Queued' || status === 'Authorization Required' || status === 'Configured') {
+  if (
+    status === 'Scheduled' ||
+    status === 'Queued' ||
+    status === 'Retry Scheduled' ||
+    status === 'Authorization Required' ||
+    status === 'Configured'
+  ) {
     return (
       <span className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-700 dark:text-yellow-400 whitespace-nowrap">
         <Clock className="w-3.5 h-3.5 shrink-0" />

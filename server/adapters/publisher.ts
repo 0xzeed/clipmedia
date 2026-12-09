@@ -1,6 +1,6 @@
-import { db, getTrustedProductionUrl, newId, nowIso } from '../db.ts';
+import { db, newId, nowIso } from '../db.ts';
 import type { PlatformType } from '../db.ts';
-import { getReadableMediaStream, getTemporaryDownloadUrl } from '../storage.ts';
+import { getReadableMediaStream } from '../storage.ts';
 import {
   classifyPlatformApiError,
   executeWithPlatformAuth,
@@ -16,6 +16,9 @@ import {
   TIKTOK_INBOX_UPLOAD_INIT_URL,
   TIKTOK_PUBLISH_STATUS_URL,
 } from '../tiktokOAuth.ts';
+import { executeInstagramAsyncStep } from '../instagramPublisher.ts';
+import type { InstagramStepPending } from '../instagramPublisher.ts';
+import { updatePublishJobAuthoritative } from '../sync.ts';
 
 export interface PublishJobRow {
   id: string;
@@ -26,34 +29,63 @@ export interface PublishJobRow {
   social_account_id: string;
   platform: PlatformType;
   status: string;
+  processing_stage?: string | null;
   progress_pct: number;
   idempotency_key: string;
   retry_count: number;
   max_retries: number;
   scheduled_for: string;
   next_retry_at: string | null;
+  external_container_id?: string | null;
+  external_container_status?: string | null;
+  processing_started_at?: string | null;
+  last_checked_at?: string | null;
+  next_check_at?: string | null;
+  processing_attempts?: number | null;
+  publish_submitted_at?: string | null;
+  locked_at?: string | null;
+  locked_by?: string | null;
+  worker_lock_expires_at?: string | null;
+  provider_metadata_json?: string | null;
+  telegram_notified_events_json?: string | null;
 }
 
-export interface AdapterPublishResult {
+export interface AdapterPublishPublishedResult {
+  outcome?: 'published';
   platformPostId: string;
   publishedUrl: string;
+  reconciled?: boolean;
+  providerMetadataPatch?: Record<string, unknown>;
 }
+
+export type AdapterPublishResult = AdapterPublishPublishedResult | InstagramStepPending;
 
 export class PublishAdapterError extends Error {
   public readonly code: string;
   public readonly transient: boolean;
   public readonly actionRequired: boolean;
   public readonly httpStatus?: number;
+  public readonly clearContainer?: boolean;
+  public readonly providerMetadataPatch?: Record<string, unknown>;
 
   constructor(
     message: string,
-    opts: { code: string; transient?: boolean; actionRequired?: boolean; httpStatus?: number }
+    opts: {
+      code: string;
+      transient?: boolean;
+      actionRequired?: boolean;
+      httpStatus?: number;
+      clearContainer?: boolean;
+      providerMetadataPatch?: Record<string, unknown>;
+    }
   ) {
     super(sanitizeProviderError(message, 'Kesalahan saat memublikasikan konten ke platform.'));
     this.code = opts.code;
     this.transient = Boolean(opts.transient);
     this.actionRequired = Boolean(opts.actionRequired);
     this.httpStatus = opts.httpStatus;
+    this.clearContainer = opts.clearContainer;
+    this.providerMetadataPatch = opts.providerMetadataPatch;
   }
 }
 
@@ -159,8 +191,12 @@ export async function publishToOfficialPlatform(job: PublishJobRow): Promise<Ada
     id: string;
     storage_provider: string;
     object_key: string;
+    original_filename?: string | null;
     mime_type: string;
     file_size_bytes: number;
+    duration_seconds?: number | null;
+    width?: number | null;
+    height?: number | null;
     deleted_at: string | null;
   } | undefined;
 
@@ -680,146 +716,43 @@ export async function publishToOfficialPlatform(job: PublishJobRow): Promise<Ada
     }
 
     // =========================================================================
-    // 4. INSTAGRAM REELS (Meta Graph API v21.0 — Content Publishing API)
+    // 4. INSTAGRAM REELS (Meta Graph API v21.0 — Persistent Async Container)
     // =========================================================================
-    if (media.storage_provider !== 'r2') {
-      throw new PublishAdapterError(
-        'Instagram Content Publishing API memerlukan URL video HTTPS publik dari Cloudflare R2.',
-        {
-          code: 'R2_REQUIRED_FOR_INSTAGRAM',
-          actionRequired: true,
-        }
-      );
-    }
-
-    const videoUrl = await getTemporaryDownloadUrl({
-      storageProvider: media.storage_provider,
-      objectKey: media.object_key,
-      baseUrl: getTrustedProductionUrl(job.workspace_id) || '',
-      mediaAssetId: media.id,
-    });
-
-    // Pre-commit container creation wrapped in executeWithPlatformAuth
-    const containerResult = await executeWithPlatformAuth<{ igUserId: string; containerId: string }>({
-      socialAccountId: job.social_account_id,
-      platform: 'instagram',
-      stage: 'publish',
-      allowRetryAfterRefresh: true,
-      execute: async (ctx) => {
-        const igUserId = String(ctx.metadata.igUserId || ctx.account.platform_account_id || '');
-        if (!igUserId) {
-          throw new PublishAdapterError('ID akun Instagram Business/Creator tidak ditemukan.', {
-            code: 'MISSING_IG_USER_ID',
-            actionRequired: true,
-          });
-        }
-
-        const containerResp = await fetch(
-          `https://graph.facebook.com/v21.0/${encodeURIComponent(igUserId)}/media`,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              media_type: 'REELS',
-              video_url: videoUrl,
-              caption: [title, fullDescription].filter(Boolean).join('\n\n').slice(0, 2200),
-              access_token: ctx.accessToken,
-            }),
-            signal: AbortSignal.timeout(20_000),
-          }
-        );
-        const rawBody = await containerResp.text();
-        let containerJson: { id?: string; error?: Record<string, unknown> } = {};
-        try {
-          containerJson = JSON.parse(rawBody);
-        } catch {
-          // non-json
-        }
-        if (!containerResp.ok || !containerJson.id) {
-          return {
-            ok: false,
-            httpStatus: containerResp.status,
-            rawBody,
-            parsedBody: containerJson as unknown as Record<string, unknown>,
-          };
-        }
-        return {
-          ok: true,
-          data: { igUserId, containerId: containerJson.id },
-        };
+    const igCaption = [title, fullDescription].filter(Boolean).join('\n\n').slice(0, 2200);
+    const igStep = await executeInstagramAsyncStep({
+      job,
+      caption: igCaption,
+      media,
+      onLog: (level, message, context) => {
+        appendJobLog(job.workspace_id, job.id, level, message, context || {});
+      },
+      onPersistRemote: async (patch) => {
+        await updatePublishJobAuthoritative(job.id, patch);
       },
     });
 
-    if (containerResult.tokenCtx.refreshed) {
-      appendJobLog(job.workspace_id, job.id, 'info', 'Token Instagram/Meta diperbarui otomatis sebelum unggah.');
+    if (igStep.outcome === 'pending_processing') {
+      return igStep;
     }
 
-    db.prepare(`UPDATE publish_jobs SET progress_pct = 65, status = 'Processing', updated_at = ? WHERE id = ?`).run(
-      nowIso(),
-      job.id
-    );
-
-    // Poll container status up to 5 times
-    let ready = false;
-    for (let i = 0; i < 5; i++) {
-      const checkResp = await fetch(
-        `https://graph.facebook.com/v21.0/${encodeURIComponent(containerResult.data.containerId)}?fields=status_code&access_token=${encodeURIComponent(containerResult.tokenCtx.accessToken)}`,
-        { signal: AbortSignal.timeout(15_000) }
-      );
-      const checkJson = (await checkResp.json()) as { status_code?: string };
-      if (checkJson.status_code === 'FINISHED') {
-        ready = true;
-        break;
-      }
-      if (checkJson.status_code === 'ERROR') {
-        throw new PublishAdapterError('Instagram gagal memproses media video.', {
-          code: 'IG_PROCESSING_ERROR',
-        });
-      }
-      await new Promise((r) => setTimeout(r, 2000));
-    }
-    if (!ready) {
-      throw new PublishAdapterError('Container Instagram masih diproses. Antrean akan memeriksa ulang.', {
-        code: 'IG_PROCESSING_TIMEOUT',
-        transient: true,
-      });
+    if (igStep.outcome === 'published') {
+      return {
+        outcome: 'published',
+        platformPostId: igStep.platformPostId,
+        publishedUrl: igStep.publishedUrl,
+        reconciled: igStep.reconciled,
+        providerMetadataPatch: igStep.providerMetadataPatch,
+      };
     }
 
-    // Final publish commitment (never retried automatically to prevent duplicate Reels)
-    const pubResp = await fetch(
-      `https://graph.facebook.com/v21.0/${encodeURIComponent(containerResult.data.igUserId)}/media_publish`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          creation_id: containerResult.data.containerId,
-          access_token: containerResult.tokenCtx.accessToken,
-        }),
-        signal: AbortSignal.timeout(20_000),
-      }
-    );
-    const pubRaw = await pubResp.text();
-    let pubJson: { id?: string; error?: { message?: string } } = {};
-    try {
-      pubJson = JSON.parse(pubRaw);
-    } catch {
-      // non-json
-    }
-    if (!pubResp.ok || !pubJson.id) {
-      await handlePostCommitProviderFailure({
-        tokenCtx: containerResult.tokenCtx,
-        httpStatus: pubResp.status,
-        rawBody: pubRaw,
-        parsedBody: pubJson as unknown as Record<string, unknown>,
-        fallbackCode: 'IG_PUBLISH_ERROR',
-        fallbackMessage: pubJson.error?.message || 'Publikasi Instagram Reels gagal.',
-      });
-    }
-
-    return {
-      platformPostId: pubJson.id!,
-      publishedUrl: `https://www.instagram.com/reel/${pubJson.id}/`,
-    };
+    throw new PublishAdapterError(igStep.errorMessage, {
+      code: igStep.errorCode,
+      transient: igStep.transient,
+      actionRequired: igStep.actionRequired,
+      httpStatus: igStep.httpStatus,
+      clearContainer: igStep.clearContainer,
+      providerMetadataPatch: igStep.providerMetadataPatch,
+    });
   } catch (err) {
     throw toPublishAdapterError(err, `Gagal memublikasikan video ke ${job.platform}.`);
   }

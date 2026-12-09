@@ -41,6 +41,19 @@ export function nowIso(): string {
   return new Date().toISOString();
 }
 
+/**
+ * Normalizes any ISO-8601 / PostgreSQL timestamptz string (e.g. +00:00 or +07:00)
+ * into canonical UTC ISO-8601 (YYYY-MM-DDTHH:mm:ss.sssZ) so SQLite comparisons are
+ * always strictly chronological and immune to timezone string-ordering drift.
+ */
+export function normalizeUtcIso(val: unknown): string | null {
+  if (val === null || val === undefined || val === '') return null;
+  if (typeof val !== 'string') return null;
+  const ms = new Date(val).getTime();
+  if (!Number.isFinite(ms)) return val;
+  return new Date(ms).toISOString();
+}
+
 export function newId(): string {
   return crypto.randomUUID();
 }
@@ -228,14 +241,23 @@ export function initDatabase(): void {
       social_account_id TEXT NOT NULL,
       platform TEXT NOT NULL,
       status TEXT NOT NULL DEFAULT 'Queued',
+      processing_stage TEXT NOT NULL DEFAULT 'Queued',
       progress_pct INTEGER NOT NULL DEFAULT 0,
       idempotency_key TEXT NOT NULL UNIQUE,
       retry_count INTEGER NOT NULL DEFAULT 0,
       max_retries INTEGER NOT NULL DEFAULT 3,
       scheduled_for TEXT NOT NULL,
       next_retry_at TEXT,
+      external_container_id TEXT,
+      external_container_status TEXT,
+      processing_started_at TEXT,
+      last_checked_at TEXT,
+      next_check_at TEXT,
+      processing_attempts INTEGER NOT NULL DEFAULT 0,
+      publish_submitted_at TEXT,
       locked_at TEXT,
       locked_by TEXT,
+      worker_lock_expires_at TEXT,
       started_at TEXT,
       completed_at TEXT,
       duration_ms INTEGER,
@@ -243,6 +265,8 @@ export function initDatabase(): void {
       published_url TEXT,
       error_code TEXT,
       error_message TEXT,
+      provider_metadata_json TEXT NOT NULL DEFAULT '{}',
+      telegram_notified_events_json TEXT NOT NULL DEFAULT '[]',
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
       FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE,
@@ -253,6 +277,28 @@ export function initDatabase(): void {
     );
 
     CREATE INDEX IF NOT EXISTS idx_jobs_queue ON publish_jobs (workspace_id, status, scheduled_for, next_retry_at);
+
+    CREATE TABLE IF NOT EXISTS queue_worker_runs (
+      id TEXT PRIMARY KEY,
+      worker_id TEXT NOT NULL,
+      trigger_source TEXT NOT NULL DEFAULT 'cron',
+      started_at TEXT NOT NULL,
+      finished_at TEXT,
+      duration_ms INTEGER,
+      status TEXT NOT NULL DEFAULT 'running',
+      claimed_count INTEGER NOT NULL DEFAULT 0,
+      published_count INTEGER NOT NULL DEFAULT 0,
+      processing_count INTEGER NOT NULL DEFAULT 0,
+      retried_count INTEGER NOT NULL DEFAULT 0,
+      failed_count INTEGER NOT NULL DEFAULT 0,
+      recovered_count INTEGER NOT NULL DEFAULT 0,
+      cleaned_media_count INTEGER NOT NULL DEFAULT 0,
+      error_message TEXT,
+      metadata_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_queue_worker_runs_started ON queue_worker_runs (started_at DESC);
 
     CREATE TABLE IF NOT EXISTS publish_attempts (
       id TEXT PRIMARY KEY,
@@ -442,6 +488,31 @@ export function initDatabase(): void {
   if (!activityLogCols.some((col) => col.name === 'api_key_prefix')) {
     db.exec(`ALTER TABLE api_activity_logs ADD COLUMN api_key_prefix TEXT;`);
   }
+
+  const jobCols = db.prepare(`PRAGMA table_info(publish_jobs)`).all() as Array<{ name: string }>;
+  const ensureJobCol = (name: string, def: string) => {
+    if (!jobCols.some((col) => col.name === name)) {
+      db.exec(`ALTER TABLE publish_jobs ADD COLUMN ${name} ${def};`);
+    }
+  };
+  ensureJobCol('processing_stage', `TEXT NOT NULL DEFAULT 'Queued'`);
+  ensureJobCol('external_container_id', 'TEXT');
+  ensureJobCol('external_container_status', 'TEXT');
+  ensureJobCol('processing_started_at', 'TEXT');
+  ensureJobCol('last_checked_at', 'TEXT');
+  ensureJobCol('next_check_at', 'TEXT');
+  ensureJobCol('processing_attempts', 'INTEGER NOT NULL DEFAULT 0');
+  ensureJobCol('publish_submitted_at', 'TEXT');
+  ensureJobCol('worker_lock_expires_at', 'TEXT');
+  ensureJobCol('provider_metadata_json', `TEXT NOT NULL DEFAULT '{}'`);
+  ensureJobCol('telegram_notified_events_json', `TEXT NOT NULL DEFAULT '[]'`);
+
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_jobs_ig_processing
+      ON publish_jobs (platform, status, next_check_at);
+    CREATE INDEX IF NOT EXISTS idx_jobs_worker_lock
+      ON publish_jobs (locked_at, worker_lock_expires_at);
+  `);
 }
 
 export function getTrustedProductionUrl(workspaceId?: string): string | null {

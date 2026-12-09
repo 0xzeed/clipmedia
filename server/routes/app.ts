@@ -4,7 +4,7 @@ import path from 'node:path';
 import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
 import { z } from 'zod';
-import { db, ensureDefaultIntegrationRows, getTrustedProductionUrl, IS_SERVERLESS, newId, nowIso, PLATFORMS } from '../db.ts';
+import { db, ensureDefaultIntegrationRows, getTrustedProductionUrl, IS_SERVERLESS, newId, normalizeUtcIso, nowIso, PLATFORMS } from '../db.ts';
 import type { PlatformType } from '../db.ts';
 import {
   buildAuthCookieHeader,
@@ -64,7 +64,13 @@ import {
   testIntegrationConnection,
 } from '../oauth.ts';
 import { MetaOAuthError } from '../metaOAuth.ts';
-import { cleanupExpiredMedia, deleteMediaAssetSafely, processPendingQueue } from '../queue.ts';
+import {
+  cleanupExpiredMedia,
+  DEFAULT_WORKER_BATCH_SIZE,
+  deleteMediaAssetSafely,
+  getQueueDiagnostics,
+  processPendingQueue,
+} from '../queue.ts';
 import {
   createWebhookEndpoint,
   deleteWebhookEndpoint,
@@ -80,9 +86,12 @@ import {
   deleteRemoteRecordStrict,
   flushPendingSync,
   hydrateFromSupabase,
+  persistNewPostAndJobsAuthoritative,
+  refreshPublishJobsFromSupabase,
   SupabasePersistenceError,
   syncAfterWriteStrict,
   syncProfilesAndWorkspacesFromSupabase,
+  syncPublishJobRowAuthoritative,
   syncWorkspaceToSupabase,
 } from '../sync.ts';
 import {
@@ -933,7 +942,7 @@ export function createAppRouter(): express.Router {
   });
 
   // =========================================================================
-  // CRON WORKER ENDPOINT (SUPPORTS GET FOR VERCEL CRON & POST FOR MANUAL/PG_CRON)
+  // CRON WORKER ENDPOINT (SUPPORTS GET FOR VERCEL CRON & POST FOR PG_CRON/EXTERNAL)
   // Runs completely independently of browser sessions
   // =========================================================================
   router.all('/cron/process-queue', async (req, res) => {
@@ -945,8 +954,15 @@ export function createAppRouter(): express.Router {
     const cronSecret = process.env.CRON_SECRET?.trim();
     const authHeader = req.headers.authorization || '';
     const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const headerSecret =
+      typeof req.headers['x-cron-secret'] === 'string' ? req.headers['x-cron-secret'].trim() : '';
 
-    const isCronValid = Boolean(cronSecret && bearer && timingSafeStringMatch(bearer, cronSecret));
+    const isCronValid = Boolean(
+      cronSecret &&
+        ((bearer && timingSafeStringMatch(bearer, cronSecret)) ||
+          (headerSecret && timingSafeStringMatch(headerSecret, cronSecret)))
+    );
+
     let isSuperAdminSession = false;
     if (!isCronValid) {
       const resolved = await resolveSessionFromRequest(req, res);
@@ -962,15 +978,34 @@ export function createAppRouter(): express.Router {
       return;
     }
 
+    const rawBatch =
+      req.query.batchSize ??
+      (req.body && typeof req.body === 'object' ? (req.body as { batchSize?: unknown }).batchSize : undefined);
+    const parsedBatch = Number(rawBatch);
+    const batchSize =
+      Number.isFinite(parsedBatch) && parsedBatch >= 1
+        ? Math.min(20, Math.floor(parsedBatch))
+        : DEFAULT_WORKER_BATCH_SIZE;
+
+    const rawSource =
+      typeof req.headers['x-trigger-source'] === 'string'
+        ? req.headers['x-trigger-source'].replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40)
+        : '';
+    const triggerSource =
+      rawSource ||
+      (isCronValid
+        ? req.headers['user-agent']?.toLowerCase().includes('vercel-cron')
+          ? 'vercel-cron'
+          : 'external-cron'
+        : 'super-admin-cron');
+
     // Always pull latest scheduled jobs, OAuth tokens, and Telegram configs on serverless workers
     if (IS_SERVERLESS) {
       await hydrateFromSupabase().catch(() => undefined);
     }
 
-    const summary = await processPendingQueue('cron-worker', IS_SERVERLESS ? 5 : 10);
-    if (IS_SERVERLESS) {
-      await flushPendingSync().catch(() => undefined);
-    }
+    const workerId = `cron-worker-${newId().slice(0, 8)}`;
+    const summary = await processPendingQueue(workerId, batchSize, triggerSource);
     res.json({ ok: true, summary });
   });
 
@@ -1632,9 +1667,9 @@ export function createAppRouter(): express.Router {
         db.prepare(
           `INSERT INTO publish_jobs (
             id, workspace_id, post_id, post_target_id, media_asset_id, social_account_id,
-            platform, status, progress_pct, idempotency_key, retry_count, max_retries,
+            platform, status, processing_stage, progress_pct, idempotency_key, retry_count, max_retries,
             scheduled_for, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?, ?)`
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?, ?)`
         ).run(
           jobId,
           wsId,
@@ -1643,6 +1678,7 @@ export function createAppRouter(): express.Router {
           asset.id,
           acc.id,
           acc.platform,
+          jobStatus,
           jobStatus,
           `job-${postId}-${acc.id}`,
           maxRetries,
@@ -1653,42 +1689,58 @@ export function createAppRouter(): express.Router {
       }
 
       db.prepare(`UPDATE media_assets SET status = 'in_use', updated_at = ? WHERE id = ?`).run(ts, asset.id);
+
+      try {
+        await persistNewPostAndJobsAuthoritative({
+          workspaceId: wsId,
+          postId,
+          mediaAssetId: asset.id,
+        });
+      } catch (err) {
+        try {
+          db.prepare(`DELETE FROM posts WHERE id = ?`).run(postId);
+        } catch {
+          // Best-effort local rollback
+        }
+        sendRouteError(res, err, 'Gagal menyimpan postingan dan antrean ke Supabase.');
+        return;
+      }
+
       createdPosts.push({ postId, jobCount: accounts.length });
 
       if (scheduleMode === 'scheduled' || scheduleMode === 'bulk') {
-        await dispatchWebhookEvent(wsId, 'scheduled.created', {
-          post_id: postId,
-          title: item.title,
-          scheduled_for: itemScheduledAt,
-        });
-        await notifyTelegramPublishingScheduled(wsId, {
-          postId,
-          title: item.title,
-          scheduledFor: itemScheduledAt,
-          sourceType: 'manual',
-          targets: accounts.map((acc) => ({
-            platform: acc.platform,
-            accountName: acc.display_name,
+        await Promise.allSettled([
+          dispatchWebhookEvent(wsId, 'scheduled.created', {
+            post_id: postId,
+            title: item.title,
+            scheduled_for: itemScheduledAt,
+          }),
+          notifyTelegramPublishingScheduled(wsId, {
+            postId,
+            title: item.title,
             scheduledFor: itemScheduledAt,
-          })),
-        }).catch(() => {});
+            sourceType: 'manual',
+            targets: accounts.map((acc) => ({
+              platform: acc.platform,
+              accountName: acc.display_name,
+              scheduledFor: itemScheduledAt,
+            })),
+          }),
+        ]);
       }
     }
 
-    if (scheduleMode === 'now') {
-      if (IS_SERVERLESS) {
-        await processPendingQueue('ui-publish-now', 3).catch(() => undefined);
-      } else {
-        void processPendingQueue('ui-publish-now', 5);
-      }
+    // Non-blocking: on persistent servers kick off worker in background;
+    // on Vercel serverless never block HTTP response waiting for platform uploads.
+    if (scheduleMode === 'now' && !IS_SERVERLESS) {
+      void processPendingQueue('ui-publish-now', 5, 'ui-publish');
     }
 
-    try {
-      await syncAfterWriteStrict(wsId);
-      res.status(201).json({ ok: true, createdPosts });
-    } catch (err) {
-      sendRouteError(res, err, 'Gagal menyimpan postingan ke Supabase.');
-    }
+    res.status(scheduleMode === 'draft' ? 201 : 202).json({
+      ok: true,
+      accepted: scheduleMode !== 'draft',
+      createdPosts,
+    });
   });
 
   // =========================================================================
@@ -1696,6 +1748,9 @@ export function createAppRouter(): express.Router {
   // =========================================================================
   router.get('/content', async (req: AuthedRequest, res) => {
     const wsId = req.session!.workspaceId;
+    if (IS_SERVERLESS) {
+      await refreshPublishJobsFromSupabase(wsId).catch(() => undefined);
+    }
     const baseUrl = getPreviewOrigin(req);
 
     const posts = db
@@ -1786,7 +1841,11 @@ export function createAppRouter(): express.Router {
 
       const statuses = targets.map((t) => t.job_status || 'Draft');
       let overallStatus = 'Draft';
-      if (statuses.some((s) => s === 'Uploading' || s === 'Processing')) {
+      if (
+        statuses.some((s) =>
+          ['Creating Container', 'Uploading', 'Processing', 'Ready to Publish', 'Publishing'].includes(s)
+        )
+      ) {
         overallStatus = 'Processing';
       } else if (statuses.length > 0 && statuses.every((s) => s === 'Published')) {
         overallStatus = 'Published';
@@ -1794,7 +1853,7 @@ export function createAppRouter(): express.Router {
         overallStatus = 'Partial';
       } else if (statuses.some((s) => s === 'Failed' || s === 'Action Required')) {
         overallStatus = 'Failed';
-      } else if (statuses.some((s) => s === 'Queued')) {
+      } else if (statuses.some((s) => s === 'Queued' || s === 'Retry Scheduled')) {
         overallStatus = 'Queued';
       } else if (statuses.some((s) => s === 'Scheduled')) {
         overallStatus = 'Scheduled';
@@ -1887,7 +1946,7 @@ export function createAppRouter(): express.Router {
       db
         .prepare(
           `SELECT COUNT(*) AS cnt FROM publish_jobs
-           WHERE post_id = ? AND workspace_id = ? AND status IN ('Uploading', 'Processing')`
+           WHERE post_id = ? AND workspace_id = ? AND status IN ('Creating Container', 'Uploading', 'Processing', 'Ready to Publish', 'Publishing')`
         )
         .get(post.id, wsId) as { cnt: number }
     ).cnt;
@@ -1987,8 +2046,19 @@ export function createAppRouter(): express.Router {
     const upd = db
       .prepare(
         `UPDATE publish_jobs
-         SET status = 'Queued', scheduled_for = ?, next_retry_at = NULL, error_code = NULL, error_message = NULL, updated_at = ?
-         WHERE post_id = ? AND workspace_id = ? AND status IN ('Draft', 'Scheduled', 'Failed', 'Action Required')`
+         SET status = 'Queued',
+             processing_stage = 'Queued',
+             scheduled_for = ?,
+             next_retry_at = NULL,
+             next_check_at = NULL,
+             locked_at = NULL,
+             locked_by = NULL,
+             worker_lock_expires_at = NULL,
+             completed_at = NULL,
+             error_code = NULL,
+             error_message = NULL,
+             updated_at = ?
+         WHERE post_id = ? AND workspace_id = ? AND status IN ('Draft', 'Scheduled', 'Retry Scheduled', 'Failed', 'Action Required')`
       )
       .run(ts, ts, post.id, wsId);
 
@@ -1998,14 +2068,12 @@ export function createAppRouter(): express.Router {
     }
 
     db.prepare(`UPDATE posts SET schedule_mode = 'now', scheduled_at = NULL, updated_at = ? WHERE id = ?`).run(ts, post.id);
-    if (IS_SERVERLESS) {
-      await processPendingQueue('ui-content-publish-now', 3).catch(() => undefined);
-    } else {
-      void processPendingQueue('ui-content-publish-now', 5);
-    }
     try {
       await syncAfterWriteStrict(wsId);
-      res.json({ ok: true, queuedJobs: upd.changes });
+      if (!IS_SERVERLESS) {
+        void processPendingQueue('ui-content-publish-now', 5, 'ui-publish');
+      }
+      res.status(202).json({ ok: true, accepted: true, queuedJobs: upd.changes });
     } catch (err) {
       sendRouteError(res, err, 'Gagal menyinkronkan antrean publikasi ke Supabase.');
     }
@@ -2046,7 +2114,7 @@ export function createAppRouter(): express.Router {
       db
         .prepare(
           `SELECT COUNT(*) AS cnt FROM publish_jobs
-           WHERE post_id = ? AND workspace_id = ? AND status IN ('Uploading', 'Processing')`
+           WHERE post_id = ? AND workspace_id = ? AND status IN ('Creating Container', 'Uploading', 'Processing', 'Ready to Publish', 'Publishing')`
         )
         .get(post.id, wsId) as { cnt: number }
     ).cnt;
@@ -2060,8 +2128,10 @@ export function createAppRouter(): express.Router {
     const upd = db
       .prepare(
         `UPDATE publish_jobs
-         SET status = 'Scheduled', scheduled_for = ?, next_retry_at = NULL, error_code = NULL, error_message = NULL, updated_at = ?
-         WHERE post_id = ? AND workspace_id = ? AND status IN ('Draft', 'Queued', 'Scheduled', 'Failed', 'Action Required')`
+         SET status = 'Scheduled', processing_stage = 'Scheduled', scheduled_for = ?, next_retry_at = NULL, next_check_at = NULL,
+             locked_at = NULL, locked_by = NULL, worker_lock_expires_at = NULL,
+             error_code = NULL, error_message = NULL, updated_at = ?
+         WHERE post_id = ? AND workspace_id = ? AND status IN ('Draft', 'Queued', 'Scheduled', 'Retry Scheduled', 'Failed', 'Action Required')`
       )
       .run(iso, ts, post.id, wsId);
 
@@ -2118,7 +2188,7 @@ export function createAppRouter(): express.Router {
       db
         .prepare(
           `SELECT COUNT(*) AS cnt FROM publish_jobs
-           WHERE post_id = ? AND workspace_id = ? AND status IN ('Uploading', 'Processing')`
+           WHERE post_id = ? AND workspace_id = ? AND status IN ('Creating Container', 'Uploading', 'Processing', 'Ready to Publish', 'Publishing')`
         )
         .get(post.id, wsId) as { cnt: number }
     ).cnt;
@@ -2151,10 +2221,13 @@ export function createAppRouter(): express.Router {
   });
 
   // =========================================================================
-  // QUEUE & HISTORY
+  // QUEUE, DIAGNOSTICS & HISTORY
   // =========================================================================
-  router.get('/queue', (req: AuthedRequest, res) => {
+  router.get('/queue', async (req: AuthedRequest, res) => {
     const wsId = req.session!.workspaceId;
+    if (IS_SERVERLESS) {
+      await refreshPublishJobsFromSupabase(wsId).catch(() => undefined);
+    }
     const jobs = db
       .prepare(
         `SELECT j.*, p.title, p.universal_caption, p.hashtags, p.source_type,
@@ -2169,33 +2242,66 @@ export function createAppRouter(): express.Router {
          LIMIT 300`
       )
       .all(wsId);
-    res.json({ jobs });
+    const diagnostics = await getQueueDiagnostics(wsId).catch(() => null);
+    res.json({ jobs, diagnostics });
+  });
+
+  router.get('/queue/diagnostics', async (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    const diagnostics = await getQueueDiagnostics(wsId);
+    res.json({ ok: true, diagnostics });
   });
 
   router.post('/queue/:id/retry', async (req: AuthedRequest, res) => {
     const wsId = req.session!.workspaceId;
-    const ts = nowIso();
-    const result = db
-      .prepare(
-        `UPDATE publish_jobs
-         SET status = 'Queued', retry_count = 0, scheduled_for = CASE WHEN scheduled_for > ? THEN ? ELSE scheduled_for END,
-             next_retry_at = ?, error_code = NULL, error_message = NULL, updated_at = ?
-         WHERE id = ? AND workspace_id = ? AND status IN ('Failed', 'Action Required', 'Draft')`
-      )
-      .run(ts, ts, ts, ts, req.params.id, wsId);
+    if (IS_SERVERLESS) {
+      await refreshPublishJobsFromSupabase(wsId).catch(() => undefined);
+    }
+    const existing = db
+      .prepare(`SELECT id, status, publish_submitted_at FROM publish_jobs WHERE id = ? AND workspace_id = ?`)
+      .get(req.params.id, wsId) as { id: string; status: string; publish_submitted_at: string | null } | undefined;
 
-    if (result.changes === 0) {
-      res.status(404).json({ error: 'Job tidak ditemukan atau statusnya tidak dapat diulang.' });
+    if (!existing) {
+      res.status(404).json({ error: 'Job tidak ditemukan.' });
       return;
     }
-    if (IS_SERVERLESS) {
-      await processPendingQueue('ui-retry', 3).catch(() => undefined);
-    } else {
-      void processPendingQueue('ui-retry', 5);
+    if (!['Failed', 'Action Required', 'Retry Scheduled', 'Draft'].includes(existing.status)) {
+      res.status(409).json({
+        error: `Job berstatus ${existing.status} tidak dapat diulang saat ini.`,
+      });
+      return;
     }
+
+    const ts = nowIso();
+    const keepContainer = existing.publish_submitted_at ? 1 : 0;
+    db.prepare(
+      `UPDATE publish_jobs
+       SET status = 'Queued',
+           processing_stage = 'Queued',
+           retry_count = 0,
+           scheduled_for = CASE WHEN scheduled_for > ? THEN ? ELSE scheduled_for END,
+           next_retry_at = ?,
+           next_check_at = NULL,
+           external_container_id = CASE WHEN ? = 1 THEN external_container_id ELSE NULL END,
+           external_container_status = CASE WHEN ? = 1 THEN external_container_status ELSE NULL END,
+           processing_started_at = CASE WHEN ? = 1 THEN processing_started_at ELSE NULL END,
+           processing_attempts = CASE WHEN ? = 1 THEN processing_attempts ELSE 0 END,
+           locked_at = NULL,
+           locked_by = NULL,
+           worker_lock_expires_at = NULL,
+           completed_at = NULL,
+           error_code = NULL,
+           error_message = NULL,
+           updated_at = ?
+       WHERE id = ? AND workspace_id = ?`
+    ).run(ts, ts, ts, keepContainer, keepContainer, keepContainer, keepContainer, ts, existing.id, wsId);
+
     try {
-      await syncAfterWriteStrict(wsId);
-      res.json({ ok: true });
+      await syncPublishJobRowAuthoritative(existing.id);
+      if (!IS_SERVERLESS) {
+        void processPendingQueue('ui-retry', 5, 'ui-retry');
+      }
+      res.status(202).json({ ok: true, accepted: true, status: 'Queued' });
     } catch (err) {
       sendRouteError(res, err, 'Gagal menyinkronkan status antrean ke Supabase.');
     }
@@ -2207,8 +2313,15 @@ export function createAppRouter(): express.Router {
     const result = db
       .prepare(
         `UPDATE publish_jobs
-         SET status = 'Cancelled', updated_at = ?
-         WHERE id = ? AND workspace_id = ? AND status IN ('Draft', 'Queued', 'Scheduled')`
+         SET status = 'Cancelled',
+             processing_stage = 'Cancelled',
+             next_retry_at = NULL,
+             next_check_at = NULL,
+             locked_at = NULL,
+             locked_by = NULL,
+             worker_lock_expires_at = NULL,
+             updated_at = ?
+         WHERE id = ? AND workspace_id = ? AND status IN ('Draft', 'Queued', 'Scheduled', 'Retry Scheduled')`
       )
       .run(ts, req.params.id, wsId);
 
@@ -2217,7 +2330,7 @@ export function createAppRouter(): express.Router {
       return;
     }
     try {
-      await syncAfterWriteStrict(wsId);
+      await syncPublishJobRowAuthoritative(req.params.id);
       res.json({ ok: true });
     } catch (err) {
       sendRouteError(res, err, 'Gagal menyinkronkan pembatalan antrean ke Supabase.');
@@ -2225,9 +2338,10 @@ export function createAppRouter(): express.Router {
   });
 
   router.post('/queue/:id/reschedule', async (req: AuthedRequest, res) => {
-    const schema = z.object({ scheduledFor: z.string().datetime() });
+    const schema = z.object({ scheduledFor: z.string().min(1) });
     const parsed = schema.safeParse(req.body);
-    if (!parsed.success) {
+    const normalized = parsed.success ? normalizeUtcIso(parsed.data.scheduledFor) : null;
+    if (!parsed.success || !normalized) {
       res.status(400).json({ error: 'Format tanggal jadwal tidak valid.' });
       return;
     }
@@ -2236,18 +2350,26 @@ export function createAppRouter(): express.Router {
     const result = db
       .prepare(
         `UPDATE publish_jobs
-         SET status = 'Scheduled', scheduled_for = ?, next_retry_at = NULL, updated_at = ?
-         WHERE id = ? AND workspace_id = ? AND status IN ('Draft', 'Queued', 'Scheduled', 'Failed')`
+         SET status = 'Scheduled',
+             processing_stage = 'Scheduled',
+             scheduled_for = ?,
+             next_retry_at = NULL,
+             next_check_at = NULL,
+             locked_at = NULL,
+             locked_by = NULL,
+             worker_lock_expires_at = NULL,
+             updated_at = ?
+         WHERE id = ? AND workspace_id = ? AND status IN ('Draft', 'Queued', 'Scheduled', 'Retry Scheduled', 'Failed')`
       )
-      .run(parsed.data.scheduledFor, ts, req.params.id, wsId);
+      .run(normalized, ts, req.params.id, wsId);
 
     if (result.changes === 0) {
       res.status(404).json({ error: 'Job tidak ditemukan atau tidak dapat dijadwalkan ulang.' });
       return;
     }
     try {
-      await syncAfterWriteStrict(wsId);
-      res.json({ ok: true });
+      await syncPublishJobRowAuthoritative(req.params.id);
+      res.json({ ok: true, scheduledFor: normalized });
     } catch (err) {
       sendRouteError(res, err, 'Gagal menyinkronkan penjadwalan antrean ke Supabase.');
     }
@@ -2271,19 +2393,32 @@ export function createAppRouter(): express.Router {
       const r = db
         .prepare(
           `UPDATE publish_jobs
-           SET status = 'Queued', retry_count = 0, scheduled_for = CASE WHEN scheduled_for > ? THEN ? ELSE scheduled_for END,
-               next_retry_at = ?, error_code = NULL, error_message = NULL, updated_at = ?
-           WHERE workspace_id = ? AND id IN (${placeholders}) AND status IN ('Failed', 'Action Required', 'Draft')`
+           SET status = 'Queued',
+               processing_stage = 'Queued',
+               retry_count = 0,
+               scheduled_for = CASE WHEN scheduled_for > ? THEN ? ELSE scheduled_for END,
+               next_retry_at = ?,
+               next_check_at = NULL,
+               external_container_id = CASE WHEN publish_submitted_at IS NOT NULL THEN external_container_id ELSE NULL END,
+               external_container_status = CASE WHEN publish_submitted_at IS NOT NULL THEN external_container_status ELSE NULL END,
+               processing_started_at = CASE WHEN publish_submitted_at IS NOT NULL THEN processing_started_at ELSE NULL END,
+               processing_attempts = CASE WHEN publish_submitted_at IS NOT NULL THEN processing_attempts ELSE 0 END,
+               locked_at = NULL,
+               locked_by = NULL,
+               worker_lock_expires_at = NULL,
+               completed_at = NULL,
+               error_code = NULL,
+               error_message = NULL,
+               updated_at = ?
+           WHERE workspace_id = ? AND id IN (${placeholders}) AND status IN ('Failed', 'Action Required', 'Retry Scheduled', 'Draft')`
         )
         .run(ts, ts, ts, ts, wsId, ...parsed.data.jobIds);
-      if (IS_SERVERLESS) {
-        await processPendingQueue('ui-bulk-retry', 3).catch(() => undefined);
-      } else {
-        void processPendingQueue('ui-bulk-retry', 10);
-      }
       try {
-        await syncAfterWriteStrict(wsId);
-        res.json({ ok: true, updated: r.changes });
+        await Promise.all(parsed.data.jobIds.map((id) => syncPublishJobRowAuthoritative(id)));
+        if (!IS_SERVERLESS) {
+          void processPendingQueue('ui-bulk-retry', 10, 'ui-bulk-retry');
+        }
+        res.status(202).json({ ok: true, accepted: true, updated: r.changes });
       } catch (err) {
         sendRouteError(res, err, 'Gagal menyinkronkan aksi massal ke Supabase.');
       }
@@ -2293,12 +2428,19 @@ export function createAppRouter(): express.Router {
     const r = db
       .prepare(
         `UPDATE publish_jobs
-         SET status = 'Cancelled', updated_at = ?
-         WHERE workspace_id = ? AND id IN (${placeholders}) AND status IN ('Draft', 'Queued', 'Scheduled')`
+         SET status = 'Cancelled',
+             processing_stage = 'Cancelled',
+             next_retry_at = NULL,
+             next_check_at = NULL,
+             locked_at = NULL,
+             locked_by = NULL,
+             worker_lock_expires_at = NULL,
+             updated_at = ?
+         WHERE workspace_id = ? AND id IN (${placeholders}) AND status IN ('Draft', 'Queued', 'Scheduled', 'Retry Scheduled')`
       )
       .run(ts, wsId, ...parsed.data.jobIds);
     try {
-      await syncAfterWriteStrict(wsId);
+      await Promise.all(parsed.data.jobIds.map((id) => syncPublishJobRowAuthoritative(id)));
       res.json({ ok: true, updated: r.changes });
     } catch (err) {
       sendRouteError(res, err, 'Gagal menyinkronkan pembatalan massal ke Supabase.');
@@ -2306,10 +2448,29 @@ export function createAppRouter(): express.Router {
   });
 
   router.post('/queue/run-now', async (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    const caller = db
+      .prepare(`SELECT id, workspace_id, full_name, email, password_hash, role, is_super_admin, archived_at, created_at, updated_at FROM profiles WHERE id = ?`)
+      .get(req.session!.userId) as ProfileRecord | undefined;
+    if (!isAuthorizedSuperAdminProfile(caller)) {
+      res.status(403).json({ error: 'Hanya Super Admin yang dapat menjalankan worker antrean secara manual.' });
+      return;
+    }
+
+    const parsedBatch = Number((req.body as { batchSize?: unknown } | undefined)?.batchSize);
+    const batchSize =
+      Number.isFinite(parsedBatch) && parsedBatch >= 1
+        ? Math.min(20, Math.floor(parsedBatch))
+        : DEFAULT_WORKER_BATCH_SIZE;
+
     try {
-      const summary = await processPendingQueue('manual-ui-trigger', IS_SERVERLESS ? 5 : 10);
-      await syncAfterWriteStrict(req.session!.workspaceId);
-      res.json({ ok: true, summary });
+      if (IS_SERVERLESS) {
+        await hydrateFromSupabase().catch(() => undefined);
+      }
+      const workerId = `manual-super-admin-${newId().slice(0, 8)}`;
+      const summary = await processPendingQueue(workerId, batchSize, 'manual-ui');
+      const diagnostics = await getQueueDiagnostics(wsId).catch(() => null);
+      res.json({ ok: true, summary, diagnostics });
     } catch (err) {
       sendRouteError(res, err, 'Gagal memproses atau menyinkronkan antrean publikasi.');
     }

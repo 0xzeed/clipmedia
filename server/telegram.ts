@@ -8,6 +8,7 @@ import {
   deleteRemoteRecordStrict,
   requireSupabaseAdminIfConfigured,
   SupabasePersistenceError,
+  updatePublishJobAuthoritative,
   upsertRemoteRecordStrict,
 } from './sync.ts';
 
@@ -1052,6 +1053,78 @@ function labelPlatform(platform: string): string {
   return PLATFORM_NAMES[platform] || platform;
 }
 
+/**
+ * Claims a one-time notification event key on a publish_job (persisted in SQLite & Supabase)
+ * so retries, multi-tick Instagram container status checks, and concurrent workers never
+ * emit duplicate Telegram notifications for the same milestone.
+ */
+async function claimJobTelegramNotificationKey(jobId: string, eventKey: string): Promise<boolean> {
+  if (!jobId || !eventKey) return true;
+  try {
+    const row = db
+      .prepare(`SELECT telegram_notified_events_json FROM publish_jobs WHERE id = ?`)
+      .get(jobId) as { telegram_notified_events_json?: string | null } | undefined;
+    let existing: string[] = [];
+    if (row?.telegram_notified_events_json) {
+      try {
+        const parsed = JSON.parse(row.telegram_notified_events_json);
+        if (Array.isArray(parsed)) existing = parsed.map(String);
+      } catch {
+        existing = [];
+      }
+    }
+    if (existing.includes(eventKey)) {
+      return false;
+    }
+    const next = [...existing, eventKey];
+    const ts = nowIso();
+    db.prepare(`UPDATE publish_jobs SET telegram_notified_events_json = ?, updated_at = ? WHERE id = ?`).run(
+      JSON.stringify(next),
+      ts,
+      jobId
+    );
+    await updatePublishJobAuthoritative(jobId, {
+      telegram_notified_events: next,
+      updated_at: ts,
+    }).catch(() => undefined);
+    return true;
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * Claims a one-time batch_summary notification key across all jobs of a post so
+ * concurrent platform completions do not send duplicate batch summaries.
+ */
+async function claimPostBatchSummaryKey(postId: string, summarySignature: string): Promise<boolean> {
+  if (!postId) return true;
+  const key = `batch_summary:${summarySignature}`;
+  try {
+    const jobs = db
+      .prepare(`SELECT id, telegram_notified_events_json FROM publish_jobs WHERE post_id = ? ORDER BY id ASC`)
+      .all(postId) as Array<{ id: string; telegram_notified_events_json?: string | null }>;
+    if (!jobs.length) return true;
+
+    for (const j of jobs) {
+      try {
+        const parsed = JSON.parse(j.telegram_notified_events_json || '[]');
+        if (Array.isArray(parsed) && parsed.includes(key)) {
+          return false;
+        }
+      } catch {
+        // ignore parse error
+      }
+    }
+
+    // Record on the deterministic first job row of this post
+    const anchorJobId = jobs[0].id;
+    return await claimJobTelegramNotificationKey(anchorJobId, key);
+  } catch {
+    return true;
+  }
+}
+
 export async function notifyTelegramVideoReceived(
   workspaceId: string,
   data: {
@@ -1146,6 +1219,9 @@ export async function notifyTelegramPublishingStarted(
   const prefs = parseTelegramNotifications(row.notifications_json);
   if (!prefs.publishing_started) return;
 
+  const dedupeKey = `publishing_started:attempt_${data.attemptNumber || 1}`;
+  if (!(await claimJobTelegramNotificationKey(data.jobId, dedupeKey))) return;
+
   const html = [
     `🚀 <b>Publikasi Dimulai</b>`,
     `• Judul: <b>${escapeTelegramHtml(data.title)}</b>`,
@@ -1184,6 +1260,8 @@ export async function notifyTelegramPublishingSuccess(
 
   const includeLink = prefs.published_post_links && Boolean(data.publishedUrl);
   if (!prefs.publishing_successful && !includeLink) return;
+
+  if (!(await claimJobTelegramNotificationKey(data.jobId, 'publishing_successful'))) return;
 
   const durText = data.durationMs ? `${(data.durationMs / 1000).toFixed(1)} dtk` : null;
 
@@ -1250,6 +1328,9 @@ export async function notifyTelegramPublishingFailed(
   const prefs = parseTelegramNotifications(row.notifications_json);
   if (!prefs.publishing_failed) return;
 
+  const failKey = `publishing_failed:${data.status}:${data.errorCode || 'ERR'}`;
+  if (!(await claimJobTelegramNotificationKey(data.jobId, failKey))) return;
+
   const html = [
     `❌ <b>Publikasi Gagal (${escapeTelegramHtml(data.status)})</b>`,
     `• Judul: <b>${escapeTelegramHtml(data.title)}</b>`,
@@ -1293,6 +1374,8 @@ export async function notifyTelegramBatchSummary(
   const publishedJobs = data.jobs.filter((j) => j.status === 'Published');
   const failedJobs = data.jobs.filter((j) => j.status === 'Failed' || j.status === 'Action Required');
   const cancelledJobs = data.jobs.filter((j) => j.status === 'Cancelled');
+  const summarySig = `${data.jobs.length}_${publishedJobs.length}_${failedJobs.length}_${cancelledJobs.length}`;
+  if (!(await claimPostBatchSummaryKey(data.postId, summarySig))) return;
 
   const lines: string[] = [
     `📊 <b>Ringkasan Batch Publikasi</b>`,

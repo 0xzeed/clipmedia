@@ -3,7 +3,7 @@ import path from 'node:path';
 import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
 import { z } from 'zod';
-import { db, getTrustedProductionUrl, IS_SERVERLESS, newId, nowIso } from '../db.ts';
+import { db, getTrustedProductionUrl, IS_SERVERLESS, newId, normalizeUtcIso, nowIso } from '../db.ts';
 import { sha256Hex } from '../crypto.ts';
 import { getInfraStatus, getPreviewOrigin } from '../config.ts';
 import { createPresignedUpload, resolveSafeLocalPath, verifyStoredObject } from '../storage.ts';
@@ -11,11 +11,15 @@ import { validateExternalUrl } from '../ssrf.ts';
 import { dispatchWebhookEvent } from '../webhooks.ts';
 import { processPendingQueue } from '../queue.ts';
 import {
+  findPostByIdempotencyKeyAuthoritative,
   flushPendingSync,
   hydrateFromSupabase,
+  persistNewPostAndJobsAuthoritative,
   recordApiActivityLogInSupabase,
+  refreshPublishJobsFromSupabase,
   scheduleBackgroundSync,
   syncAfterWrite,
+  syncPublishJobRowAuthoritative,
   touchApiKeyLastUsedInSupabase,
   verifyApiKeyFromSupabase,
 } from '../sync.ts';
@@ -246,7 +250,7 @@ const publishSchema = z.object({
 });
 
 const scheduleSchema = publishSchema.extend({
-  scheduledAt: z.string().datetime(),
+  scheduledAt: z.string().datetime({ offset: true }),
   intervalMinutes: z.number().int().min(0).max(10080).optional().default(0),
 });
 
@@ -298,9 +302,9 @@ export function createV1Router(): express.Router {
       openapi: '3.1.0',
       info: {
         title: 'ClipMedia Auto Publisher API',
-        version: '1.0.0',
+        version: '1.1.0',
         description:
-          'API-first REST interface untuk agen AI eksternal (Muse) mendistribusikan dan menjadwalkan video ke YouTube Shorts, TikTok, Instagram Reels, dan Facebook Reels.',
+          'API-first REST interface asinkron untuk agen AI eksternal (Muse) mendistribusikan dan menjadwalkan video ke YouTube Shorts, TikTok, Instagram Reels, dan Facebook Reels. Endpoint /publish, /schedule, dan /jobs/{id}/retry menyimpan job secara persisten ke Supabase dan langsung merespons HTTP 202 Accepted tanpa memblokir unggahan platform.',
       },
       servers: [
         {
@@ -310,20 +314,374 @@ export function createV1Router(): express.Router {
             : 'Origin Preview Otomatis (atur URL Produksi di Pengaturan sebelum integrasi eksternal produksi)',
         },
       ],
+      security: [{ bearerAuth: [] }],
+      components: {
+        securitySchemes: {
+          bearerAuth: {
+            type: 'http',
+            scheme: 'bearer',
+            description: 'ClipMedia API Key (Bearer cm_live_...)',
+          },
+        },
+        schemas: {
+          ErrorResponse: {
+            type: 'object',
+            properties: {
+              error: { type: 'string' },
+              code: { type: 'string' },
+              details: { type: 'object' },
+            },
+            required: ['error'],
+          },
+          PublishRequest: {
+            type: 'object',
+            required: ['mediaAssetId', 'title'],
+            properties: {
+              mediaAssetId: { type: 'string', format: 'uuid' },
+              title: { type: 'string', minLength: 1, maxLength: 220 },
+              caption: { type: 'string', maxLength: 5000 },
+              universalCaption: { type: 'string', maxLength: 5000 },
+              hashtags: {
+                oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }],
+              },
+              tags: {
+                oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }],
+              },
+              platformCaptions: {
+                type: 'object',
+                additionalProperties: { type: 'string' },
+              },
+              privacyStatus: {
+                type: 'string',
+                enum: ['public', 'unlisted', 'private', 'followers_only'],
+                default: 'public',
+              },
+              accountIds: { type: 'array', items: { type: 'string', format: 'uuid' } },
+              targetAccounts: { type: 'array', items: { type: 'string', format: 'uuid' } },
+              accountGroupIds: { type: 'array', items: { type: 'string', format: 'uuid' } },
+              idempotencyKey: { type: 'string', maxLength: 120 },
+              instructions: {
+                oneOf: [{ type: 'string' }, { type: 'object', additionalProperties: true }],
+              },
+            },
+          },
+          ScheduleRequest: {
+            allOf: [
+              { $ref: '#/components/schemas/PublishRequest' },
+              {
+                type: 'object',
+                required: ['scheduledAt'],
+                properties: {
+                  scheduledAt: { type: 'string', format: 'date-time', description: 'Timestamp ISO-8601 (dinormalisasi ke UTC)' },
+                  intervalMinutes: { type: 'integer', minimum: 0, maximum: 10080, default: 0 },
+                },
+              },
+            ],
+          },
+          PublishJobSummary: {
+            type: 'object',
+            properties: {
+              id: { type: 'string', format: 'uuid' },
+              jobId: { type: 'string', format: 'uuid' },
+              targetId: { type: 'string', format: 'uuid' },
+              postTargetId: { type: 'string', format: 'uuid' },
+              platform: { type: 'string', enum: ['youtube', 'tiktok', 'instagram', 'facebook'] },
+              socialAccountId: { type: 'string', format: 'uuid' },
+              accountName: { type: 'string' },
+              status: {
+                type: 'string',
+                enum: [
+                  'Draft',
+                  'Queued',
+                  'Scheduled',
+                  'Creating Container',
+                  'Uploading',
+                  'Processing',
+                  'Ready to Publish',
+                  'Publishing',
+                  'Published',
+                  'Retry Scheduled',
+                  'Failed',
+                  'Cancelled',
+                  'Action Required',
+                ],
+              },
+              processingStage: { type: 'string' },
+              scheduledFor: { type: 'string', format: 'date-time' },
+              nextCheckAt: { type: ['string', 'null'], format: 'date-time' },
+              nextRetryAt: { type: ['string', 'null'], format: 'date-time' },
+            },
+            required: ['id', 'jobId', 'targetId', 'platform', 'socialAccountId', 'status'],
+          },
+          PublishAcceptedResponse: {
+            type: 'object',
+            properties: {
+              accepted: { type: 'boolean' },
+              postId: { type: 'string', format: 'uuid' },
+              targetIds: { type: 'array', items: { type: 'string', format: 'uuid' } },
+              status: { type: 'string' },
+              idempotentReplay: { type: 'boolean' },
+              duplicatePrevented: { type: 'boolean' },
+              jobs: { type: 'array', items: { $ref: '#/components/schemas/PublishJobSummary' } },
+            },
+            required: ['accepted', 'postId', 'jobs'],
+          },
+          InstagramContainerStatus: {
+            type: ['object', 'null'],
+            properties: {
+              containerId: { type: ['string', 'null'] },
+              status: { type: ['string', 'null'] },
+              processingStartedAt: { type: ['string', 'null'], format: 'date-time' },
+              lastCheckedAt: { type: ['string', 'null'], format: 'date-time' },
+              nextCheckAt: { type: ['string', 'null'], format: 'date-time' },
+              attempts: { type: 'integer' },
+              publishSubmittedAt: { type: ['string', 'null'], format: 'date-time' },
+            },
+          },
+          PublishJobDetail: {
+            type: 'object',
+            properties: {
+              id: { type: 'string', format: 'uuid' },
+              jobId: { type: 'string', format: 'uuid' },
+              post_id: { type: 'string', format: 'uuid' },
+              post_target_id: { type: 'string', format: 'uuid' },
+              targetId: { type: 'string', format: 'uuid' },
+              platform: { type: 'string', enum: ['youtube', 'tiktok', 'instagram', 'facebook'] },
+              social_account_id: { type: 'string', format: 'uuid' },
+              account_name: { type: 'string' },
+              title: { type: 'string' },
+              status: { type: 'string' },
+              processing_stage: { type: 'string' },
+              progress_pct: { type: 'integer' },
+              retry_count: { type: 'integer' },
+              max_retries: { type: 'integer' },
+              scheduled_for: { type: 'string', format: 'date-time' },
+              next_retry_at: { type: ['string', 'null'], format: 'date-time' },
+              external_container_id: { type: ['string', 'null'] },
+              external_container_status: { type: ['string', 'null'] },
+              processing_started_at: { type: ['string', 'null'], format: 'date-time' },
+              last_checked_at: { type: ['string', 'null'], format: 'date-time' },
+              next_check_at: { type: ['string', 'null'], format: 'date-time' },
+              processing_attempts: { type: 'integer' },
+              publish_submitted_at: { type: ['string', 'null'], format: 'date-time' },
+              platform_post_id: { type: ['string', 'null'] },
+              published_url: { type: ['string', 'null'] },
+              error_code: { type: ['string', 'null'] },
+              error_message: { type: ['string', 'null'] },
+              isTerminal: { type: 'boolean' },
+              isProcessing: { type: 'boolean' },
+              isRetryScheduled: { type: 'boolean' },
+              canRetry: { type: 'boolean' },
+              instagramContainer: { $ref: '#/components/schemas/InstagramContainerStatus' },
+              created_at: { type: 'string', format: 'date-time' },
+              updated_at: { type: 'string', format: 'date-time' },
+            },
+          },
+          RetryAcceptedResponse: {
+            type: 'object',
+            properties: {
+              ok: { type: 'boolean' },
+              accepted: { type: 'boolean' },
+              jobId: { type: 'string', format: 'uuid' },
+              postId: { type: 'string', format: 'uuid' },
+              targetId: { type: 'string', format: 'uuid' },
+              status: { type: 'string', enum: ['Queued'] },
+              processingStage: { type: 'string', enum: ['Queued'] },
+            },
+            required: ['ok', 'accepted', 'jobId', 'status'],
+          },
+        },
+      },
       paths: {
-        '/health': { get: { summary: 'Cek kesehatan layanan' } },
-        '/media/presign': { post: { summary: 'Buat URL unggah sementara R2' } },
-        '/media/complete': { post: { summary: 'Konfirmasi unggahan atau tarik URL video eksternal aman (memicu notifikasi video_received)' } },
-        '/publish': { post: { summary: 'Publikasi otomatis segera dengan title, caption/universalCaption, hashtags, tags, accountIds/targetAccounts, dan instructions' } },
-        '/schedule': { post: { summary: 'Jadwalkan publikasi otomatis dengan interval opsional (memicu notifikasi publishing_scheduled)' } },
-        '/content': { get: { summary: 'Daftar konten dan status publikasi terbaru' } },
-        '/accounts': { get: { summary: 'Daftar akun sosial terhubung' } },
-        '/account-groups': { get: { summary: 'Daftar grup akun' } },
-        '/jobs': { get: { summary: 'Daftar antrean job publikasi' } },
-        '/jobs/{id}': { get: { summary: 'Detail job publikasi' } },
-        '/jobs/{id}/retry': { post: { summary: 'Ulangi job gagal' } },
-        '/jobs/{id}/cancel': { post: { summary: 'Batalkan job tertunda' } },
-        '/history': { get: { summary: 'Riwayat publikasi' } },
+        '/health': {
+          get: {
+            summary: 'Cek kesehatan layanan',
+            security: [],
+            responses: { '200': { description: 'Status layanan aktif' } },
+          },
+        },
+        '/media/presign': {
+          post: {
+            summary: 'Buat URL unggah sementara R2',
+            responses: { '200': { description: 'URL presigned upload berhasil dibuat' } },
+          },
+        },
+        '/media/complete': {
+          post: {
+            summary: 'Konfirmasi unggahan atau tarik URL video eksternal aman (memicu notifikasi video_received)',
+            responses: { '200': { description: 'Aset media siap digunakan' } },
+          },
+        },
+        '/publish': {
+          post: {
+            summary: 'Antrekan publikasi asinkron segera (non-blocking, mengembalikan HTTP 202 Accepted)',
+            parameters: [
+              {
+                name: 'Idempotency-Key',
+                in: 'header',
+                required: false,
+                schema: { type: 'string', maxLength: 120 },
+                description: 'Kunci idempotensi unik untuk mencegah publikasi ganda saat retry timeout.',
+              },
+            ],
+            requestBody: {
+              required: true,
+              content: {
+                'application/json': { schema: { $ref: '#/components/schemas/PublishRequest' } },
+              },
+            },
+            responses: {
+              '202': {
+                description: 'Job publikasi disimpan persisten ke antrean dan akan diproses asinkron oleh worker.',
+                content: {
+                  'application/json': { schema: { $ref: '#/components/schemas/PublishAcceptedResponse' } },
+                },
+              },
+              '200': {
+                description: 'Replay idempoten atau pencegahan duplikasi — mengembalikan job yang sudah tersimpan.',
+                content: {
+                  'application/json': { schema: { $ref: '#/components/schemas/PublishAcceptedResponse' } },
+                },
+              },
+              '400': { description: 'Payload atau status akun tidak valid', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } },
+              '409': { description: 'Sebagian target sudah memiliki job aktif/terpublikasi untuk aset media ini', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } },
+            },
+          },
+        },
+        '/schedule': {
+          post: {
+            summary: 'Jadwalkan publikasi asinkron dengan interval opsional (non-blocking, mengembalikan HTTP 202 Accepted)',
+            parameters: [
+              {
+                name: 'Idempotency-Key',
+                in: 'header',
+                required: false,
+                schema: { type: 'string', maxLength: 120 },
+              },
+            ],
+            requestBody: {
+              required: true,
+              content: {
+                'application/json': { schema: { $ref: '#/components/schemas/ScheduleRequest' } },
+              },
+            },
+            responses: {
+              '202': {
+                description: 'Job terjadwal disimpan persisten ke Supabase.',
+                content: {
+                  'application/json': { schema: { $ref: '#/components/schemas/PublishAcceptedResponse' } },
+                },
+              },
+              '200': {
+                description: 'Replay idempoten untuk kunci yang sama.',
+                content: {
+                  'application/json': { schema: { $ref: '#/components/schemas/PublishAcceptedResponse' } },
+                },
+              },
+            },
+          },
+        },
+        '/content': {
+          get: {
+            summary: 'Daftar konten dan status publikasi terbaru',
+            responses: { '200': { description: 'Daftar konten' } },
+          },
+        },
+        '/accounts': {
+          get: {
+            summary: 'Daftar akun sosial terhubung',
+            responses: { '200': { description: 'Daftar akun sosial' } },
+          },
+        },
+        '/account-groups': {
+          get: {
+            summary: 'Daftar grup akun',
+            responses: { '200': { description: 'Daftar grup akun' } },
+          },
+        },
+        '/jobs': {
+          get: {
+            summary: 'Daftar antrean job publikasi lengkap dengan status pemrosesan Instagram & jadwal retry',
+            parameters: [
+              {
+                name: 'status',
+                in: 'query',
+                required: false,
+                schema: { type: 'string' },
+              },
+            ],
+            responses: {
+              '200': {
+                description: 'Daftar job terbaru dari penyimpanan persisten',
+                content: {
+                  'application/json': {
+                    schema: {
+                      type: 'object',
+                      properties: {
+                        jobs: { type: 'array', items: { $ref: '#/components/schemas/PublishJobDetail' } },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+        '/jobs/{id}': {
+          get: {
+            summary: 'Detail job publikasi termasuk status kontainer Instagram, jadwal cek berikutnya, dan riwayat percobaan',
+            parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+            responses: {
+              '200': {
+                description: 'Detail job',
+                content: {
+                  'application/json': {
+                    schema: {
+                      type: 'object',
+                      properties: {
+                        job: { $ref: '#/components/schemas/PublishJobDetail' },
+                        attempts: { type: 'array', items: { type: 'object' } },
+                      },
+                    },
+                  },
+                },
+              },
+              '404': { description: 'Job tidak ditemukan' },
+            },
+          },
+        },
+        '/jobs/{id}/retry': {
+          post: {
+            summary: 'Antrekan ulang job yang gagal atau dijadwalkan ulang secara aman (non-blocking, HTTP 202 Accepted)',
+            parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+            responses: {
+              '202': {
+                description: 'Job berhasil diantrekan ulang secara persisten.',
+                content: {
+                  'application/json': { schema: { $ref: '#/components/schemas/RetryAcceptedResponse' } },
+                },
+              },
+              '404': { description: 'Job tidak ditemukan' },
+              '409': { description: 'Job sudah dipublikasikan atau sedang diproses aktif' },
+            },
+          },
+        },
+        '/jobs/{id}/cancel': {
+          post: {
+            summary: 'Batalkan job tertunda atau dijadwalkan ulang',
+            parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+            responses: {
+              '200': { description: 'Job dibatalkan' },
+              '404': { description: 'Job tertunda tidak ditemukan atau sudah berjalan' },
+            },
+          },
+        },
+        '/history': {
+          get: {
+            summary: 'Riwayat publikasi',
+            responses: { '200': { description: 'Daftar riwayat publikasi' } },
+          },
+        },
       },
     });
   });
@@ -571,6 +929,66 @@ export function createV1Router(): express.Router {
     res.json({ mediaAssetId: asset.id, status: 'ready', fileSizeBytes: verified.sizeBytes });
   });
 
+  const TERMINAL_JOB_STATUSES = new Set(['Published', 'Failed', 'Cancelled', 'Action Required']);
+  const IN_PROGRESS_JOB_STATUSES = new Set([
+    'Creating Container',
+    'Uploading',
+    'Processing',
+    'Ready to Publish',
+    'Publishing',
+  ]);
+  const RETRYABLE_JOB_STATUSES = new Set(['Failed', 'Action Required', 'Retry Scheduled', 'Draft']);
+
+  function formatJobForMuse(row: Record<string, unknown>) {
+    const status = String(row.status || 'Queued');
+    const processingStage = String(row.processing_stage || status);
+    const platform = String(row.platform || '');
+    return {
+      ...row,
+      jobId: String(row.id),
+      targetId: String(row.post_target_id || ''),
+      processingStage,
+      isTerminal: TERMINAL_JOB_STATUSES.has(status),
+      isProcessing: IN_PROGRESS_JOB_STATUSES.has(status),
+      isRetryScheduled: status === 'Retry Scheduled',
+      canRetry: RETRYABLE_JOB_STATUSES.has(status),
+      instagramContainer:
+        platform === 'instagram'
+          ? {
+              containerId: (row.external_container_id as string | null) ?? null,
+              status: (row.external_container_status as string | null) ?? null,
+              processingStartedAt: normalizeUtcIso(row.processing_started_at),
+              lastCheckedAt: normalizeUtcIso(row.last_checked_at),
+              nextCheckAt: normalizeUtcIso(row.next_check_at),
+              attempts: Number(row.processing_attempts ?? 0),
+              publishSubmittedAt: normalizeUtcIso(row.publish_submitted_at),
+            }
+          : null,
+    };
+  }
+
+  function formatAcceptedJobSummary(row: Record<string, unknown>, accountNameMap?: Map<string, string>) {
+    const status = String(row.status || 'Queued');
+    const socialAccountId = String(row.social_account_id || '');
+    return {
+      id: String(row.id),
+      jobId: String(row.id),
+      targetId: String(row.post_target_id || ''),
+      postTargetId: String(row.post_target_id || ''),
+      platform: String(row.platform || ''),
+      socialAccountId,
+      accountName:
+        (row.account_name as string | undefined) ||
+        accountNameMap?.get(socialAccountId) ||
+        socialAccountId,
+      status,
+      processingStage: String(row.processing_stage || status),
+      scheduledFor: normalizeUtcIso(row.scheduled_for) || String(row.scheduled_for || ''),
+      nextCheckAt: normalizeUtcIso(row.next_check_at),
+      nextRetryAt: normalizeUtcIso(row.next_retry_at),
+    };
+  }
+
   async function createJobsForAgent(
     req: AuthedApiRequest,
     res: Response,
@@ -578,16 +996,29 @@ export function createV1Router(): express.Router {
     payload: z.infer<typeof publishSchema> & { scheduledAt?: string; intervalMinutes?: number }
   ): Promise<void> {
     const workspaceId = req.apiKey!.workspace_id;
+    const rawHeaderKey = req.headers['idempotency-key'];
     const idempKey =
-      (req.headers['idempotency-key'] as string | undefined) || payload.idempotencyKey || null;
+      (typeof rawHeaderKey === 'string' ? rawHeaderKey.trim() : '') ||
+      (payload.idempotencyKey ? payload.idempotencyKey.trim() : '') ||
+      null;
 
+    // 1. Cross-container authoritative Idempotency-Key check (Supabase first, then SQLite)
     if (idempKey) {
-      const existingPost = db
-        .prepare(`SELECT id FROM posts WHERE workspace_id = ? AND idempotency_key = ?`)
-        .get(workspaceId, idempKey) as { id: string } | undefined;
-      if (existingPost) {
-        const jobs = db.prepare(`SELECT * FROM publish_jobs WHERE post_id = ?`).all(existingPost.id);
-        res.status(200).json({ postId: existingPost.id, idempotentReplay: true, jobs });
+      const existing = await findPostByIdempotencyKeyAuthoritative(workspaceId, idempKey);
+      if (existing) {
+        const accountRows = db
+          .prepare(`SELECT id, display_name FROM social_accounts WHERE workspace_id = ?`)
+          .all(workspaceId) as Array<{ id: string; display_name: string }>;
+        const accountMap = new Map(accountRows.map((a) => [a.id, a.display_name]));
+        const formatted = existing.jobs.map((j) => formatAcceptedJobSummary(j, accountMap));
+        res.status(200).json({
+          accepted: true,
+          postId: existing.postId,
+          targetIds: formatted.map((j) => j.targetId).filter(Boolean),
+          status: formatted[0]?.status || (mode === 'scheduled' ? 'Scheduled' : 'Queued'),
+          idempotentReplay: true,
+          jobs: formatted,
+        });
         return;
       }
     }
@@ -645,16 +1076,20 @@ export function createV1Router(): express.Router {
       }
     }
 
-    // Pull authoritative OAuth state from Supabase before checking accounts & integrations
+    // Pull authoritative OAuth state & latest jobs from Supabase before checking accounts/duplicates
     await syncAuthoritativeOAuthStateFromSupabase(workspaceId).catch(() => undefined);
+    if (IS_SERVERLESS) {
+      await refreshPublishJobsFromSupabase(workspaceId).catch(() => undefined);
+    }
 
+    const accountIdsArr = Array.from(accountIdSet);
     const accounts = db
       .prepare(
-        `SELECT * FROM social_accounts WHERE workspace_id = ? AND id IN (${Array.from(accountIdSet)
+        `SELECT * FROM social_accounts WHERE workspace_id = ? AND id IN (${accountIdsArr
           .map(() => '?')
           .join(',')})`
       )
-      .all(workspaceId, ...Array.from(accountIdSet)) as Array<{
+      .all(workspaceId, ...accountIdsArr) as Array<{
       id: string;
       platform: string;
       display_name: string;
@@ -664,6 +1099,59 @@ export function createV1Router(): express.Router {
 
     if (!accounts.length) {
       res.status(400).json({ error: 'Tidak ada akun media sosial valid yang ditemukan.' });
+      return;
+    }
+
+    // 2. Duplicate publication prevention: prevent creating duplicate active or already-published jobs
+    //    for the exact same (workspace_id, media_asset_id, social_account_id), e.g. when Muse retries
+    //    after an HTTP timeout without sending Idempotency-Key.
+    const existingActiveOrPublished = db
+      .prepare(
+        `SELECT j.*, sa.display_name AS account_name
+         FROM publish_jobs j
+         JOIN social_accounts sa ON sa.id = j.social_account_id
+         WHERE j.workspace_id = ?
+           AND j.media_asset_id = ?
+           AND j.social_account_id IN (${accounts.map(() => '?').join(',')})
+           AND j.status IN (
+             'Queued', 'Scheduled', 'Creating Container', 'Uploading',
+             'Processing', 'Ready to Publish', 'Publishing', 'Retry Scheduled', 'Published'
+           )
+         ORDER BY j.created_at DESC`
+      )
+      .all(workspaceId, asset.id, ...accounts.map((a) => a.id)) as Array<Record<string, unknown>>;
+
+    if (existingActiveOrPublished.length > 0) {
+      const existingByAccount = new Map<string, Record<string, unknown>>();
+      for (const row of existingActiveOrPublished) {
+        const accId = String(row.social_account_id);
+        if (!existingByAccount.has(accId)) existingByAccount.set(accId, row);
+      }
+
+      const allRequestedAlreadyExist = accounts.every((a) => existingByAccount.has(a.id));
+      const matchedJobs = Array.from(existingByAccount.values()).map((j) => formatAcceptedJobSummary(j));
+      const uniquePostIds = new Set(existingActiveOrPublished.map((r) => String(r.post_id)));
+
+      if (allRequestedAlreadyExist && uniquePostIds.size === 1) {
+        const existingPostId = Array.from(uniquePostIds)[0];
+        res.status(200).json({
+          accepted: true,
+          postId: existingPostId,
+          targetIds: matchedJobs.map((j) => j.targetId).filter(Boolean),
+          status: matchedJobs[0]?.status || 'Queued',
+          idempotentReplay: true,
+          duplicatePrevented: true,
+          jobs: matchedJobs,
+        });
+        return;
+      }
+
+      res.status(409).json({
+        error:
+          'Publikasi ganda dicegah: sebagian akun target sudah memiliki job aktif atau sudah dipublikasikan untuk aset media ini.',
+        code: 'DUPLICATE_PUBLISH_PREVENTED',
+        existingJobs: matchedJobs,
+      });
       return;
     }
 
@@ -695,7 +1183,12 @@ export function createV1Router(): express.Router {
 
     const ts = nowIso();
     const postId = newId();
-    const baseTime = payload.scheduledAt ? new Date(payload.scheduledAt).getTime() : Date.now();
+    const normalizedScheduledAt = payload.scheduledAt ? normalizeUtcIso(payload.scheduledAt) : null;
+    if (payload.scheduledAt && !normalizedScheduledAt) {
+      res.status(400).json({ error: 'Format timestamp scheduledAt tidak valid (gunakan ISO-8601).' });
+      return;
+    }
+    const baseTime = normalizedScheduledAt ? new Date(normalizedScheduledAt).getTime() : Date.now();
     const intervalMs = (payload.intervalMinutes || 0) * 60 * 1000;
 
     const resolvedCaption = payload.caption ?? payload.universalCaption ?? '';
@@ -729,12 +1222,20 @@ export function createV1Router(): express.Router {
 
     const createdJobs: Array<{
       id: string;
+      jobId: string;
+      targetId: string;
+      postTargetId: string;
       platform: string;
       socialAccountId: string;
       accountName: string;
       status: string;
+      processingStage: string;
       scheduledFor: string;
+      nextCheckAt: string | null;
+      nextRetryAt: string | null;
     }> = [];
+    const targetIds: string[] = [];
+
     accounts.forEach((acc, idx) => {
       const targetId = newId();
       const jobId = newId();
@@ -751,9 +1252,9 @@ export function createV1Router(): express.Router {
       db.prepare(
         `INSERT INTO publish_jobs (
           id, workspace_id, post_id, post_target_id, media_asset_id, social_account_id,
-          platform, status, progress_pct, idempotency_key, retry_count, max_retries,
+          platform, status, processing_stage, progress_pct, idempotency_key, retry_count, max_retries,
           scheduled_for, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?, ?)`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?, ?)`
       ).run(
         jobId,
         workspaceId,
@@ -763,6 +1264,7 @@ export function createV1Router(): express.Router {
         acc.id,
         acc.platform,
         jobStatus,
+        jobStatus,
         `job-${postId}-${acc.id}`,
         maxRetries,
         scheduledFor,
@@ -770,48 +1272,81 @@ export function createV1Router(): express.Router {
         ts
       );
 
+      targetIds.push(targetId);
       createdJobs.push({
         id: jobId,
+        jobId,
+        targetId,
+        postTargetId: targetId,
         platform: acc.platform,
         socialAccountId: acc.id,
         accountName: acc.display_name,
         status: jobStatus,
+        processingStage: jobStatus,
         scheduledFor,
+        nextCheckAt: null,
+        nextRetryAt: null,
       });
     });
 
     db.prepare(`UPDATE media_assets SET status = 'in_use', updated_at = ? WHERE id = ?`).run(ts, asset.id);
-    scheduleBackgroundSync(workspaceId);
 
-    if (mode === 'scheduled') {
-      await dispatchWebhookEvent(workspaceId, 'scheduled.created', {
-        post_id: postId,
-        title: payload.title,
-        jobs: createdJobs,
-      });
-      await notifyTelegramPublishingScheduled(workspaceId, {
+    // 3. Authoritative persistence to Supabase BEFORE responding HTTP 202 so jobs survive cold starts
+    try {
+      await persistNewPostAndJobsAuthoritative({
+        workspaceId,
         postId,
-        title: payload.title,
-        scheduledFor: new Date(baseTime).toISOString(),
-        sourceType: 'muse_agent',
-        targets: createdJobs.map((j) => ({
-          platform: j.platform,
-          accountName: j.accountName,
-          scheduledFor: j.scheduledFor,
-        })),
-      }).catch(() => {});
-      if (IS_SERVERLESS) {
-        await flushPendingSync(workspaceId).catch(() => undefined);
+        mediaAssetId: asset.id,
+      });
+    } catch (persistErr) {
+      try {
+        db.prepare(`DELETE FROM posts WHERE id = ?`).run(postId);
+      } catch {
+        // Best-effort local rollback
       }
-    } else if (IS_SERVERLESS) {
-      await processPendingQueue('muse-api-trigger', 3).catch(() => undefined);
-      await flushPendingSync(workspaceId).catch(() => undefined);
-    } else {
-      // Trigger immediate queue pass asynchronously
-      void processPendingQueue('muse-api-trigger', 5);
+      res.status(503).json({
+        error:
+          persistErr instanceof Error
+            ? persistErr.message
+            : 'Gagal menyimpan job publikasi secara persisten ke Supabase.',
+        code: 'PERSISTENCE_ERROR',
+      });
+      return;
     }
 
-    res.status(201).json({ postId, jobs: createdJobs });
+    // 4. Non-blocking notifications & background dispatch:
+    //    NEVER block HTTP /publish or /schedule waiting for platform uploads on serverless!
+    if (mode === 'scheduled') {
+      await Promise.allSettled([
+        dispatchWebhookEvent(workspaceId, 'scheduled.created', {
+          post_id: postId,
+          title: payload.title,
+          jobs: createdJobs,
+        }),
+        notifyTelegramPublishingScheduled(workspaceId, {
+          postId,
+          title: payload.title,
+          scheduledFor: new Date(baseTime).toISOString(),
+          sourceType: 'muse_agent',
+          targets: createdJobs.map((j) => ({
+            platform: j.platform,
+            accountName: j.accountName,
+            scheduledFor: j.scheduledFor,
+          })),
+        }),
+      ]);
+    } else if (!IS_SERVERLESS) {
+      // On long-running persistent servers, kick off worker asynchronously without blocking HTTP response
+      void processPendingQueue('muse-api-trigger', 5, 'api-v1-publish');
+    }
+
+    res.status(202).json({
+      accepted: true,
+      postId,
+      targetIds,
+      status: mode === 'scheduled' ? 'Scheduled' : 'Queued',
+      jobs: createdJobs,
+    });
   }
 
   router.post('/publish', requireApiKey('publish:write'), async (req: AuthedApiRequest, res) => {
@@ -871,33 +1406,43 @@ export function createV1Router(): express.Router {
     res.json({ accountGroups: withMembers });
   });
 
-  router.get('/jobs', requireApiKey('jobs:read'), (req: AuthedApiRequest, res) => {
+  router.get('/jobs', requireApiKey('jobs:read'), async (req: AuthedApiRequest, res) => {
+    const workspaceId = req.apiKey!.workspace_id;
+    if (IS_SERVERLESS) {
+      await refreshPublishJobsFromSupabase(workspaceId).catch(() => undefined);
+    }
     const statusFilter = typeof req.query.status === 'string' ? req.query.status : null;
-    const jobs = statusFilter
-      ? db
-          .prepare(
-            `SELECT j.*, p.title, sa.display_name AS account_name
-             FROM publish_jobs j
-             JOIN posts p ON p.id = j.post_id
-             JOIN social_accounts sa ON sa.id = j.social_account_id
-             WHERE j.workspace_id = ? AND j.status = ?
-             ORDER BY j.created_at DESC LIMIT 100`
-          )
-          .all(req.apiKey!.workspace_id, statusFilter)
-      : db
-          .prepare(
-            `SELECT j.*, p.title, sa.display_name AS account_name
-             FROM publish_jobs j
-             JOIN posts p ON p.id = j.post_id
-             JOIN social_accounts sa ON sa.id = j.social_account_id
-             WHERE j.workspace_id = ?
-             ORDER BY j.created_at DESC LIMIT 100`
-          )
-          .all(req.apiKey!.workspace_id);
-    res.json({ jobs });
+    const rawJobs = (
+      statusFilter
+        ? db
+            .prepare(
+              `SELECT j.*, p.title, sa.display_name AS account_name
+               FROM publish_jobs j
+               JOIN posts p ON p.id = j.post_id
+               JOIN social_accounts sa ON sa.id = j.social_account_id
+               WHERE j.workspace_id = ? AND j.status = ?
+               ORDER BY j.created_at DESC LIMIT 100`
+            )
+            .all(workspaceId, statusFilter)
+        : db
+            .prepare(
+              `SELECT j.*, p.title, sa.display_name AS account_name
+               FROM publish_jobs j
+               JOIN posts p ON p.id = j.post_id
+               JOIN social_accounts sa ON sa.id = j.social_account_id
+               WHERE j.workspace_id = ?
+               ORDER BY j.created_at DESC LIMIT 100`
+            )
+            .all(workspaceId)
+    ) as Array<Record<string, unknown>>;
+    res.json({ jobs: rawJobs.map(formatJobForMuse) });
   });
 
-  router.get('/jobs/:id', requireApiKey('jobs:read'), (req: AuthedApiRequest, res) => {
+  router.get('/jobs/:id', requireApiKey('jobs:read'), async (req: AuthedApiRequest, res) => {
+    const workspaceId = req.apiKey!.workspace_id;
+    if (IS_SERVERLESS) {
+      await refreshPublishJobsFromSupabase(workspaceId).catch(() => undefined);
+    }
     const job = db
       .prepare(
         `SELECT j.*, p.title, p.universal_caption, p.hashtags, sa.display_name AS account_name
@@ -906,7 +1451,7 @@ export function createV1Router(): express.Router {
          JOIN social_accounts sa ON sa.id = j.social_account_id
          WHERE j.id = ? AND j.workspace_id = ?`
       )
-      .get(req.params.id, req.apiKey!.workspace_id);
+      .get(req.params.id, workspaceId) as Record<string, unknown> | undefined;
 
     if (!job) {
       res.status(404).json({ error: 'Job tidak ditemukan.' });
@@ -915,50 +1460,133 @@ export function createV1Router(): express.Router {
     const attempts = db
       .prepare(`SELECT * FROM publish_attempts WHERE publish_job_id = ? ORDER BY attempt_number ASC`)
       .all(req.params.id);
-    res.json({ job, attempts });
+    res.json({ job: formatJobForMuse(job), attempts });
   });
 
   router.post('/jobs/:id/retry', requireApiKey('publish:write'), async (req: AuthedApiRequest, res) => {
-    const ts = nowIso();
-    const result = db
-      .prepare(
-        `UPDATE publish_jobs
-         SET status = 'Queued', retry_count = 0, scheduled_for = CASE WHEN scheduled_for > ? THEN ? ELSE scheduled_for END,
-             next_retry_at = ?, error_code = NULL, error_message = NULL, updated_at = ?
-         WHERE id = ? AND workspace_id = ? AND status IN ('Failed', 'Action Required')`
-      )
-      .run(ts, ts, ts, ts, req.params.id, req.apiKey!.workspace_id);
+    const workspaceId = req.apiKey!.workspace_id;
+    if (IS_SERVERLESS) {
+      await refreshPublishJobsFromSupabase(workspaceId).catch(() => undefined);
+    }
 
-    if (result.changes === 0) {
-      res.status(404).json({ error: 'Job gagal tidak ditemukan atau tidak dapat diulang.' });
+    const existing = db
+      .prepare(
+        `SELECT id, post_id, post_target_id, status, publish_submitted_at
+         FROM publish_jobs
+         WHERE id = ? AND workspace_id = ?`
+      )
+      .get(req.params.id, workspaceId) as
+      | {
+          id: string;
+          post_id: string;
+          post_target_id: string;
+          status: string;
+          publish_submitted_at: string | null;
+        }
+      | undefined;
+
+    if (!existing) {
+      res.status(404).json({ error: 'Job tidak ditemukan.' });
       return;
     }
-    if (IS_SERVERLESS) {
-      await syncAuthoritativeOAuthStateFromSupabase(req.apiKey!.workspace_id).catch(() => undefined);
-      await processPendingQueue('muse-retry', 3).catch(() => undefined);
-      await flushPendingSync(req.apiKey!.workspace_id).catch(() => undefined);
-    } else {
-      scheduleBackgroundSync(req.apiKey!.workspace_id);
-      void processPendingQueue('muse-retry', 5);
+    if (existing.status === 'Published') {
+      res.status(409).json({
+        error: 'Job sudah berhasil dipublikasikan dan tidak dapat diulang.',
+        code: 'ALREADY_PUBLISHED',
+      });
+      return;
     }
-    res.json({ ok: true, status: 'Queued' });
+    if (IN_PROGRESS_JOB_STATUSES.has(existing.status)) {
+      res.status(409).json({
+        error: `Job sedang berada pada tahap ${existing.status} dan tidak perlu diulang secara manual.`,
+        code: 'JOB_IN_PROGRESS',
+      });
+      return;
+    }
+    if (!RETRYABLE_JOB_STATUSES.has(existing.status)) {
+      res.status(409).json({
+        error: `Status job saat ini (${existing.status}) tidak memenuhi syarat untuk diulang.`,
+        code: 'RETRY_NOT_ALLOWED',
+      });
+      return;
+    }
+
+    const ts = nowIso();
+    const keepContainerForReconcile = Boolean(existing.publish_submitted_at);
+    db.prepare(
+      `UPDATE publish_jobs
+       SET status = 'Queued',
+           processing_stage = 'Queued',
+           retry_count = 0,
+           scheduled_for = CASE WHEN scheduled_for > ? THEN ? ELSE scheduled_for END,
+           next_retry_at = ?,
+           next_check_at = NULL,
+           external_container_id = CASE WHEN ? = 1 THEN external_container_id ELSE NULL END,
+           external_container_status = CASE WHEN ? = 1 THEN external_container_status ELSE NULL END,
+           processing_started_at = CASE WHEN ? = 1 THEN processing_started_at ELSE NULL END,
+           processing_attempts = CASE WHEN ? = 1 THEN processing_attempts ELSE 0 END,
+           locked_at = NULL,
+           locked_by = NULL,
+           worker_lock_expires_at = NULL,
+           completed_at = NULL,
+           error_code = NULL,
+           error_message = NULL,
+           updated_at = ?
+       WHERE id = ? AND workspace_id = ?`
+    ).run(
+      ts,
+      ts,
+      ts,
+      keepContainerForReconcile ? 1 : 0,
+      keepContainerForReconcile ? 1 : 0,
+      keepContainerForReconcile ? 1 : 0,
+      keepContainerForReconcile ? 1 : 0,
+      ts,
+      existing.id,
+      workspaceId
+    );
+
+    await syncPublishJobRowAuthoritative(existing.id);
+
+    // Non-blocking: return 202 Accepted immediately; worker will execute asynchronously
+    if (!IS_SERVERLESS) {
+      void processPendingQueue('muse-retry', 5, 'api-v1-retry');
+    }
+
+    res.status(202).json({
+      ok: true,
+      accepted: true,
+      jobId: existing.id,
+      postId: existing.post_id,
+      targetId: existing.post_target_id,
+      status: 'Queued',
+      processingStage: 'Queued',
+    });
   });
 
   router.post('/jobs/:id/cancel', requireApiKey('publish:write'), async (req: AuthedApiRequest, res) => {
+    const workspaceId = req.apiKey!.workspace_id;
     const ts = nowIso();
     const result = db
       .prepare(
         `UPDATE publish_jobs
-         SET status = 'Cancelled', updated_at = ?
-         WHERE id = ? AND workspace_id = ? AND status IN ('Draft', 'Queued', 'Scheduled')`
+         SET status = 'Cancelled',
+             processing_stage = 'Cancelled',
+             next_retry_at = NULL,
+             next_check_at = NULL,
+             locked_at = NULL,
+             locked_by = NULL,
+             worker_lock_expires_at = NULL,
+             updated_at = ?
+         WHERE id = ? AND workspace_id = ? AND status IN ('Draft', 'Queued', 'Scheduled', 'Retry Scheduled')`
       )
-      .run(ts, req.params.id, req.apiKey!.workspace_id);
+      .run(ts, req.params.id, workspaceId);
 
     if (result.changes === 0) {
       res.status(404).json({ error: 'Job tertunda tidak ditemukan atau sudah berjalan.' });
       return;
     }
-    await syncAfterWrite(req.apiKey!.workspace_id);
+    await syncPublishJobRowAuthoritative(req.params.id);
     res.json({ ok: true, status: 'Cancelled' });
   });
 

@@ -1,4 +1,4 @@
-import { db, IS_SERVERLESS } from './db.ts';
+import { db, IS_SERVERLESS, normalizeUtcIso } from './db.ts';
 import { getInfraStatus } from './config.ts';
 import {
   classifyPostgrestError,
@@ -553,7 +553,46 @@ export async function syncWorkspaceToSupabase(workspaceId?: string): Promise<Sup
     const jobs = db
       .prepare(`SELECT * FROM publish_jobs ${wsFilter}`)
       .all(...wsArgs) as Array<Record<string, unknown>>;
-    await upsertBatch('publish_jobs', jobs, 'id');
+    if (!jobs.length) {
+      syncedCounts.publish_jobs = 0;
+    } else {
+      let remoteJobsQuery = admin.from('publish_jobs').select('id,updated_at');
+      if (workspaceId) remoteJobsQuery = remoteJobsQuery.eq('workspace_id', workspaceId);
+      const { data: remoteJobs } = await remoteJobsQuery;
+      const remoteJobMap = new Map<string, number>();
+      for (const rj of (remoteJobs || []) as Array<Record<string, unknown>>) {
+        remoteJobMap.set(String(rj.id), toEpochMs(rj.updated_at));
+      }
+
+      const freshJobs = jobs.filter((j) => {
+        const remoteMs = remoteJobMap.get(String(j.id)) || 0;
+        const localMs = toEpochMs(j.updated_at);
+        return localMs >= remoteMs;
+      });
+
+      if (!freshJobs.length) {
+        syncedCounts.publish_jobs = 0;
+      } else {
+        const fullJobPayloads = freshJobs.map((j) => mapLocalPublishJobToRemote(j, false));
+        const { error: jobErr } = await admin
+          .from('publish_jobs')
+          .upsert(fullJobPayloads, { onConflict: 'id' });
+        if (
+          jobErr &&
+          ((jobErr as { code?: string }).code === 'PGRST204' ||
+            isCheckViolation(jobErr) ||
+            /column.*publish_jobs|publish_jobs_status_check/i.test(jobErr.message || ''))
+        ) {
+          const legacyJobPayloads = freshJobs.map((j) => mapLocalPublishJobToRemote(j, true));
+          await upsertBatch('publish_jobs', legacyJobPayloads, 'id');
+        } else if (jobErr) {
+          errors.push(`publish_jobs: ${sanitizeSupabaseErrorMessage(jobErr.message)}`);
+          syncedCounts.publish_jobs = 0;
+        } else {
+          syncedCounts.publish_jobs = fullJobPayloads.length;
+        }
+      }
+    }
 
     const attempts = workspaceId
       ? (db
@@ -1056,6 +1095,7 @@ export async function hydrateFromSupabase(): Promise<{
       captionTemplates,
       telegramConfigs,
       telegramLogs,
+      queueWorkerRuns,
     ] = await Promise.all([
       pull('profiles'),
       pull('integration_configs'),
@@ -1077,6 +1117,7 @@ export async function hydrateFromSupabase(): Promise<{
       pull('caption_templates'),
       pullOptional('telegram_configs'),
       pullOptional('telegram_notification_logs'),
+      pullOptional('queue_worker_runs'),
     ]);
 
     db.exec('PRAGMA foreign_keys = OFF;');
@@ -1326,14 +1367,25 @@ export async function hydrateFromSupabase(): Promise<{
       }
 
       for (const pj of publishJobs) {
+        const providerMetaJson =
+          typeof pj.provider_metadata === 'string'
+            ? pj.provider_metadata
+            : JSON.stringify(pj.provider_metadata || {});
+        const tgEventsJson =
+          typeof pj.telegram_notified_events === 'string'
+            ? pj.telegram_notified_events
+            : JSON.stringify(pj.telegram_notified_events || []);
         db.prepare(
           `INSERT OR REPLACE INTO publish_jobs (
             id, workspace_id, post_id, post_target_id, media_asset_id, social_account_id,
-            platform, status, progress_pct, idempotency_key, retry_count, max_retries,
-            scheduled_for, next_retry_at, locked_at, locked_by, started_at, completed_at,
-            duration_ms, platform_post_id, published_url, error_code, error_message,
+            platform, status, processing_stage, progress_pct, idempotency_key, retry_count, max_retries,
+            scheduled_for, next_retry_at, external_container_id, external_container_status,
+            processing_started_at, last_checked_at, next_check_at, processing_attempts,
+            publish_submitted_at, locked_at, locked_by, worker_lock_expires_at,
+            started_at, completed_at, duration_ms, platform_post_id, published_url,
+            error_code, error_message, provider_metadata_json, telegram_notified_events_json,
             created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         ).run(
           pj.id as string,
           pj.workspace_id as string,
@@ -1343,23 +1395,62 @@ export async function hydrateFromSupabase(): Promise<{
           pj.social_account_id as string,
           pj.platform as string,
           pj.status as string,
+          (pj.processing_stage as string) || (pj.status as string) || 'Queued',
           Number(pj.progress_pct ?? 0),
           pj.idempotency_key as string,
           Number(pj.retry_count ?? 0),
           Number(pj.max_retries ?? 3),
-          pj.scheduled_for as string,
-          (pj.next_retry_at as string) ?? null,
-          (pj.locked_at as string) ?? null,
+          normalizeUtcIso(pj.scheduled_for) || fallbackTs,
+          normalizeUtcIso(pj.next_retry_at),
+          (pj.external_container_id as string) ?? null,
+          (pj.external_container_status as string) ?? null,
+          normalizeUtcIso(pj.processing_started_at),
+          normalizeUtcIso(pj.last_checked_at),
+          normalizeUtcIso(pj.next_check_at),
+          Number(pj.processing_attempts ?? 0),
+          normalizeUtcIso(pj.publish_submitted_at),
+          normalizeUtcIso(pj.locked_at),
           (pj.locked_by as string) ?? null,
-          (pj.started_at as string) ?? null,
-          (pj.completed_at as string) ?? null,
+          normalizeUtcIso(pj.worker_lock_expires_at),
+          normalizeUtcIso(pj.started_at),
+          normalizeUtcIso(pj.completed_at),
           pj.duration_ms !== null && pj.duration_ms !== undefined ? Number(pj.duration_ms) : null,
           (pj.platform_post_id as string) ?? null,
           (pj.published_url as string) ?? null,
           (pj.error_code as string) ?? null,
           (pj.error_message as string) ?? null,
-          pj.created_at as string,
-          pj.updated_at as string
+          providerMetaJson,
+          tgEventsJson,
+          normalizeUtcIso(pj.created_at) || fallbackTs,
+          normalizeUtcIso(pj.updated_at) || fallbackTs
+        );
+      }
+
+      for (const wr of queueWorkerRuns) {
+        db.prepare(
+          `INSERT OR REPLACE INTO queue_worker_runs (
+            id, worker_id, trigger_source, started_at, finished_at, duration_ms, status,
+            claimed_count, published_count, processing_count, retried_count, failed_count,
+            recovered_count, cleaned_media_count, error_message, metadata_json, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          String(wr.id),
+          String(wr.worker_id || 'worker'),
+          String(wr.trigger_source || 'cron'),
+          normalizeUtcIso(wr.started_at) || fallbackTs,
+          normalizeUtcIso(wr.finished_at),
+          wr.duration_ms !== null && wr.duration_ms !== undefined ? Number(wr.duration_ms) : null,
+          String(wr.status || 'completed'),
+          Number(wr.claimed_count ?? 0),
+          Number(wr.published_count ?? 0),
+          Number(wr.processing_count ?? 0),
+          Number(wr.retried_count ?? 0),
+          Number(wr.failed_count ?? 0),
+          Number(wr.recovered_count ?? 0),
+          Number(wr.cleaned_media_count ?? 0),
+          (wr.error_message as string) ?? null,
+          typeof wr.metadata === 'string' ? wr.metadata : JSON.stringify(wr.metadata || {}),
+          normalizeUtcIso(wr.created_at) || fallbackTs
         );
       }
 
@@ -1962,3 +2053,551 @@ export async function recordApiActivityLogInSupabase(entry: {
     // Non-blocking audit mirror
   }
 }
+
+export function toLegacyPublishJobStatus(status: string): string {
+  if (status === 'Retry Scheduled') return 'Queued';
+  if (status === 'Creating Container' || status === 'Ready to Publish' || status === 'Publishing') {
+    return 'Processing';
+  }
+  return status;
+}
+
+export function mapLocalPublishJobToRemote(
+  j: Record<string, unknown>,
+  legacyOnly = false
+): Record<string, unknown> {
+  const base: Record<string, unknown> = {
+    id: j.id,
+    workspace_id: j.workspace_id,
+    post_id: j.post_id,
+    post_target_id: j.post_target_id,
+    media_asset_id: j.media_asset_id,
+    social_account_id: j.social_account_id,
+    platform: j.platform,
+    status: legacyOnly ? toLegacyPublishJobStatus(String(j.status || 'Queued')) : j.status,
+    progress_pct: Number(j.progress_pct ?? 0),
+    idempotency_key: j.idempotency_key,
+    retry_count: Number(j.retry_count ?? 0),
+    max_retries: Number(j.max_retries ?? 3),
+    scheduled_for: normalizeUtcIso(j.scheduled_for) || j.scheduled_for,
+    next_retry_at: normalizeUtcIso(j.next_retry_at),
+    locked_at: normalizeUtcIso(j.locked_at),
+    locked_by: j.locked_by ?? null,
+    started_at: normalizeUtcIso(j.started_at),
+    completed_at: normalizeUtcIso(j.completed_at),
+    duration_ms: j.duration_ms !== null && j.duration_ms !== undefined ? Number(j.duration_ms) : null,
+    platform_post_id: j.platform_post_id ?? null,
+    published_url: j.published_url ?? null,
+    error_code: j.error_code ?? null,
+    error_message: j.error_message ?? null,
+    created_at: normalizeUtcIso(j.created_at) || j.created_at,
+    updated_at: normalizeUtcIso(j.updated_at) || j.updated_at,
+  };
+
+  if (legacyOnly) return base;
+
+  return {
+    ...base,
+    processing_stage: (j.processing_stage as string) || (j.status as string) || 'Queued',
+    external_container_id: j.external_container_id ?? null,
+    external_container_status: j.external_container_status ?? null,
+    processing_started_at: normalizeUtcIso(j.processing_started_at),
+    last_checked_at: normalizeUtcIso(j.last_checked_at),
+    next_check_at: normalizeUtcIso(j.next_check_at),
+    processing_attempts: Number(j.processing_attempts ?? 0),
+    publish_submitted_at: normalizeUtcIso(j.publish_submitted_at),
+    worker_lock_expires_at: normalizeUtcIso(j.worker_lock_expires_at),
+    provider_metadata:
+      typeof j.provider_metadata_json === 'string'
+        ? safeJsonParse<Record<string, unknown>>(j.provider_metadata_json, {})
+        : j.provider_metadata || {},
+    telegram_notified_events:
+      typeof j.telegram_notified_events_json === 'string'
+        ? safeJsonParse<string[]>(j.telegram_notified_events_json, [])
+        : j.telegram_notified_events || [],
+  };
+}
+
+const MIGRATION_005_JOB_COLS = new Set([
+  'processing_stage',
+  'external_container_id',
+  'external_container_status',
+  'processing_started_at',
+  'last_checked_at',
+  'next_check_at',
+  'processing_attempts',
+  'publish_submitted_at',
+  'worker_lock_expires_at',
+  'provider_metadata',
+  'telegram_notified_events',
+]);
+
+/**
+ * Authoritatively updates a single publish_jobs row in Supabase without clobbering
+ * concurrent jobs managed by other serverless workers. Automatically degrades gracefully
+ * if Migration 005 columns/constraints have not yet been applied in Supabase.
+ */
+export async function updatePublishJobAuthoritative(
+  jobId: string,
+  patch: Record<string, unknown>
+): Promise<void> {
+  const admin = createSupabaseAdminClient();
+  if (!admin) return;
+  try {
+    const { error } = await admin.from('publish_jobs').update(patch).eq('id', jobId);
+    if (
+      error &&
+      ((error as { code?: string }).code === 'PGRST204' ||
+        (error as { code?: string }).code === '23514' ||
+        /column.*publish_jobs|publish_jobs_status_check|violates check constraint/i.test(error.message || ''))
+    ) {
+      const legacyPatch: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(patch)) {
+        if (MIGRATION_005_JOB_COLS.has(k)) continue;
+        legacyPatch[k] = k === 'status' && typeof v === 'string' ? toLegacyPublishJobStatus(v) : v;
+      }
+      if (Object.keys(legacyPatch).length > 0) {
+        await admin.from('publish_jobs').update(legacyPatch).eq('id', jobId);
+      }
+    }
+  } catch {
+    // Best-effort remote single-row mirror if transient error occurs
+  }
+}
+
+export async function syncPublishJobRowAuthoritative(jobId: string): Promise<void> {
+  const admin = createSupabaseAdminClient();
+  if (!admin) return;
+  const localRow = db.prepare(`SELECT * FROM publish_jobs WHERE id = ?`).get(jobId) as
+    | Record<string, unknown>
+    | undefined;
+  if (!localRow) return;
+  const fullPayload = mapLocalPublishJobToRemote(localRow, false);
+  const { error } = await admin.from('publish_jobs').upsert([fullPayload], { onConflict: 'id' });
+  if (
+    error &&
+    ((error as { code?: string }).code === 'PGRST204' ||
+      (error as { code?: string }).code === '23514' ||
+      /column.*publish_jobs|publish_jobs_status_check|violates check constraint/i.test(error.message || ''))
+  ) {
+    const legacyPayload = mapLocalPublishJobToRemote(localRow, true);
+    await admin.from('publish_jobs').upsert([legacyPayload], { onConflict: 'id' });
+  }
+}
+
+/**
+ * Checks Supabase first (when configured) then local SQLite for an existing post
+ * matching the caller's Idempotency-Key so retries across Vercel cold starts never duplicate jobs.
+ */
+export async function findPostByIdempotencyKeyAuthoritative(
+  workspaceId: string,
+  idempotencyKey: string
+): Promise<{ postId: string; jobs: Array<Record<string, unknown>> } | null> {
+  const admin = createSupabaseAdminClient();
+  if (admin) {
+    try {
+      const { data: remotePost } = await admin
+        .from('posts')
+        .select('id')
+        .eq('workspace_id', workspaceId)
+        .eq('idempotency_key', idempotencyKey)
+        .maybeSingle();
+      if (remotePost?.id) {
+        const { data: remoteJobs } = await admin
+          .from('publish_jobs')
+          .select('*')
+          .eq('post_id', remotePost.id)
+          .order('created_at', { ascending: true });
+        return {
+          postId: String(remotePost.id),
+          jobs: ((remoteJobs || []) as Array<Record<string, unknown>>),
+        };
+      }
+    } catch {
+      // Fallback to local SQLite check below
+    }
+  }
+
+  const localPost = db
+    .prepare(`SELECT id FROM posts WHERE workspace_id = ? AND idempotency_key = ?`)
+    .get(workspaceId, idempotencyKey) as { id: string } | undefined;
+  if (!localPost) return null;
+  const localJobs = db
+    .prepare(`SELECT * FROM publish_jobs WHERE post_id = ? ORDER BY created_at ASC`)
+    .all(localPost.id) as Array<Record<string, unknown>>;
+  return { postId: localPost.id, jobs: localJobs };
+}
+
+/**
+ * Persists a newly submitted post, its targets, independent platform jobs, and media in_use status
+ * directly to Supabase BEFORE returning HTTP 202 so accepted jobs always survive cold starts.
+ */
+export async function persistNewPostAndJobsAuthoritative(params: {
+  workspaceId: string;
+  postId: string;
+  mediaAssetId: string;
+}): Promise<void> {
+  const admin = requireSupabaseAdminIfConfigured();
+  if (!admin) return;
+
+  const postRow = db.prepare(`SELECT * FROM posts WHERE id = ?`).get(params.postId) as
+    | Record<string, unknown>
+    | undefined;
+  const targetRows = db
+    .prepare(`SELECT * FROM post_targets WHERE post_id = ?`)
+    .all(params.postId) as Array<Record<string, unknown>>;
+  const jobRows = db
+    .prepare(`SELECT * FROM publish_jobs WHERE post_id = ?`)
+    .all(params.postId) as Array<Record<string, unknown>>;
+  const mediaRow = db.prepare(`SELECT * FROM media_assets WHERE id = ?`).get(params.mediaAssetId) as
+    | Record<string, unknown>
+    | undefined;
+
+  if (mediaRow) {
+    await upsertRemoteRecordStrict(
+      'media_assets',
+      [mediaRow],
+      'id',
+      'memperbarui status media asset di Supabase'
+    );
+  }
+
+  if (postRow) {
+    const mappedPost = {
+      id: postRow.id,
+      workspace_id: postRow.workspace_id,
+      media_asset_id: postRow.media_asset_id,
+      title: postRow.title,
+      universal_caption: postRow.universal_caption,
+      hashtags: postRow.hashtags,
+      tags: (postRow.tags as string) || '',
+      instructions: safeJsonParse<Record<string, unknown>>(postRow.instructions_json as string, {}),
+      source_type: postRow.source_type,
+      schedule_mode: postRow.schedule_mode,
+      scheduled_at: normalizeUtcIso(postRow.scheduled_at),
+      idempotency_key: postRow.idempotency_key ?? null,
+      created_at: normalizeUtcIso(postRow.created_at) || postRow.created_at,
+      updated_at: normalizeUtcIso(postRow.updated_at) || postRow.updated_at,
+    };
+    const { error: postErr } = await admin.from('posts').upsert([mappedPost], { onConflict: 'id' });
+    if (
+      postErr &&
+      ((postErr as { code?: string }).code === 'PGRST204' || /column.*posts/i.test(postErr.message || ''))
+    ) {
+      await upsertRemoteRecordStrict(
+        'posts',
+        [
+          {
+            id: postRow.id,
+            workspace_id: postRow.workspace_id,
+            media_asset_id: postRow.media_asset_id,
+            title: postRow.title,
+            universal_caption: postRow.universal_caption,
+            hashtags: postRow.hashtags,
+            source_type: postRow.source_type,
+            schedule_mode: postRow.schedule_mode,
+            scheduled_at: normalizeUtcIso(postRow.scheduled_at),
+            idempotency_key: postRow.idempotency_key ?? null,
+            created_at: normalizeUtcIso(postRow.created_at) || postRow.created_at,
+            updated_at: normalizeUtcIso(postRow.updated_at) || postRow.updated_at,
+          },
+        ],
+        'id',
+        'menyimpan postingan baru ke tabel public.posts'
+      );
+    } else if (postErr) {
+      const pub = getSupabasePublicConfig();
+      const classified = classifyPostgrestError(
+        postErr,
+        pub.projectHost,
+        'menyimpan postingan baru ke tabel public.posts'
+      );
+      throw new SupabasePersistenceError({
+        httpStatus: classified.httpStatus,
+        errorCode: classified.errorCode,
+        errorCategory: classified.errorCategory,
+        message: classified.error,
+      });
+    }
+  }
+
+  if (targetRows.length > 0) {
+    await upsertRemoteRecordStrict(
+      'post_targets',
+      targetRows.map((pt) => ({
+        id: pt.id,
+        post_id: pt.post_id,
+        social_account_id: pt.social_account_id,
+        platform: pt.platform,
+        custom_caption: pt.custom_caption ?? null,
+        custom_title: pt.custom_title ?? null,
+        privacy_status: pt.privacy_status,
+        platform_options: safeJsonParse<Record<string, unknown>>(pt.platform_options_json as string, {}),
+        created_at: normalizeUtcIso(pt.created_at) || pt.created_at,
+      })),
+      'id',
+      'menyimpan target publikasi ke tabel public.post_targets'
+    );
+  }
+
+  if (jobRows.length > 0) {
+    const fullJobs = jobRows.map((j) => mapLocalPublishJobToRemote(j, false));
+    const { error: jobErr } = await admin.from('publish_jobs').upsert(fullJobs, { onConflict: 'id' });
+    if (
+      jobErr &&
+      ((jobErr as { code?: string }).code === 'PGRST204' ||
+        (jobErr as { code?: string }).code === '23514' ||
+        /column.*publish_jobs|publish_jobs_status_check|violates check constraint/i.test(jobErr.message || ''))
+    ) {
+      await upsertRemoteRecordStrict(
+        'publish_jobs',
+        jobRows.map((j) => mapLocalPublishJobToRemote(j, true)),
+        'id',
+        'menyimpan antrean job publikasi ke tabel public.publish_jobs'
+      );
+    } else if (jobErr) {
+      const pub = getSupabasePublicConfig();
+      const classified = classifyPostgrestError(
+        jobErr,
+        pub.projectHost,
+        'menyimpan antrean job publikasi ke tabel public.publish_jobs'
+      );
+      throw new SupabasePersistenceError({
+        httpStatus: classified.httpStatus,
+        errorCode: classified.errorCode,
+        errorCategory: classified.errorCategory,
+        message: classified.error,
+      });
+    }
+  }
+}
+
+export interface QueueWorkerRunRecord {
+  id: string;
+  worker_id: string;
+  trigger_source: string;
+  started_at: string;
+  finished_at: string | null;
+  duration_ms: number | null;
+  status: 'running' | 'completed' | 'failed' | 'skipped';
+  claimed_count: number;
+  published_count: number;
+  processing_count: number;
+  retried_count: number;
+  failed_count: number;
+  recovered_count: number;
+  cleaned_media_count: number;
+  error_message: string | null;
+  metadata?: Record<string, unknown>;
+  created_at: string;
+}
+
+export async function recordQueueWorkerRunAuthoritative(run: QueueWorkerRunRecord): Promise<void> {
+  try {
+    db.prepare(
+      `INSERT OR REPLACE INTO queue_worker_runs (
+        id, worker_id, trigger_source, started_at, finished_at, duration_ms, status,
+        claimed_count, published_count, processing_count, retried_count, failed_count,
+        recovered_count, cleaned_media_count, error_message, metadata_json, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      run.id,
+      run.worker_id,
+      run.trigger_source,
+      run.started_at,
+      run.finished_at,
+      run.duration_ms,
+      run.status,
+      run.claimed_count,
+      run.published_count,
+      run.processing_count,
+      run.retried_count,
+      run.failed_count,
+      run.recovered_count,
+      run.cleaned_media_count,
+      run.error_message,
+      JSON.stringify(run.metadata || {}),
+      run.created_at
+    );
+  } catch {
+    // Non-blocking local mirror
+  }
+
+  const admin = createSupabaseAdminClient();
+  if (!admin) return;
+  try {
+    await admin.from('queue_worker_runs').upsert(
+      [
+        {
+          id: run.id,
+          worker_id: run.worker_id,
+          trigger_source: run.trigger_source,
+          started_at: run.started_at,
+          finished_at: run.finished_at,
+          duration_ms: run.duration_ms,
+          status: run.status,
+          claimed_count: run.claimed_count,
+          published_count: run.published_count,
+          processing_count: run.processing_count,
+          retried_count: run.retried_count,
+          failed_count: run.failed_count,
+          recovered_count: run.recovered_count,
+          cleaned_media_count: run.cleaned_media_count,
+          error_message: run.error_message,
+          metadata: run.metadata || {},
+          created_at: run.created_at,
+        },
+      ],
+      { onConflict: 'id' }
+    );
+  } catch {
+    // Graceful if migration 005 hasn't created queue_worker_runs yet
+  }
+}
+
+export async function fetchQueueWorkerRunsAuthoritative(limit = 10): Promise<QueueWorkerRunRecord[]> {
+  const admin = createSupabaseAdminClient();
+  if (admin) {
+    try {
+      const { data, error } = await admin
+        .from('queue_worker_runs')
+        .select('*')
+        .order('started_at', { ascending: false })
+        .limit(limit);
+      if (!error && Array.isArray(data)) {
+        return data.map((r: Record<string, unknown>) => ({
+          id: String(r.id),
+          worker_id: String(r.worker_id || 'worker'),
+          trigger_source: String(r.trigger_source || 'cron'),
+          started_at: normalizeUtcIso(r.started_at) || String(r.started_at),
+          finished_at: normalizeUtcIso(r.finished_at),
+          duration_ms: r.duration_ms !== null && r.duration_ms !== undefined ? Number(r.duration_ms) : null,
+          status: (String(r.status || 'completed') as QueueWorkerRunRecord['status']),
+          claimed_count: Number(r.claimed_count ?? 0),
+          published_count: Number(r.published_count ?? 0),
+          processing_count: Number(r.processing_count ?? 0),
+          retried_count: Number(r.retried_count ?? 0),
+          failed_count: Number(r.failed_count ?? 0),
+          recovered_count: Number(r.recovered_count ?? 0),
+          cleaned_media_count: Number(r.cleaned_media_count ?? 0),
+          error_message: (r.error_message as string) ?? null,
+          metadata:
+            typeof r.metadata === 'object' && r.metadata !== null
+              ? (r.metadata as Record<string, unknown>)
+              : {},
+          created_at: normalizeUtcIso(r.created_at) || String(r.created_at),
+        }));
+      }
+    } catch {
+      // Fall back to local SQLite
+    }
+  }
+
+  const rows = db
+    .prepare(`SELECT * FROM queue_worker_runs ORDER BY started_at DESC LIMIT ?`)
+    .all(limit) as Array<Record<string, unknown>>;
+  return rows.map((r) => ({
+    id: String(r.id),
+    worker_id: String(r.worker_id || 'worker'),
+    trigger_source: String(r.trigger_source || 'cron'),
+    started_at: String(r.started_at),
+    finished_at: (r.finished_at as string) ?? null,
+    duration_ms: r.duration_ms !== null && r.duration_ms !== undefined ? Number(r.duration_ms) : null,
+    status: String(r.status || 'completed') as QueueWorkerRunRecord['status'],
+    claimed_count: Number(r.claimed_count ?? 0),
+    published_count: Number(r.published_count ?? 0),
+    processing_count: Number(r.processing_count ?? 0),
+    retried_count: Number(r.retried_count ?? 0),
+    failed_count: Number(r.failed_count ?? 0),
+    recovered_count: Number(r.recovered_count ?? 0),
+    cleaned_media_count: Number(r.cleaned_media_count ?? 0),
+    error_message: (r.error_message as string) ?? null,
+    metadata: safeJsonParse<Record<string, unknown>>(r.metadata_json as string, {}),
+    created_at: String(r.created_at),
+  }));
+}
+
+/**
+ * Lightweight targeted hydration of queue/job state from Supabase into local SQLite
+ * so serverless reads (/api/queue, /api/v1/jobs, /api/queue/diagnostics) always show
+ * up-to-the-second job statuses and Instagram container metadata across Vercel containers.
+ */
+export async function refreshPublishJobsFromSupabase(workspaceId?: string): Promise<void> {
+  const admin = createSupabaseAdminClient();
+  if (!admin) return;
+  try {
+    let q = admin.from('publish_jobs').select('*').order('updated_at', { ascending: false }).limit(400);
+    if (workspaceId) q = q.eq('workspace_id', workspaceId);
+    const { data, error } = await q;
+    if (error || !Array.isArray(data) || data.length === 0) return;
+
+    const fallbackTs = new Date().toISOString();
+    db.exec('PRAGMA foreign_keys = OFF;');
+    try {
+      for (const pj of data as Array<Record<string, unknown>>) {
+        const providerMetaJson =
+          typeof pj.provider_metadata === 'string'
+            ? pj.provider_metadata
+            : JSON.stringify(pj.provider_metadata || {});
+        const tgEventsJson =
+          typeof pj.telegram_notified_events === 'string'
+            ? pj.telegram_notified_events
+            : JSON.stringify(pj.telegram_notified_events || []);
+        db.prepare(
+          `INSERT OR REPLACE INTO publish_jobs (
+            id, workspace_id, post_id, post_target_id, media_asset_id, social_account_id,
+            platform, status, processing_stage, progress_pct, idempotency_key, retry_count, max_retries,
+            scheduled_for, next_retry_at, external_container_id, external_container_status,
+            processing_started_at, last_checked_at, next_check_at, processing_attempts,
+            publish_submitted_at, locked_at, locked_by, worker_lock_expires_at,
+            started_at, completed_at, duration_ms, platform_post_id, published_url,
+            error_code, error_message, provider_metadata_json, telegram_notified_events_json,
+            created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          pj.id as string,
+          pj.workspace_id as string,
+          pj.post_id as string,
+          pj.post_target_id as string,
+          pj.media_asset_id as string,
+          pj.social_account_id as string,
+          pj.platform as string,
+          pj.status as string,
+          (pj.processing_stage as string) || (pj.status as string) || 'Queued',
+          Number(pj.progress_pct ?? 0),
+          pj.idempotency_key as string,
+          Number(pj.retry_count ?? 0),
+          Number(pj.max_retries ?? 3),
+          normalizeUtcIso(pj.scheduled_for) || fallbackTs,
+          normalizeUtcIso(pj.next_retry_at),
+          (pj.external_container_id as string) ?? null,
+          (pj.external_container_status as string) ?? null,
+          normalizeUtcIso(pj.processing_started_at),
+          normalizeUtcIso(pj.last_checked_at),
+          normalizeUtcIso(pj.next_check_at),
+          Number(pj.processing_attempts ?? 0),
+          normalizeUtcIso(pj.publish_submitted_at),
+          normalizeUtcIso(pj.locked_at),
+          (pj.locked_by as string) ?? null,
+          normalizeUtcIso(pj.worker_lock_expires_at),
+          normalizeUtcIso(pj.started_at),
+          normalizeUtcIso(pj.completed_at),
+          pj.duration_ms !== null && pj.duration_ms !== undefined ? Number(pj.duration_ms) : null,
+          (pj.platform_post_id as string) ?? null,
+          (pj.published_url as string) ?? null,
+          (pj.error_code as string) ?? null,
+          (pj.error_message as string) ?? null,
+          providerMetaJson,
+          tgEventsJson,
+          normalizeUtcIso(pj.created_at) || fallbackTs,
+          normalizeUtcIso(pj.updated_at) || fallbackTs
+        );
+      }
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON;');
+    }
+  } catch {
+    // Non-blocking refresh
+  }
+}
+

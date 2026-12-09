@@ -1,6 +1,10 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
+  Activity,
+  AlertTriangle,
   Calendar,
+  CheckCircle2,
+  Clock,
   ExternalLink,
   Play,
   RefreshCw,
@@ -9,15 +13,17 @@ import {
   XCircle,
 } from 'lucide-react';
 import { apiRequest, formatDateId } from '../api';
-import { PlatformIcon, platformLabel, StatusIndicator } from '../components/PlatformIcons';
-import type { PlatformId, PublishJob } from '../types';
+import { PlatformIcon, platformLabel, StatusIndicator, translateStatus } from '../components/PlatformIcons';
+import type { PlatformId, PublishJob, QueueDiagnostics, QueueRunSummary } from '../types';
 
 const STATUS_TABS = [
   'Semua',
   'Scheduled',
   'Queued',
-  'Uploading',
   'Processing',
+  'Publishing',
+  'Retry Scheduled',
+  'Uploading',
   'Published',
   'Failed',
   'Cancelled',
@@ -27,6 +33,7 @@ const STATUS_TABS = [
 
 export function QueuePage({ timezone }: { timezone: string }) {
   const [jobs, setJobs] = useState<PublishJob[]>([]);
+  const [diagnostics, setDiagnostics] = useState<QueueDiagnostics | null>(null);
   const [loading, setLoading] = useState(true);
   const [statusFilter, setStatusFilter] = useState<string>('Semua');
   const [platformFilter, setPlatformFilter] = useState<string>('all');
@@ -37,14 +44,18 @@ export function QueuePage({ timezone }: { timezone: string }) {
   const [rescheduleJob, setRescheduleJob] = useState<PublishJob | null>(null);
   const [rescheduleTime, setRescheduleTime] = useState('');
   const [busyMsg, setBusyMsg] = useState<string | null>(null);
+  const [runResultMsg, setRunResultMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const loadJobs = async () => {
     setLoading(true);
     setError(null);
     try {
-      const res = await apiRequest<{ jobs: PublishJob[] }>('/api/queue');
+      const res = await apiRequest<{ jobs: PublishJob[]; diagnostics?: QueueDiagnostics | null }>('/api/queue');
       setJobs(Array.isArray(res?.jobs) ? res.jobs : []);
+      if (res?.diagnostics !== undefined) {
+        setDiagnostics(res.diagnostics);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal memuat antrean.');
     } finally {
@@ -145,13 +156,27 @@ export function QueuePage({ timezone }: { timezone: string }) {
         <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
+            disabled={Boolean(busyMsg)}
             onClick={() =>
-              void runAction(
-                () => apiRequest('/api/queue/run-now', { method: 'POST' }).then(() => undefined),
-                'Memproses antrean aktif...'
-              )
+              void runAction(async () => {
+                setRunResultMsg(null);
+                const res = await apiRequest<{
+                  ok: boolean;
+                  summary: QueueRunSummary;
+                  diagnostics?: QueueDiagnostics | null;
+                }>('/api/queue/run-now', { method: 'POST' });
+                if (res?.diagnostics) {
+                  setDiagnostics(res.diagnostics);
+                }
+                if (res?.summary) {
+                  const s = res.summary;
+                  setRunResultMsg(
+                    `Worker selesai (${s.durationMs} md): ${s.claimed} diklaim, ${s.published} terbit, ${s.processing} diproses, ${s.retried} retry, ${s.failed} gagal${s.recovered > 0 ? `, ${s.recovered} lock dipulihkan` : ''}.`
+                  );
+                }
+              }, 'Menjalankan worker antrean (Super Admin)...')
             }
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-yellow-400 hover:bg-yellow-300 text-zinc-950 transition-colors"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-yellow-400 hover:bg-yellow-300 disabled:opacity-50 text-zinc-950 transition-colors"
           >
             <Play className="w-3.5 h-3.5" />
             <span>Jalankan Antrean Sekarang</span>
@@ -161,7 +186,7 @@ export function QueuePage({ timezone }: { timezone: string }) {
             onClick={loadJobs}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 hover:bg-zinc-100 dark:hover:bg-zinc-800"
           >
-            <RefreshCw className="w-3.5 h-3.5" />
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
             <span>Segarkan</span>
           </button>
         </div>
@@ -175,6 +200,131 @@ export function QueuePage({ timezone }: { timezone: string }) {
       {busyMsg && (
         <div className="p-3 rounded-xl bg-amber-50 dark:bg-yellow-950/20 border border-amber-200 dark:border-yellow-900 text-xs text-amber-800 dark:text-yellow-300">
           {busyMsg}
+        </div>
+      )}
+      {runResultMsg && !busyMsg && (
+        <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900 text-xs text-emerald-800 dark:text-emerald-300 flex items-center justify-between gap-2">
+          <span>{runResultMsg}</span>
+          <button
+            type="button"
+            onClick={() => setRunResultMsg(null)}
+            className="text-[11px] opacity-70 hover:opacity-100"
+          >
+            Tutup
+          </button>
+        </div>
+      )}
+
+      {/* Queue Worker Diagnostics Strip */}
+      {diagnostics && (
+        <div className="p-4 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 space-y-3">
+          <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-2">
+            <div className="flex items-start gap-2.5">
+              {diagnostics.workerHealth === 'healthy' ? (
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+              ) : diagnostics.workerHealth === 'delayed' ? (
+                <Clock className="w-4 h-4 text-amber-600 dark:text-yellow-400 shrink-0 mt-0.5" />
+              ) : (
+                <AlertTriangle className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
+              )}
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-semibold">
+                    Kesehatan Worker:{' '}
+                    {diagnostics.workerHealth === 'healthy'
+                      ? 'Sehat'
+                      : diagnostics.workerHealth === 'delayed'
+                        ? 'Tertunda'
+                        : diagnostics.workerHealth === 'stale'
+                          ? 'Terhenti / Perlu Perhatian'
+                          : 'Belum Pernah Berjalan'}
+                  </span>
+                  {diagnostics.lastWorkerRun && (
+                    <span className="text-[11px] font-mono-tabular text-zinc-500">
+                      ({diagnostics.lastWorkerRun.trigger_source} · {diagnostics.lastWorkerRun.duration_ms ?? 0} md)
+                    </span>
+                  )}
+                </div>
+                <p className="text-[11px] text-zinc-500 dark:text-zinc-400 mt-0.5">
+                  {diagnostics.healthMessage}
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] font-mono-tabular text-zinc-600 dark:text-zinc-400 shrink-0">
+              <span className="inline-flex items-center gap-1">
+                <Activity className="w-3.5 h-3.5 text-zinc-400" />
+                Eksekusi Terakhir:{' '}
+                <strong className="text-zinc-900 dark:text-zinc-200">
+                  {diagnostics.lastWorkerRun?.started_at
+                    ? formatDateId(diagnostics.lastWorkerRun.started_at, timezone)
+                    : 'Belum ada'}
+                </strong>
+              </span>
+              <span>
+                Perkiraan Berikutnya:{' '}
+                <strong className="text-zinc-900 dark:text-zinc-200">
+                  {diagnostics.nextExpectedRunAt
+                    ? formatDateId(diagnostics.nextExpectedRunAt, timezone)
+                    : '-'}
+                </strong>
+              </span>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-2 border-t border-zinc-200/70 dark:border-zinc-800">
+            <div className="px-3 py-2 rounded-lg bg-zinc-50 dark:bg-zinc-950 border border-zinc-200/70 dark:border-zinc-800/80">
+              <p className="text-[11px] text-zinc-500">Antrean & Terjadwal</p>
+              <p className="text-sm font-bold font-mono-tabular mt-0.5">
+                {diagnostics.counts.queued + diagnostics.counts.scheduled}
+                <span className="text-[11px] font-normal text-zinc-500 ml-1.5">
+                  ({diagnostics.counts.queued} antre · {diagnostics.counts.scheduled} jadwal)
+                </span>
+              </p>
+            </div>
+            <div className="px-3 py-2 rounded-lg bg-zinc-50 dark:bg-zinc-950 border border-zinc-200/70 dark:border-zinc-800/80">
+              <p className="text-[11px] text-zinc-500">Sedang Diproses</p>
+              <p className="text-sm font-bold font-mono-tabular mt-0.5 text-amber-700 dark:text-yellow-400">
+                {diagnostics.counts.processing}
+              </p>
+            </div>
+            <div
+              className={`px-3 py-2 rounded-lg border ${
+                diagnostics.counts.overdueRetries > 0
+                  ? 'bg-red-50/70 dark:bg-red-950/30 border-red-200 dark:border-red-900'
+                  : 'bg-zinc-50 dark:bg-zinc-950 border-zinc-200/70 dark:border-zinc-800/80'
+              }`}
+            >
+              <p className="text-[11px] text-zinc-500">Retry Terlambat</p>
+              <p
+                className={`text-sm font-bold font-mono-tabular mt-0.5 ${
+                  diagnostics.counts.overdueRetries > 0 ? 'text-red-600 dark:text-red-400' : ''
+                }`}
+              >
+                {diagnostics.counts.overdueRetries}
+                {diagnostics.counts.retryScheduled > 0 && (
+                  <span className="text-[11px] font-normal text-zinc-500 ml-1.5">
+                    / {diagnostics.counts.retryScheduled} retry
+                  </span>
+                )}
+              </p>
+            </div>
+            <div
+              className={`px-3 py-2 rounded-lg border ${
+                diagnostics.counts.staleJobs > 0
+                  ? 'bg-red-50/70 dark:bg-red-950/30 border-red-200 dark:border-red-900'
+                  : 'bg-zinc-50 dark:bg-zinc-950 border-zinc-200/70 dark:border-zinc-800/80'
+              }`}
+            >
+              <p className="text-[11px] text-zinc-500">Job Stale / Tertahan</p>
+              <p
+                className={`text-sm font-bold font-mono-tabular mt-0.5 ${
+                  diagnostics.counts.staleJobs > 0 ? 'text-red-600 dark:text-red-400' : ''
+                }`}
+              >
+                {diagnostics.counts.staleJobs}
+              </p>
+            </div>
+          </div>
         </div>
       )}
 
@@ -193,7 +343,7 @@ export function QueuePage({ timezone }: { timezone: string }) {
                   : 'bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100'
               }`}
             >
-              {tab === 'Semua' ? 'Semua' : tab}
+              {tab === 'Semua' ? 'Semua' : translateStatus(tab)}
             </button>
           );
         })}
@@ -328,8 +478,25 @@ export function QueuePage({ timezone }: { timezone: string }) {
                         </div>
                       </div>
                     </td>
-                    <td className="py-3 px-3 align-top font-mono-tabular text-zinc-600 dark:text-zinc-400 whitespace-nowrap">
-                      {formatDateId(job.scheduled_for, timezone)}
+                    <td className="py-3 px-3 align-top font-mono-tabular text-zinc-600 dark:text-zinc-400 whitespace-nowrap space-y-1">
+                      <div>{formatDateId(job.scheduled_for, timezone)}</div>
+                      {job.status === 'Retry Scheduled' && job.next_retry_at && (
+                        <div
+                          className={`text-[11px] ${
+                            new Date(job.next_retry_at).getTime() < Date.now() - 60_000
+                              ? 'text-red-600 dark:text-red-400 font-semibold'
+                              : 'text-amber-700 dark:text-yellow-400'
+                          }`}
+                        >
+                          Retry: {formatDateId(job.next_retry_at, timezone)}
+                          {new Date(job.next_retry_at).getTime() < Date.now() - 60_000 ? ' (Terlambat)' : ''}
+                        </div>
+                      )}
+                      {job.status === 'Processing' && job.next_check_at && (
+                        <div className="text-[11px] text-amber-700 dark:text-amber-400">
+                          Cek IG: {formatDateId(job.next_check_at, timezone)}
+                        </div>
+                      )}
                     </td>
                     <td className="py-3 px-3 align-top space-y-1">
                       <StatusIndicator status={job.status} />
@@ -340,6 +507,18 @@ export function QueuePage({ timezone }: { timezone: string }) {
                           Percobaan {job.retry_count}/{job.max_retries}
                         </span>
                       </div>
+                      {job.platform === 'instagram' &&
+                        (job.external_container_id || job.external_container_status) && (
+                          <div className="text-[11px] font-mono-tabular text-zinc-500 dark:text-zinc-400">
+                            IG Container: {job.external_container_status || 'IN_PROGRESS'}
+                            {job.external_container_id
+                              ? ` · …${job.external_container_id.slice(-8)}`
+                              : ''}
+                            {typeof job.processing_attempts === 'number' && job.processing_attempts > 0
+                              ? ` (${job.processing_attempts}x cek)`
+                              : ''}
+                          </div>
+                        )}
                     </td>
                     <td className="py-3 px-4 align-top text-right whitespace-nowrap space-x-2">
                       {job.published_url && /^https:\/\//i.test(job.published_url) && (
@@ -353,7 +532,7 @@ export function QueuePage({ timezone }: { timezone: string }) {
                           <ExternalLink className="w-3 h-3" />
                         </a>
                       )}
-                      {['Failed', 'Action Required', 'Draft'].includes(job.status) && (
+                      {['Failed', 'Action Required', 'Retry Scheduled', 'Draft'].includes(job.status) && (
                         <button
                           type="button"
                           onClick={() =>
@@ -371,7 +550,7 @@ export function QueuePage({ timezone }: { timezone: string }) {
                           <span>Ulangi</span>
                         </button>
                       )}
-                      {['Draft', 'Queued', 'Scheduled', 'Failed'].includes(job.status) && (
+                      {['Draft', 'Queued', 'Scheduled', 'Retry Scheduled', 'Failed'].includes(job.status) && (
                         <button
                           type="button"
                           onClick={() => {
@@ -389,7 +568,7 @@ export function QueuePage({ timezone }: { timezone: string }) {
                           <span>Jadwal</span>
                         </button>
                       )}
-                      {['Draft', 'Queued', 'Scheduled'].includes(job.status) && (
+                      {['Draft', 'Queued', 'Scheduled', 'Retry Scheduled'].includes(job.status) && (
                         <button
                           type="button"
                           onClick={() =>

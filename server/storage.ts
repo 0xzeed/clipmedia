@@ -163,7 +163,23 @@ export async function getTemporaryDownloadUrl(params: {
   objectKey: string;
   baseUrl: string;
   mediaAssetId: string;
+  expiresInSeconds?: number;
 }): Promise<string> {
+  const result = await getTemporaryDownloadUrlWithMeta(params);
+  return result.url;
+}
+
+export async function getTemporaryDownloadUrlWithMeta(params: {
+  storageProvider: string;
+  objectKey: string;
+  baseUrl: string;
+  mediaAssetId: string;
+  expiresInSeconds?: number;
+}): Promise<{ url: string; expiresInSeconds: number; expiresAt: string }> {
+  // Default 2 hours (7200s); callers like Instagram Reels pass 14400s (4 hours)
+  // so Meta's async fetcher & transcoder never encounter mid-processing URL expiration.
+  const ttl = Math.max(300, Math.min(86400, Math.floor(params.expiresInSeconds ?? 7200)));
+  const expiresAt = new Date(Date.now() + ttl * 1000).toISOString();
   if (params.storageProvider === 'r2') {
     const client = createR2Client();
     const bucket = process.env.R2_BUCKET_NAME!.trim();
@@ -171,9 +187,14 @@ export async function getTemporaryDownloadUrl(params: {
       Bucket: bucket,
       Key: params.objectKey,
     });
-    return getSignedUrl(client, command, { expiresIn: 3600 });
+    const url = await getSignedUrl(client, command, { expiresIn: ttl });
+    return { url, expiresInSeconds: ttl, expiresAt };
   }
-  return `${params.baseUrl}/api/media/preview/${encodeURIComponent(params.mediaAssetId)}`;
+  return {
+    url: `${params.baseUrl}/api/media/preview/${encodeURIComponent(params.mediaAssetId)}`,
+    expiresInSeconds: ttl,
+    expiresAt,
+  };
 }
 
 export async function deleteStoredObject(params: {
