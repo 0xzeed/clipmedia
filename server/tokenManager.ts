@@ -59,6 +59,26 @@ export type AccountConnectionStatus =
   | 'Approval Required'
   | 'Error';
 
+export type AccountTokenHealthState =
+  | 'connected_valid'
+  | 'expired_refreshable'
+  | 'refresh_failed'
+  | 'reconnection_required'
+  | 'policy_restricted';
+
+export interface AccountTokenHealthInfo {
+  state: AccountTokenHealthState;
+  label: string;
+  effectiveStatus: AccountConnectionStatus;
+  accessTokenExpired: boolean;
+  hasRefreshToken: boolean;
+  refreshTokenExpired: boolean;
+  autoRefreshable: boolean;
+  policyRestricted: boolean;
+  policyNote: string | null;
+  lastError: string | null;
+}
+
 export type IntegrationStatus =
   | 'Not Configured'
   | 'Configured'
@@ -356,6 +376,175 @@ export function resolveEffectiveAccountStatus(
     return connectionStatus as AccountConnectionStatus;
   }
   return 'Error';
+}
+
+/**
+ * Accurately evaluates the live authentication & token health state of a connected
+ * social account by combining stored status, access/refresh token expiry timestamps,
+ * refresh error diagnostics, and platform policy restrictions (e.g. TikTok Sandbox).
+ *
+ * Explicitly distinguishes:
+ * - connected_valid       : OAuth connected and access token has not expired.
+ * - expired_refreshable   : Access token passed token_expires_at, but a valid refresh
+ *                           token exists so Token Manager will refresh automatically.
+ * - refresh_failed        : Last token refresh attempt failed (transient/provider error).
+ * - reconnection_required : Missing/expired/revoked refresh token or revoked consent.
+ * - policy_restricted     : OAuth auth is valid, but platform policy (e.g. TikTok Sandbox /
+ *                           unaudited client) restricts public posting — NOT an auth error.
+ */
+export function evaluateAccountTokenHealth(params: {
+  platform: PlatformType | string;
+  connectionStatus: string;
+  tokenExpiresAt?: string | null;
+  lastError?: string | null;
+  metadataInput?: unknown;
+  credential?: {
+    hasRefreshToken: boolean;
+    expiresAt?: string | null;
+    refreshExpiresAt?: string | null;
+  } | null;
+  integrationConfigMetadata?: unknown;
+  nowMs?: number;
+}): AccountTokenHealthInfo {
+  const now = params.nowMs ?? Date.now();
+  const baseStatus = resolveEffectiveAccountStatus(params.connectionStatus, params.metadataInput);
+  const meta = safeJsonObject(params.metadataInput);
+  const intMeta = safeJsonObject(params.integrationConfigMetadata);
+
+  const effectiveExpiresIso = params.credential?.expiresAt || params.tokenExpiresAt || null;
+  const accessExpMs = parseIsoMs(effectiveExpiresIso);
+  const accessTokenExpired = accessExpMs > 0 && accessExpMs <= now;
+
+  const hasRefreshToken = Boolean(params.credential?.hasRefreshToken);
+  const refreshExpMs = parseIsoMs(params.credential?.refreshExpiresAt);
+  const refreshTokenExpired = refreshExpMs > 0 && refreshExpMs <= now;
+
+  const platformStr = String(params.platform || '').toLowerCase();
+  const supportsRefreshToken = platformStr === 'youtube' || platformStr === 'tiktok';
+  const autoRefreshable = supportsRefreshToken && hasRefreshToken && !refreshTokenExpired;
+
+  const lastErrorStr = (params.lastError || (typeof meta.last_refresh_error === 'string' ? meta.last_refresh_error : '') || '').trim();
+  const isPolicyErrorText = /TIKTOK_SANDBOX_OR_POLICY|unaudited_client_can_only_post_to_private_accounts/i.test(
+    `${lastErrorStr} ${String(meta.last_policy_error || '')}`
+  );
+  const isTikTokSandbox =
+    platformStr === 'tiktok' &&
+    (String(meta.tiktok_environment || '').toLowerCase() === 'sandbox' ||
+      String(intMeta.tiktok_environment || '').toLowerCase() === 'sandbox' ||
+      Boolean(meta.tiktok_publish_policy_restricted) ||
+      isPolicyErrorText);
+
+  const policyRestricted = isTikTokSandbox;
+  const policyNote = policyRestricted
+    ? 'Terbatas Kebijakan Platform TikTok (Sandbox / Unaudited Client — publikasi publik dibatasi oleh TikTok, autentikasi OAuth tetap valid).'
+    : null;
+
+  // 1. Explicit reconnection / disconnection / permission revocation
+  if (
+    baseStatus === 'Reconnection Required' ||
+    baseStatus === 'Disconnected' ||
+    baseStatus === 'Insufficient Permissions'
+  ) {
+    return {
+      state: 'reconnection_required',
+      label: baseStatus === 'Insufficient Permissions' ? 'Izin Tidak Mencukupi' : 'Perlu Hubungkan Ulang',
+      effectiveStatus: baseStatus,
+      accessTokenExpired,
+      hasRefreshToken,
+      refreshTokenExpired,
+      autoRefreshable: false,
+      policyRestricted,
+      policyNote,
+      lastError: lastErrorStr || null,
+    };
+  }
+
+  // 2. Refresh token itself has expired on a refresh-based platform, or access token expired without any refresh token
+  if (accessTokenExpired && !autoRefreshable) {
+    return {
+      state: 'reconnection_required',
+      label: 'Perlu Hubungkan Ulang (Token Kedaluwarsa)',
+      effectiveStatus: 'Reconnection Required',
+      accessTokenExpired: true,
+      hasRefreshToken,
+      refreshTokenExpired,
+      autoRefreshable: false,
+      policyRestricted,
+      policyNote,
+      lastError:
+        lastErrorStr ||
+        (refreshTokenExpired
+          ? 'Refresh token telah kedaluwarsa. Hubungkan ulang akun.'
+          : 'Access token kedaluwarsa dan tidak memiliki refresh token aktif.'),
+    };
+  }
+
+  // 3. Last refresh explicitly failed (non-policy error)
+  if (
+    (baseStatus === 'Error' || (baseStatus === 'Token Expired' && Boolean(lastErrorStr))) &&
+    !isPolicyErrorText
+  ) {
+    return {
+      state: 'refresh_failed',
+      label: 'Gagal Refresh Token',
+      effectiveStatus: baseStatus === 'Error' ? 'Error' : 'Token Expired',
+      accessTokenExpired,
+      hasRefreshToken,
+      refreshTokenExpired,
+      autoRefreshable,
+      policyRestricted,
+      policyNote,
+      lastError: lastErrorStr || 'Gagal menyegarkan token akses platform.',
+    };
+  }
+
+  // 4. Access token passed expiry, but valid refresh token exists -> honest 'expired_refreshable'
+  if (accessTokenExpired && autoRefreshable) {
+    return {
+      state: 'expired_refreshable',
+      label: policyRestricted
+        ? 'Token Kedaluwarsa (Auto-Refresh Siap · Kebijakan Sandbox)'
+        : 'Token Kedaluwarsa (Auto-Refresh Siap)',
+      effectiveStatus: 'Token Expired',
+      accessTokenExpired: true,
+      hasRefreshToken: true,
+      refreshTokenExpired: false,
+      autoRefreshable: true,
+      policyRestricted,
+      policyNote,
+      lastError: isPolicyErrorText ? null : lastErrorStr || null,
+    };
+  }
+
+  // 5. Auth is connected & valid, but platform policy restricts publishing (e.g. TikTok Sandbox)
+  if (policyRestricted) {
+    return {
+      state: 'policy_restricted',
+      label: 'Terhubung · Terbatas Kebijakan Platform',
+      effectiveStatus: 'Connected',
+      accessTokenExpired: false,
+      hasRefreshToken,
+      refreshTokenExpired,
+      autoRefreshable,
+      policyRestricted: true,
+      policyNote,
+      lastError: null,
+    };
+  }
+
+  // 6. Connected and valid
+  return {
+    state: 'connected_valid',
+    label: 'Terhubung & Valid',
+    effectiveStatus: baseStatus === 'Refreshing Token' ? 'Refreshing Token' : 'Connected',
+    accessTokenExpired: false,
+    hasRefreshToken,
+    refreshTokenExpired,
+    autoRefreshable,
+    policyRestricted: false,
+    policyNote: null,
+    lastError: null,
+  };
 }
 
 export function resolveEffectiveIntegrationStatus(

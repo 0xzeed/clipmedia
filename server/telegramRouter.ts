@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { db, getTrustedProductionUrl, nowIso, normalizeUtcIso } from './db.ts';
+import { db, getTrustedProductionUrl, newId, nowIso, normalizeUtcIso } from './db.ts';
 import { decryptSecret, encryptSecret, maskSecret } from './crypto.ts';
 import { createSupabaseAdminClient, sanitizeSupabaseErrorMessage } from './supabase.ts';
 import { hydrateTelegramRouterConfigLocally, refreshTelegramRouterFromSupabase } from './sync.ts';
@@ -582,6 +582,164 @@ function splitTelegramChunks(text: string, maxLen = 3900): string[] {
   return chunks;
 }
 
+async function enqueueTelegramOutbox(params: {
+  workspaceId: string;
+  agentId?: string | null;
+  taskId?: string | null;
+  chatId: string;
+  method: 'sendMessage' | 'editMessageText';
+  payload: Record<string, unknown>;
+  lastError: string;
+}): Promise<string> {
+  const id = newId();
+  const ts = nowIso();
+  const nextRetry = new Date(Date.now() + 30_000).toISOString();
+
+  db.prepare(
+    `INSERT INTO telegram_outbound_outbox (
+      id, workspace_id, agent_id, task_id, chat_id, method, payload_json,
+      status, attempt_count, max_attempts, next_retry_at, last_error, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 1, 5, ?, ?, ?, ?)`
+  ).run(
+    id,
+    params.workspaceId,
+    params.agentId ?? null,
+    params.taskId ?? null,
+    params.chatId,
+    params.method,
+    JSON.stringify(params.payload),
+    nextRetry,
+    params.lastError,
+    ts,
+    ts
+  );
+
+  const admin = createSupabaseAdminClient();
+  if (admin) {
+    try {
+      await admin.from('telegram_outbound_outbox').insert({
+        id,
+        workspace_id: params.workspaceId,
+        agent_id: params.agentId ?? null,
+        task_id: params.taskId ?? null,
+        chat_id: params.chatId,
+        method: params.method,
+        payload: params.payload,
+        status: 'pending',
+        attempt_count: 1,
+        max_attempts: 5,
+        next_retry_at: nextRetry,
+        last_error: params.lastError,
+        created_at: ts,
+        updated_at: ts,
+      });
+    } catch {
+      // non-blocking if Migration 009 not yet applied
+    }
+  }
+  return id;
+}
+
+/**
+ * Safely replays transiently failed outgoing Telegram Router messages (e.g. after 429 or network timeout).
+ */
+export async function processPendingTelegramOutbox(workspaceId?: string): Promise<{
+  processed: number;
+  sent: number;
+  failed: number;
+}> {
+  const ts = nowIso();
+  const rows = (
+    workspaceId
+      ? db
+          .prepare(
+            `SELECT * FROM telegram_outbound_outbox
+             WHERE workspace_id = ? AND status = 'pending' AND next_retry_at <= ?
+             ORDER BY next_retry_at ASC LIMIT 20`
+          )
+          .all(workspaceId, ts)
+      : db
+          .prepare(
+            `SELECT * FROM telegram_outbound_outbox
+             WHERE status = 'pending' AND next_retry_at <= ?
+             ORDER BY next_retry_at ASC LIMIT 20`
+          )
+          .all(ts)
+  ) as Array<{
+    id: string;
+    workspace_id: string;
+    chat_id: string;
+    method: 'sendMessage' | 'editMessageText';
+    payload_json: string;
+    attempt_count: number;
+    max_attempts: number;
+  }>;
+
+  let sent = 0;
+  let failed = 0;
+  const admin = createSupabaseAdminClient();
+
+  for (const row of rows) {
+    const bot = getWorkspaceTelegramBotToken(row.workspace_id);
+    if (!bot.botToken) continue;
+    let payload: Record<string, unknown> = {};
+    try {
+      payload = JSON.parse(row.payload_json || '{}') as Record<string, unknown>;
+    } catch {
+      payload = {};
+    }
+    const res = await callRouterTelegramApi<{ message_id?: number }>(
+      bot.botToken,
+      row.method,
+      payload
+    );
+    const now = nowIso();
+    if (res.ok) {
+      const msgId = res.result?.message_id ? Number(res.result.message_id) : null;
+      db.prepare(
+        `UPDATE telegram_outbound_outbox
+         SET status = 'sent', telegram_message_id = ?, last_error = NULL, updated_at = ?
+         WHERE id = ?`
+      ).run(msgId, now, row.id);
+      if (admin) {
+        await admin
+          .from('telegram_outbound_outbox')
+          .update({ status: 'sent', telegram_message_id: msgId, last_error: null, updated_at: now })
+          .eq('id', row.id)
+          .then(() => undefined, () => undefined);
+      }
+      sent += 1;
+    } else {
+      const nextAttempt = row.attempt_count + 1;
+      const exhausted = nextAttempt >= row.max_attempts;
+      const backoffSec = Math.min(900, 30 * Math.pow(2, nextAttempt - 1));
+      const nextRetryAt = new Date(Date.now() + backoffSec * 1000).toISOString();
+      const errText = res.description || `HTTP ${res.status}`;
+      db.prepare(
+        `UPDATE telegram_outbound_outbox
+         SET status = ?, attempt_count = ?, next_retry_at = ?, last_error = ?, updated_at = ?
+         WHERE id = ?`
+      ).run(exhausted ? 'failed' : 'pending', nextAttempt, nextRetryAt, errText, now, row.id);
+      if (admin) {
+        await admin
+          .from('telegram_outbound_outbox')
+          .update({
+            status: exhausted ? 'failed' : 'pending',
+            attempt_count: nextAttempt,
+            next_retry_at: nextRetryAt,
+            last_error: errText,
+            updated_at: now,
+          })
+          .eq('id', row.id)
+          .then(() => undefined, () => undefined);
+      }
+      failed += 1;
+    }
+  }
+
+  return { processed: rows.length, sent, failed };
+}
+
 export async function sendRouterTelegramMessage(params: {
   workspaceId: string;
   chatId: string;
@@ -589,7 +747,8 @@ export async function sendRouterTelegramMessage(params: {
   inlineKeyboard?: InlineButton[][];
   replyToMessageId?: number | null;
   parseMode?: 'HTML' | null;
-}): Promise<{ ok: boolean; messageId?: number; error?: string }> {
+  outboxMeta?: { agentId?: string | null; taskId?: string | null };
+}): Promise<{ ok: boolean; messageId?: number; outboxId?: string; error?: string }> {
   const bot = getWorkspaceTelegramBotToken(params.workspaceId);
   if (!bot.botToken) {
     return { ok: false, error: 'Bot Token Telegram belum dikonfigurasi.' };
@@ -621,7 +780,20 @@ export async function sendRouterTelegramMessage(params: {
       payload
     );
     if (!res.ok) {
-      return { ok: false, error: res.description || 'Gagal mengirim pesan Telegram.' };
+      const errMsg = res.description || 'Gagal mengirim pesan Telegram.';
+      let outboxId: string | undefined;
+      if (params.outboxMeta) {
+        outboxId = await enqueueTelegramOutbox({
+          workspaceId: params.workspaceId,
+          agentId: params.outboxMeta.agentId,
+          taskId: params.outboxMeta.taskId,
+          chatId: params.chatId,
+          method: 'sendMessage',
+          payload,
+          lastError: errMsg,
+        });
+      }
+      return { ok: false, outboxId, error: errMsg };
     }
     if (res.result?.message_id) {
       lastMessageId = Number(res.result.message_id);
@@ -747,6 +919,7 @@ export async function deliverAgentInputRequestToTelegram(params: {
     chatId: params.task.telegram_chat_id,
     text,
     replyToMessageId: params.task.telegram_message_id,
+    outboxMeta: { agentId: params.agent.id, taskId: params.task.id },
     inlineKeyboard: [[{ text: '🛑 Batalkan Tugas', callback_data: `task:cancel:${params.task.id}` }]],
   });
 
@@ -819,6 +992,7 @@ export async function deliverAgentResultToTelegram(params: {
     chatId: params.task.telegram_chat_id,
     text: lines.join('\n'),
     replyToMessageId: params.task.telegram_message_id,
+    outboxMeta: { agentId: params.agent.id, taskId: params.task.id },
     inlineKeyboard: [
       [
         { text: `📌 Menu ${params.agent.name}`, callback_data: `agent:menu:${params.agent.id}` },
@@ -866,6 +1040,7 @@ export async function deliverAgentErrorToTelegram(params: {
     chatId: params.task.telegram_chat_id,
     text,
     replyToMessageId: params.task.telegram_message_id,
+    outboxMeta: { agentId: params.agent.id, taskId: params.task.id },
     inlineKeyboard: [[{ text: '🏠 Menu Utama', callback_data: 'menu:main' }]],
   });
 }
@@ -906,6 +1081,7 @@ export async function deliverPublishingApprovalToTelegram(params: {
     workspaceId: params.workspaceId,
     chatId: params.approval.telegram_chat_id,
     text,
+    outboxMeta: { agentId: params.agent.id, taskId: params.approval.task_id },
     inlineKeyboard: [
       [
         { text: '✅ Setujui Publikasi', callback_data: `approval:approve:${params.approval.id}` },
@@ -1718,27 +1894,50 @@ export async function handleIncomingTelegramWebhookUpdate(params: {
     };
   }
 
-  // 5. Handle Inline Keyboard Callbacks (deterministic, zero AI tokens)
-  if (cb) {
-    return handleCallbackQuery({
-      workspaceId: params.workspaceId,
-      chatId,
-      userId,
-      callbackQueryId: cb.id,
-      messageId: cb.message?.message_id ?? null,
-      data: String(cb.data || ''),
-    });
-  }
+  // 5 & 6. Process update; if persistent DB write fails, rollback update_id dedup and return 503
+  // so Telegram retries automatically without silently losing the user's message!
+  try {
+    if (cb) {
+      return await handleCallbackQuery({
+        workspaceId: params.workspaceId,
+        chatId,
+        userId,
+        callbackQueryId: cb.id,
+        messageId: cb.message?.message_id ?? null,
+        data: String(cb.data || ''),
+      });
+    }
 
-  // 6. Handle Text / Command / Natural Language Message
-  if (msg) {
-    return handleIncomingMessage({
-      workspaceId: params.workspaceId,
-      routerRow,
-      chatId,
-      userId,
-      message: msg,
-    });
+    if (msg) {
+      return await handleIncomingMessage({
+        workspaceId: params.workspaceId,
+        routerRow,
+        chatId,
+        userId,
+        message: msg,
+      });
+    }
+  } catch (err) {
+    // Rollback dedup entry so Telegram retry is NOT dropped as duplicate
+    db.prepare(`DELETE FROM telegram_update_dedup WHERE workspace_id = ? AND update_id = ?`).run(
+      params.workspaceId,
+      update.update_id
+    );
+    const admin = createSupabaseAdminClient();
+    if (admin) {
+      await admin
+        .from('telegram_update_dedup')
+        .delete()
+        .eq('workspace_id', params.workspaceId)
+        .eq('update_id', update.update_id)
+        .then(() => undefined, () => undefined);
+    }
+    return {
+      httpStatus: 503,
+      ok: false,
+      handled: false,
+      reason: err instanceof Error ? err.message : 'persistence_failed_retry_later',
+    };
   }
 
   return { httpStatus: 200, ok: true, handled: false, ignored: true, reason: 'empty_update' };
@@ -2359,6 +2558,7 @@ async function handleIncomingMessage(params: {
       contextSnapshot: contextMessages,
       maxAttempts: routerRow.max_task_attempts || 3,
       idempotencyKey: `tg-msg:${chatId}:${message.message_id}`,
+      strictPersistence: true,
     });
     task = created.task;
   }

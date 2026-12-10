@@ -87,6 +87,7 @@ import {
   handleIncomingTelegramWebhookUpdate,
   saveTelegramRouterConfig,
 } from '../telegramRouter.ts';
+import { verifySignedLocalAttachmentQuery } from '../telegramAttachments.ts';
 import {
   deriveInternalTitle,
   normalizeAndDeduplicateHashtags,
@@ -164,6 +165,7 @@ import {
   testTelegramConnection,
 } from '../telegram.ts';
 import {
+  evaluateAccountTokenHealth,
   isAccountQueueEligible,
   persistIntegrationConfigAuthoritative,
   recomputeIntegrationSummaryStatus,
@@ -173,6 +175,10 @@ import {
   syncAuthoritativeOAuthStateFromSupabase,
   validateAccountConnection,
 } from '../tokenManager.ts';
+import {
+  executeLegacyAgentMigration,
+  scanLegacyRecordsForAgent,
+} from '../legacyMigration.ts';
 
 interface AuthedRequest extends Request {
   session?: SessionPayload;
@@ -1382,6 +1388,42 @@ export function createAppRouter(): express.Router {
 
   router.post('/telegram/webhook/:workspaceId', handleTelegramWebhookRoute);
   router.post('/telegram/webhook', handleTelegramWebhookRoute);
+
+  // Signed temporary local Telegram attachment download (used only when R2 is unconfigured)
+  router.get('/telegram/attachments/:cacheId', (req, res) => {
+    const cacheId = String(req.params.cacheId || '').trim();
+    if (!verifySignedLocalAttachmentQuery(cacheId, req.query.exp, req.query.sig)) {
+      res.status(401).json({ error: 'Tautan unduhan lampiran tidak valid atau sudah kedaluwarsa.' });
+      return;
+    }
+    const row = db
+      .prepare(
+        `SELECT object_key, original_filename, mime_type, deleted_at, expires_at
+         FROM telegram_attachment_cache WHERE id = ? LIMIT 1`
+      )
+      .get(cacheId) as
+      | {
+          object_key: string;
+          original_filename: string;
+          mime_type: string;
+          deleted_at: string | null;
+          expires_at: string;
+        }
+      | undefined;
+    if (!row || row.deleted_at || row.expires_at <= nowIso()) {
+      res.status(404).json({ error: 'Lampiran sementara tidak ditemukan atau sudah kedaluwarsa.' });
+      return;
+    }
+    const localPath = resolveSafeLocalPath(row.object_key);
+    if (!fs.existsSync(localPath)) {
+      res.status(404).json({ error: 'Berkas lampiran tidak ditemukan pada penyimpanan lokal.' });
+      return;
+    }
+    res.setHeader('Content-Type', row.mime_type || 'application/octet-stream');
+    res.setHeader('Content-Disposition', `attachment; filename="${row.original_filename}"`);
+    res.setHeader('Cache-Control', 'private, max-age=300');
+    fs.createReadStream(localPath).pipe(res);
+  });
 
   // =========================================================================
   // PROTECTED WORKSPACE ROUTES
@@ -4103,6 +4145,26 @@ export function createAppRouter(): express.Router {
     }>;
     const jobCountsMap = new Map(jobCountsRows.map((r) => [r.social_account_id, r]));
 
+    const credRows = db
+      .prepare(
+        `SELECT social_account_id,
+                CASE WHEN refresh_token_encrypted IS NOT NULL AND refresh_token_encrypted != '' THEN 1 ELSE 0 END AS has_refresh,
+                expires_at, refresh_expires_at
+         FROM oauth_credentials WHERE workspace_id = ?`
+      )
+      .all(wsId) as Array<{
+      social_account_id: string;
+      has_refresh: number;
+      expires_at: string | null;
+      refresh_expires_at: string | null;
+    }>;
+    const credMap = new Map(credRows.map((c) => [c.social_account_id, c]));
+
+    const intMetaRows = db
+      .prepare(`SELECT platform, config_metadata_json FROM integration_configs WHERE workspace_id = ?`)
+      .all(wsId) as Array<{ platform: string; config_metadata_json: string }>;
+    const intMetaMap = new Map(intMetaRows.map((i) => [i.platform, i.config_metadata_json]));
+
     const accounts = rawAccounts.map((a) => {
       const accId = String(a.id);
       const accGroups = groupsByAccount.get(accId) || [];
@@ -4112,6 +4174,22 @@ export function createAppRouter(): express.Router {
         (ag) => ag.allowedAccountIds.includes(accId) || ag.allowedGroupIds.some((gid) => accGroupIdSet.has(gid))
       );
       const jc = jobCountsMap.get(accId);
+      const cred = credMap.get(accId);
+      const tokenHealth = evaluateAccountTokenHealth({
+        platform: String(a.platform),
+        connectionStatus: String(a.connection_status || 'Error'),
+        tokenExpiresAt: (a.token_expires_at as string | null) ?? null,
+        lastError: (a.last_error as string | null) ?? null,
+        metadataInput: a.metadata_json,
+        credential: cred
+          ? {
+              hasRefreshToken: Boolean(cred.has_refresh),
+              expiresAt: cred.expires_at,
+              refreshExpiresAt: cred.refresh_expires_at,
+            }
+          : null,
+        integrationConfigMetadata: intMetaMap.get(String(a.platform)),
+      });
       return {
         id: accId,
         platform: a.platform,
@@ -4119,7 +4197,8 @@ export function createAppRouter(): express.Router {
         username: a.username,
         display_name: a.display_name,
         profile_picture_url: a.profile_picture_url,
-        connection_status: resolveEffectiveAccountStatus(String(a.connection_status || 'Error'), a.metadata_json),
+        connection_status: tokenHealth.effectiveStatus,
+        token_health: tokenHealth,
         is_default: a.is_default,
         token_expires_at: a.token_expires_at,
         last_synced_at: a.last_synced_at,
@@ -4150,9 +4229,15 @@ export function createAppRouter(): express.Router {
       return {
         ...g,
         memberIds: activeMemberIds,
-        connectedAccountCount: activeMemberIds.filter(
-          (id) => activeAccountMap.get(id)?.connection_status === 'Connected'
-        ).length,
+        connectedAccountCount: activeMemberIds.filter((id) => {
+          const acc = activeAccountMap.get(id);
+          if (!acc) return false;
+          return (
+            acc.token_health.state === 'connected_valid' ||
+            acc.token_health.state === 'expired_refreshable' ||
+            acc.token_health.state === 'policy_restricted'
+          );
+        }).length,
         associatedAgents,
       };
     });
@@ -6102,6 +6187,69 @@ export function createAppRouter(): express.Router {
     }
     const connectorGuide = generateMuseConnectorGuide({ agent: detail.agent, apiBaseUrl });
     res.json({ ok: true, agentName: detail.agent.name, connectorGuide });
+  });
+
+  // =========================================================================
+  // LEGACY AGENT DATA MIGRATION (SUPER ADMIN ONLY — SAFE, IDEMPOTENT, AUDITED)
+  // =========================================================================
+  router.get('/agents/:id/legacy-migration/scan', async (req: AuthedRequest, res) => {
+    const idCheck = uuidParamSchema.safeParse(req.params.id);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'ID AI Agent tidak valid.' });
+      return;
+    }
+    try {
+      const result = await scanLegacyRecordsForAgent({
+        workspaceId: req.session!.workspaceId,
+        agentId: idCheck.data,
+      });
+      if (!result.ok) {
+        res.status(result.httpStatus).json({ error: result.error, errorCode: result.errorCode });
+        return;
+      }
+      res.json(result.scan);
+    } catch (err) {
+      res.status(500).json({ error: sanitizeAgentError(err, 'Gagal memindai data historis agen.') });
+    }
+  });
+
+  router.post('/agents/:id/legacy-migration/execute', async (req: AuthedRequest, res) => {
+    const idCheck = uuidParamSchema.safeParse(req.params.id);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'ID AI Agent tidak valid.' });
+      return;
+    }
+    const bodySchema = z.object({
+      mediaAssetIds: z.array(z.string().uuid()).optional().default([]),
+      postIds: z.array(z.string().uuid()).optional().default([]),
+      publishJobIds: z.array(z.string().uuid()).optional().default([]),
+      includeRelatedRecords: z.boolean().optional().default(true),
+      allowAmbiguous: z.boolean().optional().default(false),
+    });
+    const parsed = bodySchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Payload migrasi data lama tidak valid.', details: parsed.error.flatten() });
+      return;
+    }
+    try {
+      const result = await executeLegacyAgentMigration({
+        workspaceId: req.session!.workspaceId,
+        agentId: idCheck.data,
+        actorId: req.session!.userId,
+        mediaAssetIds: parsed.data.mediaAssetIds,
+        postIds: parsed.data.postIds,
+        publishJobIds: parsed.data.publishJobIds,
+        includeRelatedRecords: parsed.data.includeRelatedRecords,
+        allowAmbiguous: parsed.data.allowAmbiguous,
+      });
+      if (!result.ok) {
+        res.status(result.httpStatus).json({ error: result.error, errorCode: result.errorCode });
+        return;
+      }
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ error: sanitizeAgentError(err, 'Gagal menjalankan migrasi data lama.') });
+    }
   });
 
   return router;

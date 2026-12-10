@@ -118,6 +118,26 @@ export interface IntegrationItem {
   updatedAt: string | null;
 }
 
+export type AccountTokenHealthState =
+  | 'connected_valid'
+  | 'expired_refreshable'
+  | 'refresh_failed'
+  | 'reconnection_required'
+  | 'policy_restricted';
+
+export interface AccountTokenHealthInfo {
+  state: AccountTokenHealthState;
+  label: string;
+  effectiveStatus: string;
+  accessTokenExpired: boolean;
+  hasRefreshToken: boolean;
+  refreshTokenExpired: boolean;
+  autoRefreshable: boolean;
+  policyRestricted: boolean;
+  policyNote: string | null;
+  lastError: string | null;
+}
+
 export interface SocialAccount {
   id: string;
   platform: PlatformId;
@@ -126,6 +146,7 @@ export interface SocialAccount {
   display_name: string;
   profile_picture_url: string | null;
   connection_status: string;
+  token_health?: AccountTokenHealthInfo;
   is_default: number;
   token_expires_at: string | null;
   last_synced_at: string | null;
@@ -353,6 +374,131 @@ export interface TelegramConversationSessionItem {
     content: string;
     created_at: string;
   }>;
+}
+
+export interface LegacyOwnershipEvidence {
+  code: string;
+  label: string;
+  strength: 'strong' | 'supporting' | 'warning';
+}
+
+export interface LegacyMediaCandidateItem {
+  id: string;
+  original_filename: string;
+  title: string | null;
+  caption: string;
+  hashtags: string;
+  source_type: string;
+  api_key_id: string | null;
+  file_size_bytes: number;
+  status: string;
+  storage_status: string;
+  created_at: string;
+  relatedPostCount: number;
+  relatedJobCount: number;
+  targetAccountNames: string[];
+  bucket: 'verified' | 'ambiguous';
+  evidence: LegacyOwnershipEvidence[];
+}
+
+export interface LegacyPostCandidateItem {
+  id: string;
+  media_asset_id: string;
+  title: string;
+  universal_caption: string;
+  hashtags: string;
+  source_type: string;
+  api_key_id: string | null;
+  schedule_mode: string;
+  scheduled_at: string | null;
+  created_at: string;
+  jobCount: number;
+  targetAccounts: Array<{ id: string; platform: string; display_name: string }>;
+  bucket: 'verified' | 'ambiguous';
+  evidence: LegacyOwnershipEvidence[];
+}
+
+export interface LegacyJobCandidateItem {
+  id: string;
+  post_id: string;
+  media_asset_id: string;
+  social_account_id: string;
+  platform: PlatformId;
+  account_name: string;
+  status: string;
+  scheduled_for: string;
+  published_url: string | null;
+  completed_at: string | null;
+  created_at: string;
+  post_title: string;
+  source_type: string;
+  api_key_id: string | null;
+  bucket: 'verified' | 'ambiguous';
+  evidence: LegacyOwnershipEvidence[];
+}
+
+export interface LegacyMigrationAuditItem {
+  id: string;
+  actor_id: string | null;
+  status: string;
+  summary: string;
+  details: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface LegacyMigrationScanResponse {
+  agent: {
+    id: string;
+    name: string;
+    slug: string;
+    linkedApiKeys: Array<{ id: string; name: string; key_prefix: string; created_at: string }>;
+    allowedAccountCount: number;
+  };
+  scannedAt: string;
+  summary: {
+    verifiedMediaCount: number;
+    ambiguousMediaCount: number;
+    verifiedPostsCount: number;
+    ambiguousPostsCount: number;
+    verifiedJobsCount: number;
+    ambiguousJobsCount: number;
+    protectedManualMediaCount: number;
+    protectedManualPostsCount: number;
+    protectedManualJobsCount: number;
+    alreadyAssignedMediaCount: number;
+    alreadyAssignedJobsCount: number;
+  };
+  media: LegacyMediaCandidateItem[];
+  posts: LegacyPostCandidateItem[];
+  jobs: LegacyJobCandidateItem[];
+  auditLogs: LegacyMigrationAuditItem[];
+}
+
+export interface LegacyMigrationExecuteResponse {
+  ok: true;
+  agentId: string;
+  agentName: string;
+  migrated: {
+    mediaCount: number;
+    postsCount: number;
+    jobsCount: number;
+    mediaIds: string[];
+    postIds: string[];
+    jobIds: string[];
+  };
+  alreadyAssigned: {
+    mediaCount: number;
+    postsCount: number;
+    jobsCount: number;
+  };
+  skipped: {
+    manualProtectedCount: number;
+    otherAgentOwnedCount: number;
+    ambiguousUnconfirmedCount: number;
+    notFoundCount: number;
+  };
+  auditLogId: string;
+  summary: string;
 }
 
 export interface PublishJob {

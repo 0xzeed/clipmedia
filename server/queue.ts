@@ -38,6 +38,8 @@ import {
   notifyTelegramPublishingStarted,
   notifyTelegramPublishingSuccess,
 } from './telegram.ts';
+import { cleanupExpiredTelegramAttachments } from './telegramAttachments.ts';
+import { processPendingTelegramOutbox } from './telegramRouter.ts';
 
 export const ACTIVE_JOB_STATUSES = new Set([
   'Draft',
@@ -865,6 +867,9 @@ export async function processPendingQueue(
   const finishedAt = nowIso();
   const durationMs = Date.now() - startedMs;
 
+  // Replay any transiently failed outgoing Telegram Router messages (non-blocking)
+  await processPendingTelegramOutbox().catch(() => undefined);
+
   await recordQueueWorkerRunAuthoritative({
     id: runId,
     worker_id: workerId,
@@ -1195,7 +1200,8 @@ export async function cleanupExpiredMedia(): Promise<number> {
     const deleted = await deleteMediaAssetSafely(row.id);
     if (deleted) cleaned++;
   }
-  return cleaned;
+  const cleanedTgAttachments = await cleanupExpiredTelegramAttachments().catch(() => 0);
+  return cleaned + cleanedTgAttachments;
 }
 
 export interface SafeRetryVerificationResult {

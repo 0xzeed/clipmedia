@@ -3658,11 +3658,11 @@ export function hydrateAgentTaskLocally(
       telegram_chat_id, telegram_user_id, telegram_message_id, telegram_progress_message_id,
       instruction, attachments_json, context_snapshot_json,
       status, priority, attempt_count, max_attempts,
-      claimed_by, claimed_at, lease_expires_at,
+      claimed_by, claimed_at, lease_expires_at, lease_token, lease_version,
       progress_pct, progress_message, result_text, result_payload_json,
       error_code, error_message, idempotency_key,
       started_at, completed_at, cancelled_at, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     String(row.id),
     String(row.workspace_id),
@@ -3686,6 +3686,8 @@ export function hydrateAgentTaskLocally(
     (row.claimed_by as string) ?? null,
     normalizeUtcIso(row.claimed_at),
     normalizeUtcIso(row.lease_expires_at),
+    (row.lease_token as string) ?? null,
+    Number(row.lease_version ?? 0),
     Number(row.progress_pct ?? 0),
     (row.progress_message as string) ?? null,
     (row.result_text as string) ?? null,

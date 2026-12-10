@@ -1148,7 +1148,7 @@ curl -s "${base}/agent/me" \\
 \`\`\`
 
 ### Langkah 2 — Klaim Tugas Berikutnya Secara Atomik (\`POST /tasks/claim\`)
-Panggil secara berkala (misalnya setiap 15–30 detik pada scheduled/background task Muse). Jika tidak ada tugas baru, respons berisi \`{"task": null}\` (hemat token, tidak perlu menjalankan penalaran AI).
+Panggil secara berkala pada scheduled task Muse (disarankan interval polling efisien dan heartbeat setiap ~5 menit; \`POST /tasks/claim\` otomatis mencatat heartbeat sehingga tidak perlu memanggil \`/agent/heartbeat\` berlebihan saat sudah melakukan polling). Jika tidak ada tugas baru, respons berisi \`{"claimed": false, "task": null}\` — lewati penalaran LLM bila runtime Muse mendukung eksekusi deterministik.
 \`\`\`bash
 curl -s -X POST "${base}/tasks/claim" \\
   -H "Authorization: Bearer <CLIPMEDIA_AGENT_API_KEY>" \\
@@ -1158,28 +1158,41 @@ curl -s -X POST "${base}/tasks/claim" \\
     "leaseSeconds": 300
   }'
 \`\`\`
-Respons jika ada tugas berisi \`task.id\`, \`task.instruction\`, \`task.task_type\`, \`task.attachments\`, dan \`task.context_snapshot\` (riwayat percakapan terisolasi milik agen ini saja).
+Respons jika ada tugas berisi \`task.id\`, \`task.lease_token\` (**fencing token** wajib disimpan selama memproses tugas), \`task.instruction\`, \`task.task_type\`, \`task.attachments\`, dan \`task.context_snapshot\` (riwayat percakapan terisolasi milik agen ini saja).
 
-### Langkah 3 — Perbarui Progres & Perpanjang Lease (Tugas Panjang)
-- Laporkan progres (akan mengedit 1 pesan progres Telegram secara *in-place* tanpa spam):
+### Langkah 2B — Mengunduh Lampiran Telegram Secara Aman (Tanpa Bot Token)
+Jika \`task.attachments\` memiliki berkas (gambar, video, dokumen, audio, voice, atau file referensi 3D seperti \`.blend/.obj/.fbx/.glb/.stl/.pdf/.zip\`, maks 20 MB sesuai batas Telegram):
+- Daftar lampiran: \`GET ${base}/tasks/<TASK_ID>/attachments\`
+- Ambil URL unduhan aman sementara (Cloudflare R2 presigned URL 15 menit, deduplikasi otomatis):
+\`\`\`bash
+curl -s "${base}/tasks/<TASK_ID>/attachments/0" \\
+  -H "Authorization: Bearer <CLIPMEDIA_AGENT_API_KEY>"
+\`\`\`
+Gunakan \`attachment.downloadUrl\` untuk mengunduh berkas secara langsung (atau tambahkan \`?download=1\` untuk stream langsung berkas ≤ 4 MB). **Jangan** mencoba mengakses URL Telegram mentah secara langsung.
+
+### Langkah 3 — Perbarui Progres & Perpanjang Lease (Sertakan \`leaseToken\`)
+Sertakan \`leaseToken\` (dari \`task.lease_token\`) pada setiap update agar worker lama yang sudah kedaluwarsa ditolak aman dengan \`409 STALE_TASK_LEASE\`:
+- Laporkan progres (mengedit 1 pesan progres Telegram secara *in-place* tanpa spam):
 \`\`\`bash
 curl -s -X POST "${base}/tasks/<TASK_ID>/progress" \\
   -H "Authorization: Bearer <CLIPMEDIA_AGENT_API_KEY>" \\
   -H "Content-Type: application/json" \\
   -d '{
+    "leaseToken": "<TASK_LEASE_TOKEN>",
+    "workerId": "${agent.slug}-worker-1",
     "progressPct": 45,
     "progressMessage": "Sedang memproses video dan menyusun subtitle...",
     "leaseSeconds": 300
   }'
 \`\`\`
-- Perpanjang lease (heartbeat) jika proses berlangsung > 3 menit:
+- Perpanjang lease (sebelum masa sewa berakhir untuk tugas produksi video panjang):
 \`\`\`bash
 curl -s -X POST "${base}/tasks/<TASK_ID>/lease" \\
   -H "Authorization: Bearer <CLIPMEDIA_AGENT_API_KEY>" \\
   -H "Content-Type: application/json" \\
-  -d '{"leaseSeconds": 300}'
+  -d '{"leaseToken": "<TASK_LEASE_TOKEN>", "leaseSeconds": 300}'
 \`\`\`
-- Cek apakah tugas dibatalkan oleh pengguna (\`GET /tasks/<TASK_ID>\`): jika \`task.status === "cancelled"\`, segera hentikan pemrosesan.
+- Cek apakah tugas dibatalkan oleh pengguna (\`GET /tasks/<TASK_ID>\`): jika \`cancelled === true\`, segera hentikan pemrosesan.
 
 ### Langkah 4 — Minta Masukan Tambahan Pengguna (Opsional)
 \`\`\`bash
@@ -1187,6 +1200,7 @@ curl -s -X POST "${base}/tasks/<TASK_ID>/request-input" \\
   -H "Authorization: Bearer <CLIPMEDIA_AGENT_API_KEY>" \\
   -H "Content-Type: application/json" \\
   -d '{
+    "leaseToken": "<TASK_LEASE_TOKEN>",
     "question": "Durasi klip yang Anda inginkan 30 detik atau 60 detik?"
   }'
 \`\`\`
@@ -1197,6 +1211,7 @@ curl -s -X POST "${base}/tasks/<TASK_ID>/complete" \\
   -H "Authorization: Bearer <CLIPMEDIA_AGENT_API_KEY>" \\
   -H "Content-Type: application/json" \\
   -d '{
+    "leaseToken": "<TASK_LEASE_TOKEN>",
     "resultText": "Ringkasan hasil lengkap untuk pengguna dalam Bahasa Indonesia.",
     "resultPayload": {
       "mediaAssetId": "<OPSIONAL_MEDIA_ASSET_ID>",
@@ -1211,20 +1226,22 @@ curl -s -X POST "${base}/tasks/<TASK_ID>/fail" \\
   -H "Authorization: Bearer <CLIPMEDIA_AGENT_API_KEY>" \\
   -H "Content-Type: application/json" \\
   -d '{
+    "leaseToken": "<TASK_LEASE_TOKEN>",
     "errorCode": "PROCESSING_FAILED",
     "errorMessage": "Penjelasan kendala yang jelas untuk pengguna.",
     "retryable": false
   }'
 \`\`\`
 
-## 3. Alur Publikasi & Persetujuan Telegram
+## 3. Alur Publikasi & Persetujuan Telegram (Wajib & Tidak Dapat Di-Bypass)
 1. Unggah video menggunakan \`POST ${base}/media/presign\` -> PUT ke Cloudflare R2 -> \`POST ${base}/media/complete\`.
-2. **Jangan menerbitkan langsung tanpa persetujuan** — kirim kartu persetujuan interaktif ke Telegram pengguna:
+2. **Saat Telegram Router aktif dan \`approval_required = true\`, pemanggilan langsung \`POST /publish\` atau \`POST /schedule\` akan ditolak dengan \`403 TELEGRAM_APPROVAL_REQUIRED\`**. Kirim kartu persetujuan interaktif ke Telegram melalui \`POST ${base}/tasks/<TASK_ID>/approval\` (atau \`POST ${base}/approvals\`):
 \`\`\`bash
 curl -s -X POST "${base}/tasks/<TASK_ID>/approval" \\
   -H "Authorization: Bearer <CLIPMEDIA_AGENT_API_KEY>" \\
   -H "Content-Type: application/json" \\
   -d '{
+    "leaseToken": "<TASK_LEASE_TOKEN>",
     "mediaAssetId": "<MEDIA_ASSET_ID>",
     "caption": "Caption publikasi (tanpa judul manual wajib)",
     "hashtags": "#shorts #clipmedia",
@@ -1232,7 +1249,7 @@ curl -s -X POST "${base}/tasks/<TASK_ID>/approval" \\
     "scheduleMode": "now"
   }'
 \`\`\`
-3. Pengguna akan melihat tombol **✅ Setujui Publikasi** dan **❌ Tolak** di Telegram. Ketika disetujui, ClipMedia secara otomatis memvalidasi integritas payload dan memasukkan job publikasi ke antrean untuk seluruh akun yang disetujui.
+3. Pengguna akan melihat tombol **✅ Setujui Publikasi** dan **❌ Tolak** di Telegram. Persetujuan bersifat sekali pakai (*single-use*), memiliki batas waktu kedaluwarsa, terikat hash SHA-256, dan memvalidasi ulang izin akun agen sebelum memasukkan job publikasi ke antrean.
 `;
 }
 

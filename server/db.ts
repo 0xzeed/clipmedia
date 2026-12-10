@@ -633,6 +633,8 @@ export function initDatabase(): void {
       claimed_by TEXT,
       claimed_at TEXT,
       lease_expires_at TEXT,
+      lease_token TEXT,
+      lease_version INTEGER NOT NULL DEFAULT 0,
       progress_pct INTEGER NOT NULL DEFAULT 0,
       progress_message TEXT,
       result_text TEXT,
@@ -687,6 +689,51 @@ export function initDatabase(): void {
 
     CREATE INDEX IF NOT EXISTS idx_tg_approvals_ws_status
       ON telegram_publishing_approvals (workspace_id, status, expires_at);
+
+    CREATE TABLE IF NOT EXISTS telegram_attachment_cache (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      telegram_file_id TEXT NOT NULL,
+      telegram_file_unique_id TEXT,
+      telegram_file_path TEXT,
+      storage_provider TEXT NOT NULL DEFAULT 'r2',
+      object_key TEXT NOT NULL,
+      original_filename TEXT NOT NULL,
+      mime_type TEXT NOT NULL,
+      file_size_bytes INTEGER NOT NULL,
+      sha256_hash TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      deleted_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE (workspace_id, telegram_file_id),
+      FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_tg_attachment_cache_expiry
+      ON telegram_attachment_cache (expires_at);
+
+    CREATE TABLE IF NOT EXISTS telegram_outbound_outbox (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      agent_id TEXT,
+      task_id TEXT,
+      chat_id TEXT NOT NULL,
+      method TEXT NOT NULL DEFAULT 'sendMessage',
+      payload_json TEXT NOT NULL DEFAULT '{}',
+      status TEXT NOT NULL DEFAULT 'pending',
+      attempt_count INTEGER NOT NULL DEFAULT 0,
+      max_attempts INTEGER NOT NULL DEFAULT 5,
+      next_retry_at TEXT NOT NULL,
+      telegram_message_id INTEGER,
+      last_error TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_tg_outbound_outbox_due
+      ON telegram_outbound_outbox (status, next_retry_at);
   `);
 
   const appSettingsCols = db.prepare(`PRAGMA table_info(app_settings)`).all() as Array<{ name: string }>;
@@ -792,6 +839,8 @@ export function initDatabase(): void {
   ensureCol('media_assets', 'api_key_id', 'TEXT');
   ensureCol('posts', 'agent_id', 'TEXT');
   ensureCol('posts', 'api_key_id', 'TEXT');
+  ensureCol('agent_tasks', 'lease_token', 'TEXT');
+  ensureCol('agent_tasks', 'lease_version', 'INTEGER NOT NULL DEFAULT 0');
 
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_jobs_ig_processing

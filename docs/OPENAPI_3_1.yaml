@@ -630,3 +630,56 @@ paths:
           description: Kartu persetujuan dibuat dan dikirim ke Telegram
         '403':
           description: Media atau akun tujuan berada di luar izin agen
+  /tasks/{id}/attachments:
+    get:
+      summary: Daftar lampiran Telegram pada tugas milik agen (tanpa mengekspos Bot Token)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Daftar metadata lampiran beserta endpoint pengambilan aman
+        '404':
+          description: Tugas tidak ditemukan atau bukan milik agen ini
+  /tasks/{id}/attachments/{index}:
+    get:
+      summary: Ambil URL unduhan aman sementara (R2 presigned 15 menit) atau stream <= 4 MB (?download=1) untuk lampiran Telegram
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: index
+          in: path
+          required: true
+          schema:
+            type: integer
+            minimum: 0
+        - name: download
+          in: query
+          schema:
+            type: string
+            enum: ['0', '1']
+      responses:
+        '200':
+          description: Metadata lampiran + downloadUrl berbatas waktu + SHA-256
+        '404':
+          description: Tugas atau lampiran tidak ditemukan / bukan milik agen ini
+        '413':
+          description: Ukuran berkas melebihi batas Telegram 20 MB
+        '415':
+          description: Tipe MIME atau ekstensi berkas tidak didukung
+  /approvals:
+    post:
+      summary: Buat kartu persetujuan publikasi Telegram mandiri (wajib digunakan saat approval_required=true dan Telegram Router aktif)
+      responses:
+        '201':
+          description: Kartu persetujuan dibuat dan dikirim ke Telegram
+        '403':
+          description: Media atau akun tujuan berada di luar izin agen

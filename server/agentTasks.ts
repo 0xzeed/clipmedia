@@ -65,6 +65,8 @@ export interface AgentTaskRecord {
   claimed_by: string | null;
   claimed_at: string | null;
   lease_expires_at: string | null;
+  lease_token: string | null;
+  lease_version: number;
   progress_pct: number;
   progress_message: string | null;
   result_text: string | null;
@@ -111,7 +113,7 @@ export interface TelegramPublishingApprovalRecord {
   scheduled_at: string | null;
   privacy_status: string;
   payload_hash: string;
-  status: 'pending' | 'approved' | 'rejected' | 'expired' | 'failed';
+  status: 'pending' | 'processing' | 'approved' | 'rejected' | 'expired' | 'failed';
   expires_at: string;
   decided_by_telegram_user_id: string | null;
   decided_at: string | null;
@@ -163,6 +165,8 @@ function mapTaskRow(raw: Record<string, unknown>): AgentTaskRecord {
     claimed_by: raw.claimed_by ? String(raw.claimed_by) : null,
     claimed_at: normalizeUtcIso(raw.claimed_at),
     lease_expires_at: normalizeUtcIso(raw.lease_expires_at),
+    lease_token: raw.lease_token ? String(raw.lease_token) : null,
+    lease_version: Number(raw.lease_version ?? 0),
     progress_pct: Number(raw.progress_pct ?? 0),
     progress_message: raw.progress_message ? String(raw.progress_message) : null,
     result_text: raw.result_text ? String(raw.result_text) : null,
@@ -698,6 +702,7 @@ export async function createAgentTask(params: {
   priority?: number;
   maxAttempts?: number;
   idempotencyKey?: string | null;
+  strictPersistence?: boolean;
 }): Promise<{ task: AgentTaskRecord; deduplicated: boolean }> {
   const idempKey = params.idempotencyKey?.trim() || null;
 
@@ -760,9 +765,14 @@ export async function createAgentTask(params: {
         updated_at: ts,
       });
       if (error && (error as { code?: string }).code !== '42P01') {
-        console.warn('[AgentTasks] Supabase insert warning:', sanitizeSupabaseErrorMessage(error.message));
+        const msg = sanitizeSupabaseErrorMessage(error.message);
+        if (params.strictPersistence) {
+          throw new Error(`Gagal menyimpan tugas agen ke Supabase: ${msg}`);
+        }
+        console.warn('[AgentTasks] Supabase insert warning:', msg);
       }
-    } catch {
+    } catch (err) {
+      if (params.strictPersistence) throw err;
       // Graceful fallback to local SQLite when Migration 008 isn't applied yet
     }
   }
@@ -938,6 +948,7 @@ export async function claimNextAgentTask(params: {
       return null;
     }
 
+    const nextLeaseToken = newId();
     const upd = db
       .prepare(
         `UPDATE agent_tasks
@@ -946,6 +957,8 @@ export async function claimNextAgentTask(params: {
              claimed_at = ?,
              started_at = COALESCE(started_at, ?),
              lease_expires_at = ?,
+             lease_token = ?,
+             lease_version = COALESCE(lease_version, 0) + 1,
              attempt_count = attempt_count + 1,
              updated_at = ?
          WHERE id = ?
@@ -960,7 +973,7 @@ export async function claimNextAgentTask(params: {
              )
            )`
       )
-      .run(workerId, ts, ts, leaseExpiresAt, ts, candidate.id, params.agentId, ts);
+      .run(workerId, ts, ts, leaseExpiresAt, nextLeaseToken, ts, candidate.id, params.agentId, ts);
 
     db.exec('COMMIT;');
 
@@ -1100,6 +1113,41 @@ export function getAgentTaskSummaryCounts(
   return counts;
 }
 
+export function verifyTaskLeaseOwnership(
+  task: AgentTaskRecord,
+  caller: { leaseToken?: string | null; workerId?: string | null }
+): { ok: true } | { ok: false; status: number; code: string; error: string } {
+  const providedToken = caller.leaseToken?.trim() || null;
+  const providedWorker = caller.workerId?.trim() || null;
+
+  if (providedToken && task.lease_token && providedToken !== task.lease_token) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'STALE_TASK_LEASE',
+      error: 'Lease token sudah kedaluwarsa atau tugas telah dialihkan ke worker lain.',
+    };
+  }
+  if (providedWorker && task.claimed_by && providedWorker !== task.claimed_by) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'STALE_TASK_LEASE',
+      error: `Tugas ini sedang dimiliki oleh worker lain (${task.claimed_by}).`,
+    };
+  }
+  // If task has been reclaimed (lease_version > 1), require explicit matching leaseToken
+  if (task.lease_version > 1 && task.lease_token && !providedToken) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'LEASE_TOKEN_REQUIRED',
+      error: 'Tugas telah dialihkan ulang; sertakan leaseToken terbaru dari POST /tasks/claim.',
+    };
+  }
+  return { ok: true };
+}
+
 export async function updateAgentTaskProgress(params: {
   workspaceId: string;
   agentId: string;
@@ -1107,6 +1155,8 @@ export async function updateAgentTaskProgress(params: {
   progressPct: number;
   progressMessage: string;
   leaseSeconds?: number;
+  leaseToken?: string | null;
+  workerId?: string | null;
   telegramProgressMessageId?: number | null;
 }): Promise<{ ok: true; task: AgentTaskRecord } | { ok: false; status: number; error: string; code: string }> {
   const existing = await getAgentTaskForAgent(params.workspaceId, params.agentId, params.taskId);
@@ -1119,6 +1169,8 @@ export async function updateAgentTaskProgress(params: {
   if (existing.status === 'completed' || existing.status === 'failed') {
     return { ok: false, status: 409, error: `Task sudah berstatus terminal (${existing.status}).`, code: 'TASK_TERMINAL' };
   }
+  const leaseCheck = verifyTaskLeaseOwnership(existing, params);
+  if (!leaseCheck.ok) return leaseCheck;
 
   const ts = nowIso();
   const safePct = Math.max(0, Math.min(100, Math.round(params.progressPct)));
@@ -1193,6 +1245,8 @@ export async function renewAgentTaskLease(params: {
   agentId: string;
   taskId: string;
   leaseSeconds?: number;
+  leaseToken?: string | null;
+  workerId?: string | null;
 }): Promise<{ ok: true; task: AgentTaskRecord } | { ok: false; status: number; error: string; code: string }> {
   const existing = await getAgentTaskForAgent(params.workspaceId, params.agentId, params.taskId);
   if (!existing) {
@@ -1204,6 +1258,8 @@ export async function renewAgentTaskLease(params: {
   if (!['claimed', 'processing', 'waiting_for_input', 'waiting_for_approval'].includes(existing.status)) {
     return { ok: false, status: 409, error: `Lease tidak dapat diperpanjang untuk status ${existing.status}.`, code: 'INVALID_TASK_STATE' };
   }
+  const leaseCheck = verifyTaskLeaseOwnership(existing, params);
+  if (!leaseCheck.ok) return leaseCheck;
 
   const ts = nowIso();
   const safeLease = Math.max(30, Math.min(3600, params.leaseSeconds ?? 300));
@@ -1236,6 +1292,8 @@ export async function requestAgentTaskInput(params: {
   agentId: string;
   taskId: string;
   question: string;
+  leaseToken?: string | null;
+  workerId?: string | null;
   metadata?: Record<string, unknown>;
 }): Promise<{ ok: true; task: AgentTaskRecord } | { ok: false; status: number; error: string; code: string }> {
   const existing = await getAgentTaskForAgent(params.workspaceId, params.agentId, params.taskId);
@@ -1245,6 +1303,8 @@ export async function requestAgentTaskInput(params: {
   if (existing.status === 'cancelled') {
     return { ok: false, status: 409, error: 'Task telah dibatalkan.', code: 'TASK_CANCELLED' };
   }
+  const leaseCheck = verifyTaskLeaseOwnership(existing, params);
+  if (!leaseCheck.ok) return leaseCheck;
 
   const ts = nowIso();
   const mergedPayload = {
@@ -1293,6 +1353,8 @@ export async function completeAgentTask(params: {
   taskId: string;
   resultText: string;
   resultPayload?: Record<string, unknown>;
+  leaseToken?: string | null;
+  workerId?: string | null;
 }): Promise<{ ok: true; task: AgentTaskRecord; alreadyCompleted?: boolean } | { ok: false; status: number; error: string; code: string }> {
   const existing = await getAgentTaskForAgent(params.workspaceId, params.agentId, params.taskId);
   if (!existing) {
@@ -1304,6 +1366,8 @@ export async function completeAgentTask(params: {
   if (existing.status === 'cancelled') {
     return { ok: false, status: 409, error: 'Task telah dibatalkan.', code: 'TASK_CANCELLED' };
   }
+  const leaseCheck = verifyTaskLeaseOwnership(existing, params);
+  if (!leaseCheck.ok) return leaseCheck;
 
   const ts = nowIso();
   const payload = params.resultPayload || {};
@@ -1355,6 +1419,8 @@ export async function failAgentTask(params: {
   errorCode?: string;
   errorMessage: string;
   retryable?: boolean;
+  leaseToken?: string | null;
+  workerId?: string | null;
 }): Promise<{ ok: true; task: AgentTaskRecord; requeued: boolean } | { ok: false; status: number; error: string; code: string }> {
   const existing = await getAgentTaskForAgent(params.workspaceId, params.agentId, params.taskId);
   if (!existing) {
@@ -1363,6 +1429,8 @@ export async function failAgentTask(params: {
   if (existing.status === 'cancelled' || existing.status === 'completed') {
     return { ok: false, status: 409, error: `Task sudah berstatus ${existing.status}.`, code: 'TASK_TERMINAL' };
   }
+  const leaseCheck = verifyTaskLeaseOwnership(existing, params);
+  if (!leaseCheck.ok) return leaseCheck;
 
   const ts = nowIso();
   const shouldRequeue = Boolean(params.retryable) && existing.attempt_count < existing.max_attempts;
@@ -1892,11 +1960,18 @@ export async function decideTelegramPublishingApproval(params: {
   }
 
   if (params.decision === 'reject') {
-    db.prepare(
+    const rejUpd = db.prepare(
       `UPDATE telegram_publishing_approvals
        SET status = 'rejected', decided_by_telegram_user_id = ?, decided_at = ?, updated_at = ?
-       WHERE id = ?`
-    ).run(params.telegramUserId, ts, ts, approval.id);
+       WHERE id = ? AND workspace_id = ? AND status = 'pending'`
+    ).run(params.telegramUserId, ts, ts, approval.id, params.workspaceId);
+    if (Number(rejUpd.changes) === 0) {
+      return {
+        ok: false,
+        code: 'APPROVAL_ALREADY_DECIDED',
+        error: 'Permintaan persetujuan ini sudah diproses sebelumnya.',
+      };
+    }
 
     const admin = createSupabaseAdminClient();
     if (admin) {
@@ -1909,7 +1984,8 @@ export async function decideTelegramPublishingApproval(params: {
             decided_at: ts,
             updated_at: ts,
           })
-          .eq('id', approval.id);
+          .eq('id', approval.id)
+          .eq('status', 'pending');
       } catch {
         // non-blocking
       }
@@ -1927,14 +2003,62 @@ export async function decideTelegramPublishingApproval(params: {
     return { ok: true, status: 'rejected', approval: updated };
   }
 
+  // Atomic single-use CAS lock: claim approval ('pending' -> 'processing') BEFORE creating jobs
+  // Prevents duplicate concurrent Telegram callbacks from ever creating duplicate publish jobs!
+  const lockUpd = db
+    .prepare(
+      `UPDATE telegram_publishing_approvals
+       SET status = 'processing', decided_by_telegram_user_id = ?, updated_at = ?
+       WHERE id = ? AND workspace_id = ? AND status = 'pending' AND expires_at > ?`
+    )
+    .run(params.telegramUserId, ts, approval.id, params.workspaceId, ts);
+
+  if (Number(lockUpd.changes) === 0) {
+    return {
+      ok: false,
+      code: 'APPROVAL_ALREADY_DECIDED',
+      error: 'Permintaan persetujuan ini sudah diproses atau sedang diproses oleh klik sebelumnya.',
+    };
+  }
+
+  const adminLock = createSupabaseAdminClient();
+  if (adminLock) {
+    try {
+      const { data: lockedRemote, error: lockErr } = await adminLock
+        .from('telegram_publishing_approvals')
+        .update({ status: 'processing', decided_by_telegram_user_id: params.telegramUserId, updated_at: ts })
+        .eq('id', approval.id)
+        .eq('workspace_id', params.workspaceId)
+        .eq('status', 'pending')
+        .select('id');
+      if (!lockErr && Array.isArray(lockedRemote) && lockedRemote.length === 0) {
+        return {
+          ok: false,
+          code: 'APPROVAL_ALREADY_DECIDED',
+          error: 'Permintaan persetujuan ini sudah dikonsumsi oleh permintaan sebelumnya.',
+        };
+      }
+    } catch {
+      // fallback if Migration 009 'processing' status check not yet applied
+    }
+  }
+
+  const markApprovalFailed = (msg: string) => {
+    db.prepare(
+      `UPDATE telegram_publishing_approvals SET status = 'failed', error_message = ?, updated_at = ? WHERE id = ?`
+    ).run(msg, nowIso(), approval.id);
+  };
+
   // Re-validate agent & account permissions right before creating real publish jobs
   const agent = getWorkspaceAgent(params.workspaceId, approval.agent_id);
   if (!agent || !agent.is_enabled || agent.archived_at) {
+    markApprovalFailed('Agen tidak aktif saat persetujuan diproses.');
     return { ok: false, code: 'AGENT_INACTIVE', error: 'Agen tidak aktif saat persetujuan diproses.' };
   }
 
   const allowedSet = new Set(resolveAgentAllowedAccounts(params.workspaceId, agent));
   if (approval.account_ids.some((id) => !allowedSet.has(id))) {
+    markApprovalFailed('Izin akun agen telah berubah; publikasi dibatalkan demi keamanan.');
     return {
       ok: false,
       code: 'ACCOUNT_FORBIDDEN',

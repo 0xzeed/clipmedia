@@ -28,6 +28,7 @@ import {
 } from '../sync.ts';
 import { notifyTelegramPublishingScheduled, notifyTelegramVideoReceived } from '../telegram.ts';
 import {
+  evaluateAccountTokenHealth,
   isAccountQueueEligible,
   resolveEffectiveAccountStatus,
   resolveEffectiveIntegrationStatus,
@@ -59,7 +60,13 @@ import {
   renewAgentTaskLease,
   requestAgentTaskInput,
   updateAgentTaskProgress,
+  verifyTaskLeaseOwnership,
 } from '../agentTasks.ts';
+import {
+  listTaskAttachmentsForAgent,
+  retrieveTaskTelegramAttachment,
+  VERCEL_MAX_DIRECT_STREAM_BYTES,
+} from '../telegramAttachments.ts';
 import {
   deliverAgentErrorToTelegram,
   deliverAgentInputRequestToTelegram,
@@ -921,6 +928,35 @@ export function createV1Router(): express.Router {
             responses: { '201': { description: 'Kartu persetujuan dibuat & dikirim ke Telegram' }, '403': { description: 'Akun target tidak diizinkan untuk agen' } },
           },
         },
+        '/tasks/{id}/attachments': {
+          get: {
+            summary: 'Daftar lampiran Telegram milik tugas agen (tanpa mengekspos Bot Token)',
+            parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+            responses: { '200': { description: 'Metadata lampiran & endpoint pengambilan aman' }, '404': { description: 'Tugas bukan milik agen ini' } },
+          },
+        },
+        '/tasks/{id}/attachments/{index}': {
+          get: {
+            summary: 'Ambil URL unduhan aman berbatas waktu (atau stream <= 4 MB dengan ?download=1) untuk lampiran Telegram',
+            parameters: [
+              { name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+              { name: 'index', in: 'path', required: true, schema: { type: 'integer', minimum: 0 } },
+              { name: 'download', in: 'query', schema: { type: 'string', enum: ['0', '1'] } },
+            ],
+            responses: {
+              '200': { description: 'URL unduhan aman sementara (15 menit) & metadata SHA-256' },
+              '404': { description: 'Tugas/lampiran tidak ditemukan atau bukan milik agen ini' },
+              '413': { description: 'Ukuran berkas melebihi batas Telegram 20 MB' },
+              '415': { description: 'Tipe MIME atau ekstensi berkas tidak didukung' },
+            },
+          },
+        },
+        '/approvals': {
+          post: {
+            summary: 'Buat kartu persetujuan publikasi Telegram mandiri (wajib digunakan agen saat approval_required=true dan Router aktif)',
+            responses: { '201': { description: 'Kartu persetujuan dibuat & dikirim ke Telegram' }, '403': { description: 'Akun atau media di luar izin agen' } },
+          },
+        },
       },
     });
   });
@@ -1759,6 +1795,21 @@ export function createV1Router(): express.Router {
       return;
     }
 
+    // Enforce Telegram Publishing Approval when agent requires approval AND Telegram Router is active
+    // Prevents bypassing approval through direct POST /publish or POST /schedule!
+    if (req.agent && req.agent.approval_required) {
+      const routerCfg = getTelegramRouterConfigRow(workspaceId);
+      if (routerCfg && Boolean(routerCfg.is_enabled)) {
+        res.status(403).json({
+          error:
+            'Agen ini memerlukan persetujuan publikasi pengguna di Telegram. Gunakan POST /api/v1/tasks/:id/approval atau POST /api/v1/approvals alih-alih memanggil /publish atau /schedule secara langsung.',
+          code: 'TELEGRAM_APPROVAL_REQUIRED',
+          approvalEndpoint: '/api/v1/approvals',
+        });
+        return;
+      }
+    }
+
     // 2. Duplicate publication prevention: prevent creating duplicate active or already-published jobs
     //    for the exact same (workspace_id, media_asset_id, social_account_id), e.g. when Muse retries
     //    after an HTTP timeout without sending Idempotency-Key.
@@ -2038,29 +2089,70 @@ export function createV1Router(): express.Router {
   });
 
   router.get('/accounts', requireApiKey('accounts:read'), async (req: AuthedApiRequest, res) => {
-    await syncAuthoritativeOAuthStateFromSupabase(req.apiKey!.workspace_id).catch(() => undefined);
+    const wsId = req.apiKey!.workspace_id;
+    await syncAuthoritativeOAuthStateFromSupabase(wsId).catch(() => undefined);
     const rawAccounts = db
       .prepare(
-        `SELECT id, platform, platform_account_id, username, display_name, connection_status, is_default, token_expires_at, metadata_json
+        `SELECT id, platform, platform_account_id, username, display_name, connection_status, is_default, token_expires_at, last_error, metadata_json
          FROM social_accounts WHERE workspace_id = ? AND archived_at IS NULL ORDER BY platform ASC, display_name ASC`
       )
-      .all(req.apiKey!.workspace_id) as Array<Record<string, unknown>>;
+      .all(wsId) as Array<Record<string, unknown>>;
+
+    const credRows = db
+      .prepare(
+        `SELECT social_account_id,
+                CASE WHEN refresh_token_encrypted IS NOT NULL AND refresh_token_encrypted != '' THEN 1 ELSE 0 END AS has_refresh,
+                expires_at, refresh_expires_at
+         FROM oauth_credentials WHERE workspace_id = ?`
+      )
+      .all(wsId) as Array<{
+      social_account_id: string;
+      has_refresh: number;
+      expires_at: string | null;
+      refresh_expires_at: string | null;
+    }>;
+    const credMap = new Map(credRows.map((c) => [c.social_account_id, c]));
+
+    const intMetaRows = db
+      .prepare(`SELECT platform, config_metadata_json FROM integration_configs WHERE workspace_id = ?`)
+      .all(wsId) as Array<{ platform: string; config_metadata_json: string }>;
+    const intMetaMap = new Map(intMetaRows.map((i) => [i.platform, i.config_metadata_json]));
 
     const allowedSet = req.allowedAccountSet || new Set<string>();
     const filteredAccounts = req.isLegacyUnscoped
       ? rawAccounts
       : rawAccounts.filter((a) => allowedSet.has(String(a.id)));
 
-    const accounts = filteredAccounts.map((a) => ({
-      id: a.id,
-      platform: a.platform,
-      platform_account_id: a.platform_account_id,
-      username: a.username,
-      display_name: a.display_name,
-      connection_status: resolveEffectiveAccountStatus(String(a.connection_status || 'Error'), a.metadata_json),
-      is_default: a.is_default,
-      token_expires_at: a.token_expires_at,
-    }));
+    const accounts = filteredAccounts.map((a) => {
+      const accId = String(a.id);
+      const cred = credMap.get(accId);
+      const health = evaluateAccountTokenHealth({
+        platform: String(a.platform),
+        connectionStatus: String(a.connection_status || 'Error'),
+        tokenExpiresAt: (a.token_expires_at as string | null) ?? null,
+        lastError: (a.last_error as string | null) ?? null,
+        metadataInput: a.metadata_json,
+        credential: cred
+          ? {
+              hasRefreshToken: Boolean(cred.has_refresh),
+              expiresAt: cred.expires_at,
+              refreshExpiresAt: cred.refresh_expires_at,
+            }
+          : null,
+        integrationConfigMetadata: intMetaMap.get(String(a.platform)),
+      });
+      return {
+        id: a.id,
+        platform: a.platform,
+        platform_account_id: a.platform_account_id,
+        username: a.username,
+        display_name: a.display_name,
+        connection_status: health.effectiveStatus,
+        token_health: health,
+        is_default: a.is_default,
+        token_expires_at: a.token_expires_at,
+      };
+    });
     res.json({ accounts });
   });
 
@@ -2500,6 +2592,15 @@ export function createV1Router(): express.Router {
     });
   });
 
+  const extractLeaseCaller = (req: AuthedApiRequest, body?: { leaseToken?: string; workerId?: string }) => {
+    const headerToken =
+      typeof req.headers['x-task-lease-token'] === 'string' ? req.headers['x-task-lease-token'].trim() : undefined;
+    return {
+      leaseToken: body?.leaseToken?.trim() || headerToken || undefined,
+      workerId: body?.workerId?.trim() || undefined,
+    };
+  };
+
   router.post('/tasks/:id/progress', requireApiKey(), async (req: AuthedApiRequest, res) => {
     const agent = requireBoundAgent(req, res);
     if (!agent) return;
@@ -2507,6 +2608,8 @@ export function createV1Router(): express.Router {
       progressPct: z.number().min(0).max(100),
       progressMessage: z.string().min(1).max(1000),
       leaseSeconds: z.number().int().min(30).max(3600).optional(),
+      leaseToken: z.string().max(120).optional(),
+      workerId: z.string().max(120).optional(),
       notifyTelegram: z.boolean().optional().default(true),
     });
     const parsed = schema.safeParse(req.body || {});
@@ -2514,6 +2617,7 @@ export function createV1Router(): express.Router {
       res.status(400).json({ error: 'Payload progres tugas tidak valid.', details: parsed.error.flatten() });
       return;
     }
+    const caller = extractLeaseCaller(req, parsed.data);
     const result = await updateAgentTaskProgress({
       workspaceId: req.apiKey!.workspace_id,
       agentId: agent.id,
@@ -2521,6 +2625,8 @@ export function createV1Router(): express.Router {
       progressPct: parsed.data.progressPct,
       progressMessage: parsed.data.progressMessage,
       leaseSeconds: parsed.data.leaseSeconds,
+      leaseToken: caller.leaseToken,
+      workerId: caller.workerId,
     });
     if (!result.ok) {
       res.status(result.status).json({ error: result.error, code: result.code });
@@ -2543,23 +2649,33 @@ export function createV1Router(): express.Router {
     if (!agent) return;
     const schema = z.object({
       leaseSeconds: z.number().int().min(30).max(3600).optional().default(300),
+      leaseToken: z.string().max(120).optional(),
+      workerId: z.string().max(120).optional(),
     });
     const parsed = schema.safeParse(req.body || {});
     if (!parsed.success) {
       res.status(400).json({ error: 'leaseSeconds harus antara 30 dan 3600 detik.' });
       return;
     }
+    const caller = extractLeaseCaller(req, parsed.data);
     const result = await renewAgentTaskLease({
       workspaceId: req.apiKey!.workspace_id,
       agentId: agent.id,
       taskId: req.params.id,
       leaseSeconds: parsed.data.leaseSeconds,
+      leaseToken: caller.leaseToken,
+      workerId: caller.workerId,
     });
     if (!result.ok) {
       res.status(result.status).json({ error: result.error, code: result.code });
       return;
     }
-    res.json({ ok: true, leaseExpiresAt: result.task.lease_expires_at, task: result.task });
+    res.json({
+      ok: true,
+      leaseExpiresAt: result.task.lease_expires_at,
+      leaseToken: result.task.lease_token,
+      task: result.task,
+    });
   });
 
   router.post('/tasks/:id/request-input', requireApiKey(), async (req: AuthedApiRequest, res) => {
@@ -2567,6 +2683,8 @@ export function createV1Router(): express.Router {
     if (!agent) return;
     const schema = z.object({
       question: z.string().min(1).max(3500),
+      leaseToken: z.string().max(120).optional(),
+      workerId: z.string().max(120).optional(),
       metadata: z.record(z.string(), z.unknown()).optional(),
     });
     const parsed = schema.safeParse(req.body || {});
@@ -2574,11 +2692,14 @@ export function createV1Router(): express.Router {
       res.status(400).json({ error: 'Pertanyaan untuk pengguna wajib diisi.' });
       return;
     }
+    const caller = extractLeaseCaller(req, parsed.data);
     const result = await requestAgentTaskInput({
       workspaceId: req.apiKey!.workspace_id,
       agentId: agent.id,
       taskId: req.params.id,
       question: parsed.data.question,
+      leaseToken: caller.leaseToken,
+      workerId: caller.workerId,
       metadata: parsed.data.metadata,
     });
     if (!result.ok) {
@@ -2600,6 +2721,8 @@ export function createV1Router(): express.Router {
     const schema = z.object({
       resultText: z.string().min(1).max(12000),
       resultPayload: z.record(z.string(), z.unknown()).optional().default({}),
+      leaseToken: z.string().max(120).optional(),
+      workerId: z.string().max(120).optional(),
       notifyTelegram: z.boolean().optional().default(true),
     });
     const parsed = schema.safeParse(req.body || {});
@@ -2607,12 +2730,15 @@ export function createV1Router(): express.Router {
       res.status(400).json({ error: 'resultText wajib diisi saat menyelesaikan tugas.' });
       return;
     }
+    const caller = extractLeaseCaller(req, parsed.data);
     const result = await completeAgentTask({
       workspaceId: req.apiKey!.workspace_id,
       agentId: agent.id,
       taskId: req.params.id,
       resultText: parsed.data.resultText,
       resultPayload: parsed.data.resultPayload,
+      leaseToken: caller.leaseToken,
+      workerId: caller.workerId,
     });
     if (!result.ok) {
       res.status(result.status).json({ error: result.error, code: result.code });
@@ -2637,6 +2763,8 @@ export function createV1Router(): express.Router {
       errorCode: z.string().max(120).optional(),
       errorMessage: z.string().min(1).max(2000),
       retryable: z.boolean().optional().default(false),
+      leaseToken: z.string().max(120).optional(),
+      workerId: z.string().max(120).optional(),
       notifyTelegram: z.boolean().optional().default(true),
     });
     const parsed = schema.safeParse(req.body || {});
@@ -2644,6 +2772,7 @@ export function createV1Router(): express.Router {
       res.status(400).json({ error: 'errorMessage wajib diisi saat melaporkan kegagalan tugas.' });
       return;
     }
+    const caller = extractLeaseCaller(req, parsed.data);
     const result = await failAgentTask({
       workspaceId: req.apiKey!.workspace_id,
       agentId: agent.id,
@@ -2651,6 +2780,8 @@ export function createV1Router(): express.Router {
       errorCode: parsed.data.errorCode,
       errorMessage: parsed.data.errorMessage,
       retryable: parsed.data.retryable,
+      leaseToken: caller.leaseToken,
+      workerId: caller.workerId,
     });
     if (!result.ok) {
       res.status(result.status).json({ error: result.error, code: result.code });
@@ -2668,39 +2799,46 @@ export function createV1Router(): express.Router {
     res.json({ ok: true, requeued: result.requeued, task: result.task });
   });
 
-  router.post('/tasks/:id/approval', requireApiKey('publish:write'), async (req: AuthedApiRequest, res) => {
+  const approvalBodySchema = z.object({
+    mediaAssetId: z.string().uuid(),
+    caption: z.string().max(5000).optional().default(''),
+    hashtags: hashtagsSchema,
+    accountIds: z.array(z.string().uuid()).optional().default([]),
+    accountGroupIds: z.array(z.string().uuid()).optional().default([]),
+    scheduleMode: z.enum(['now', 'scheduled']).optional().default('now'),
+    scheduledAt: z.string().datetime({ offset: true }).nullable().optional(),
+    privacyStatus: z.enum(['public', 'unlisted', 'private', 'followers_only']).optional().default('public'),
+    telegramChatId: z.string().max(64).optional(),
+    leaseToken: z.string().max(120).optional(),
+    workerId: z.string().max(120).optional(),
+  });
+
+  const handleCreateApproval = async (
+    req: AuthedApiRequest,
+    res: Response,
+    task: Awaited<ReturnType<typeof getAgentTaskForAgent>>
+  ) => {
     const agent = requireBoundAgent(req, res);
     if (!agent) return;
-    const task = await getAgentTaskForAgent(req.apiKey!.workspace_id, agent.id, req.params.id);
-    if (!task) {
-      res.status(404).json({
-        error: 'Tugas tidak ditemukan atau bukan milik agen ini.',
-        code: 'TASK_NOT_FOUND_OR_FORBIDDEN',
-      });
-      return;
-    }
-    const schema = z.object({
-      mediaAssetId: z.string().uuid(),
-      caption: z.string().max(5000).optional().default(''),
-      hashtags: hashtagsSchema,
-      accountIds: z.array(z.string().uuid()).optional().default([]),
-      accountGroupIds: z.array(z.string().uuid()).optional().default([]),
-      scheduleMode: z.enum(['now', 'scheduled']).optional().default('now'),
-      scheduledAt: z.string().datetime({ offset: true }).nullable().optional(),
-      privacyStatus: z.enum(['public', 'unlisted', 'private', 'followers_only']).optional().default('public'),
-      telegramChatId: z.string().max(64).optional(),
-    });
-    const parsed = schema.safeParse(req.body || {});
+    const parsed = approvalBodySchema.safeParse(req.body || {});
     if (!parsed.success) {
       res.status(400).json({ error: 'Payload persetujuan publikasi tidak valid.', details: parsed.error.flatten() });
       return;
+    }
+    if (task) {
+      const caller = extractLeaseCaller(req, parsed.data);
+      const leaseCheck = verifyTaskLeaseOwnership(task, caller);
+      if (!leaseCheck.ok) {
+        res.status(leaseCheck.status).json({ error: leaseCheck.error, code: leaseCheck.code });
+        return;
+      }
     }
 
     const routerCfg = getTelegramRouterConfigRow(req.apiKey!.workspace_id);
     const tgCfg = db
       .prepare(`SELECT chat_id FROM telegram_configs WHERE workspace_id = ?`)
       .get(req.apiKey!.workspace_id) as { chat_id: string | null } | undefined;
-    const targetChatId = parsed.data.telegramChatId || task.telegram_chat_id || tgCfg?.chat_id;
+    const targetChatId = parsed.data.telegramChatId || task?.telegram_chat_id || tgCfg?.chat_id;
     if (!targetChatId) {
       res.status(400).json({
         error: 'Chat ID Telegram tujuan tidak tersedia untuk mengirim kartu persetujuan.',
@@ -2712,10 +2850,10 @@ export function createV1Router(): express.Router {
     const created = await createTelegramPublishingApproval({
       workspaceId: req.apiKey!.workspace_id,
       agentId: agent.id,
-      taskId: task.id,
+      taskId: task?.id ?? null,
       mediaAssetId: parsed.data.mediaAssetId,
       telegramChatId: targetChatId,
-      telegramUserId: task.telegram_user_id,
+      telegramUserId: task?.telegram_user_id ?? null,
       caption: parsed.data.caption,
       hashtags: normalizeHashtags(parsed.data.hashtags),
       accountIds: parsed.data.accountIds,
@@ -2744,6 +2882,78 @@ export function createV1Router(): express.Router {
       approval: created.approval,
       accounts: created.accounts,
     });
+  };
+
+  router.post('/tasks/:id/approval', requireApiKey('publish:write'), async (req: AuthedApiRequest, res) => {
+    const agent = requireBoundAgent(req, res);
+    if (!agent) return;
+    const task = await getAgentTaskForAgent(req.apiKey!.workspace_id, agent.id, req.params.id);
+    if (!task) {
+      res.status(404).json({
+        error: 'Tugas tidak ditemukan atau bukan milik agen ini.',
+        code: 'TASK_NOT_FOUND_OR_FORBIDDEN',
+      });
+      return;
+    }
+    await handleCreateApproval(req, res, task);
+  });
+
+  router.post('/approvals', requireApiKey('publish:write'), async (req: AuthedApiRequest, res) => {
+    await handleCreateApproval(req, res, null);
+  });
+
+  // Secure Telegram Attachment Retrieval (NEVER exposes Bot Token; enforces agent task ownership & MIME/size limits)
+  router.get('/tasks/:id/attachments', requireApiKey(), async (req: AuthedApiRequest, res) => {
+    const agent = requireBoundAgent(req, res);
+    if (!agent) return;
+    const baseUrl = (getTrustedProductionUrl(req.apiKey!.workspace_id) || getPreviewOrigin(req)).replace(/\/+$/, '');
+    const out = await listTaskAttachmentsForAgent({
+      workspaceId: req.apiKey!.workspace_id,
+      agentId: agent.id,
+      taskId: req.params.id,
+      apiBaseUrl: `${baseUrl}/api/v1`,
+    });
+    if (!out.ok) {
+      res.status(out.status).json({ error: out.error, code: out.code });
+      return;
+    }
+    res.json({ taskId: req.params.id, attachments: out.attachments });
+  });
+
+  router.get('/tasks/:id/attachments/:index', requireApiKey(), async (req: AuthedApiRequest, res) => {
+    const agent = requireBoundAgent(req, res);
+    if (!agent) return;
+    const indexNum = Number(req.params.index);
+    const baseUrl = (getTrustedProductionUrl(req.apiKey!.workspace_id) || getPreviewOrigin(req)).replace(/\/+$/, '');
+    const out = await retrieveTaskTelegramAttachment({
+      workspaceId: req.apiKey!.workspace_id,
+      agentId: agent.id,
+      taskId: req.params.id,
+      attachmentIndex: indexNum,
+      baseUrl,
+    });
+    if (!out.ok) {
+      res.status(out.status).json({ error: out.error, code: out.code });
+      return;
+    }
+
+    const wantDirectDownload = req.query.download === '1' || req.query.download === 'true';
+    if (wantDirectDownload) {
+      if (out.attachment.storageProvider === 'r2' || out.attachment.fileSizeBytes > VERCEL_MAX_DIRECT_STREAM_BYTES) {
+        res.redirect(302, out.attachment.downloadUrl);
+        return;
+      }
+      const localPath = resolveSafeLocalPath(out.attachment.objectKey);
+      if (fs.existsSync(localPath)) {
+        res.setHeader('Content-Type', out.attachment.mimeType);
+        res.setHeader('Content-Disposition', `attachment; filename="${out.attachment.filename}"`);
+        res.setHeader('Cache-Control', 'private, max-age=300');
+        fs.createReadStream(localPath).pipe(res);
+        return;
+      }
+    }
+
+    res.json({ ok: true, attachment: out.attachment });
   });
 
   return router;

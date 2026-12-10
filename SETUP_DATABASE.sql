@@ -1255,6 +1255,8 @@ create table if not exists public.agent_tasks (
   claimed_by text,
   claimed_at timestamptz,
   lease_expires_at timestamptz,
+  lease_token uuid,
+  lease_version integer not null default 0,
   progress_pct integer not null default 0 check (progress_pct between 0 and 100),
   progress_message text,
   result_text text,
@@ -1301,7 +1303,7 @@ create table if not exists public.telegram_publishing_approvals (
   scheduled_at timestamptz,
   privacy_status text not null default 'public',
   payload_hash text not null,
-  status text not null default 'pending' check (status in ('pending', 'approved', 'rejected', 'expired', 'failed')),
+  status text not null default 'pending' check (status in ('pending', 'processing', 'approved', 'rejected', 'expired', 'failed')),
   expires_at timestamptz not null,
   decided_by_telegram_user_id text,
   decided_at timestamptz,
@@ -1363,6 +1365,8 @@ begin
     claimed_at = now(),
     started_at = coalesce(started_at, now()),
     lease_expires_at = now() + make_interval(secs => v_lease_secs),
+    lease_token = gen_random_uuid(),
+    lease_version = coalesce(lease_version, 0) + 1,
     attempt_count = attempt_count + 1,
     updated_at = now()
   where id = v_task_id
@@ -1401,6 +1405,43 @@ end $$;
 
 revoke all on function public.claim_next_agent_task(uuid, uuid, text, integer) from public, anon, authenticated;
 grant execute on function public.claim_next_agent_task(uuid, uuid, text, integer) to service_role;
+
+create table if not exists public.telegram_attachment_cache (
+  id uuid primary key default gen_random_uuid(),
+  workspace_id uuid not null references public.workspaces(id) on delete cascade,
+  telegram_file_id text not null,
+  telegram_file_unique_id text,
+  telegram_file_path text,
+  storage_provider text not null default 'r2' check (storage_provider in ('r2', 'local')),
+  object_key text not null,
+  original_filename text not null,
+  mime_type text not null,
+  file_size_bytes bigint not null check (file_size_bytes >= 0),
+  sha256_hash text not null,
+  expires_at timestamptz not null,
+  deleted_at timestamptz,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  unique (workspace_id, telegram_file_id)
+);
+
+create table if not exists public.telegram_outbound_outbox (
+  id uuid primary key default gen_random_uuid(),
+  workspace_id uuid not null references public.workspaces(id) on delete cascade,
+  agent_id uuid references public.ai_agents(id) on delete set null,
+  task_id uuid references public.agent_tasks(id) on delete set null,
+  chat_id text not null,
+  method text not null default 'sendMessage' check (method in ('sendMessage', 'editMessageText')),
+  payload jsonb not null default '{}'::jsonb,
+  status text not null default 'pending' check (status in ('pending', 'sent', 'failed')),
+  attempt_count integer not null default 0,
+  max_attempts integer not null default 5 check (max_attempts between 1 and 20),
+  next_retry_at timestamptz not null default now(),
+  telegram_message_id bigint,
+  last_error text,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
 
 -- ----------------------------------------------------------------------------
 -- 15. OPSIONAL: PENJADWALAN CRON OTOMATIS (pg_cron / pg_net)

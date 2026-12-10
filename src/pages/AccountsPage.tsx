@@ -513,13 +513,35 @@ export function AccountsPage({
                         <div className="min-w-0 space-y-1">
                           <div className="flex flex-wrap items-center gap-2">
                             <p className="text-sm font-semibold truncate">{acc.display_name}</p>
-                            <StatusIndicator status={acc.connection_status} />
+                            {acc.token_health ? (
+                              <span
+                                title={acc.token_health.policyNote || acc.token_health.lastError || acc.token_health.label}
+                                className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded-full border ${
+                                  acc.token_health.state === 'connected_valid'
+                                    ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+                                    : acc.token_health.state === 'expired_refreshable'
+                                      ? 'bg-sky-50 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300 border-sky-200 dark:border-sky-800'
+                                      : acc.token_health.state === 'policy_restricted'
+                                        ? 'bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-800'
+                                        : 'bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300 border-red-200 dark:border-red-800'
+                                }`}
+                              >
+                                <span>{acc.token_health.label}</span>
+                              </span>
+                            ) : (
+                              <StatusIndicator status={acc.connection_status} />
+                            )}
                             {acc.is_default === 1 && (
                               <span className="text-[11px] font-medium text-amber-700 dark:text-yellow-400">
                                 · Default
                               </span>
                             )}
                           </div>
+                          {acc.token_health?.policyRestricted && acc.token_health.policyNote && (
+                            <p className="text-[11px] text-amber-700 dark:text-amber-300">
+                              {acc.token_health.policyNote}
+                            </p>
+                          )}
                           <p className="text-xs text-zinc-500 dark:text-zinc-400 truncate">
                             @{acc.username || acc.platform_account_id} · ID: <span className="font-mono">{acc.platform_account_id}</span> · Kedaluwarsa:{' '}
                             {acc.token_expires_at ? formatDateId(acc.token_expires_at, timezone) : 'Jangka panjang'}

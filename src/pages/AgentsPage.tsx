@@ -9,6 +9,7 @@ import {
   Clock,
   Copy,
   Cpu,
+  Database,
   Edit3,
   ExternalLink,
   Film,
@@ -33,6 +34,7 @@ import {
 } from 'lucide-react';
 import { apiRequest, formatBytes, formatDateId } from '../api';
 import { PlatformIcon, platformLabel, StatusIndicator } from '../components/PlatformIcons';
+import { LegacyAgentMigrationPanel } from '../components/LegacyAgentMigrationPanel';
 import type {
   AccountGroup,
   AgentConnectionStatus,
@@ -155,7 +157,7 @@ export function AgentsPage({
   const [detail, setDetail] = useState<AiAgentDetailResponse | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailTab, setDetailTab] = useState<
-    'tasks' | 'sessions' | 'activity' | 'media' | 'history' | 'scheduled' | 'failed' | 'guide'
+    'tasks' | 'sessions' | 'activity' | 'media' | 'history' | 'scheduled' | 'failed' | 'legacy_migration' | 'guide'
   >('tasks');
   const [agentTasks, setAgentTasks] = useState<AgentTaskItem[]>([]);
   const [agentTaskCounts, setAgentTaskCounts] = useState<AgentTaskCounts | null>(null);
@@ -1013,6 +1015,7 @@ export function AgentsPage({
                     { id: 'history', label: `Riwayat Job (${detail.recentJobs.length})`, Icon: CheckCircle2 },
                     { id: 'scheduled', label: `Terjadwal (${detail.scheduledJobs.length})`, Icon: Clock },
                     { id: 'failed', label: `Gagal (${detail.failedJobs.length})`, Icon: XCircle },
+                    { id: 'legacy_migration', label: 'Migrasi Data Lama', Icon: Database },
                     { id: 'guide', label: 'Panduan & Connector', Icon: Send },
                   ].map((t) => (
                     <button
@@ -1315,6 +1318,18 @@ export function AgentsPage({
                       ))
                     )}
                   </div>
+                )}
+
+                {detailTab === 'legacy_migration' && (
+                  <LegacyAgentMigrationPanel
+                    agentId={detail.agent.id}
+                    agentName={detail.agent.name}
+                    timezone={timezone}
+                    onMigrationComplete={() => {
+                      void loadAll();
+                      void loadDetail(detail.agent.id);
+                    }}
+                  />
                 )}
 
                 {detailTab === 'guide' && (
