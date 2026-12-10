@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import {
+  Bot,
   Clapperboard,
   FolderOpen,
   History,
@@ -34,6 +35,7 @@ const NAV_ITEMS: Array<{ id: PageId; label: string; icon: typeof LayoutDashboard
   { id: 'upload', label: 'Konten', icon: Clapperboard },
   { id: 'queue', label: 'Antrean', icon: ListTodo },
   { id: 'accounts', label: 'Akun', icon: Users },
+  { id: 'agents', label: 'AI Agents', icon: Bot },
   { id: 'history', label: 'Riwayat', icon: History },
   { id: 'integrations', label: 'Integrasi', icon: Plug },
   { id: 'settings', label: 'Pengaturan', icon: Settings },

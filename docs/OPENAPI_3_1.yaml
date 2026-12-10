@@ -1,14 +1,18 @@
 openapi: 3.1.0
 info:
-  title: ClipFlow Auto Publisher API
-  version: 1.0.0
+  title: ClipMedia Auto Publisher API
+  version: 2.0.0
   description: >
-    API-first REST interface untuk mendistribusikan dan menjadwalkan video dari
-    agen AI eksternal (seperti Muse) ke YouTube Shorts, TikTok, Instagram Reels,
-    dan Facebook Reels melalui ClipFlow.
+    API-first REST interface asinkron multi-agent & multi-account untuk agen AI eksternal
+    (seperti Muse Clipping, Muse 3D Studio, dan Custom Agent) mendistribusikan dan menjadwalkan
+    video ke beberapa akun YouTube Shorts, TikTok, Instagram Reels, dan Facebook Reels melalui ClipMedia.
+    Setiap API Key agen memiliki cakupan Account Group, akun tujuan, izin scope, dan isolasi media/job
+    yang ditegakkan secara ketat di backend.
 servers:
+  - url: https://clipmedia-delta.vercel.app/api/v1
+    description: ClipMedia Production REST API v1
   - url: /api/v1
-    description: ClipFlow Versioned REST API
+    description: Relative REST API v1
 security:
   - BearerApiKey: []
 components:
@@ -16,16 +20,32 @@ components:
     BearerApiKey:
       type: http
       scheme: bearer
-      description: Scoped API key dibuat dari halaman Integrasi ClipFlow.
+      description: >
+        Scoped ClipMedia API Key (prefix cf_live_...) yang dibuat melalui halaman AI Agents atau Integrasi.
+        Juga dapat dikirim melalui header X-API-Key.
   schemas:
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+        code:
+          type: string
+        details:
+          type: object
     PresignRequest:
       type: object
-      required: [filename, contentType, fileSizeBytes]
+      required: [filename, fileSizeBytes]
       properties:
         filename:
           type: string
-          example: clip_podcast_01.mp4
+          example: clip_highlight_01.mp4
         contentType:
+          type: string
+          description: Tipe MIME video (juga menerima alias mimeType / content_type).
+          example: video/mp4
+        mimeType:
           type: string
           example: video/mp4
         fileSizeBytes:
@@ -33,14 +53,28 @@ components:
           example: 24500000
         sha256Hash:
           type: string
+        durationSeconds:
+          type: number
+        width:
+          type: integer
+        height:
+          type: integer
+        caption:
+          type: string
+        hashtags:
+          oneOf:
+            - type: string
+            - type: array
+              items:
+                type: string
         retentionHours:
           type: integer
-          default: 168
     MediaCompleteRequest:
       type: object
       properties:
         mediaAssetId:
           type: string
+          format: uuid
         remoteUrl:
           type: string
           format: uri
@@ -56,31 +90,58 @@ components:
           type: string
     PublishRequest:
       type: object
-      required: [mediaAssetId, title]
+      required: [mediaAssetId]
       properties:
         mediaAssetId:
           type: string
+          format: uuid
         title:
           type: string
+          description: Opsional. Hanya untuk label internal; judul YouTube dibuat otomatis dari caption & hashtags.
         caption:
           type: string
-        hashtags:
+        universalCaption:
           type: string
+        hashtags:
+          oneOf:
+            - type: string
+            - type: array
+              items:
+                type: string
+        tags:
+          oneOf:
+            - type: string
+            - type: array
+              items:
+                type: string
         platformCaptions:
           type: object
+          additionalProperties:
+            type: string
+        accountCaptions:
+          type: object
+          description: Override caption per socialAccountId (untuk publikasi ke beberapa akun pada platform yang sama).
           additionalProperties:
             type: string
         accountIds:
           type: array
           items:
             type: string
+            format: uuid
+        targetAccounts:
+          type: array
+          items:
+            type: string
+            format: uuid
         accountGroupIds:
           type: array
           items:
             type: string
+            format: uuid
         privacyStatus:
           type: string
           enum: [public, unlisted, private, followers_only]
+          default: public
         idempotencyKey:
           type: string
     ScheduleRequest:
@@ -103,9 +164,76 @@ paths:
       responses:
         '200':
           description: Layanan aktif
+  /agent/me:
+    get:
+      summary: Profil AI Agent terautentikasi, izin efektif, dan daftar grup/akun yang diizinkan
+      responses:
+        '200':
+          description: Informasi identitas dan cakupan AI Agent
+        '401':
+          description: API Key tidak valid atau dicabut
+        '403':
+          description: AI Agent dinonaktifkan atau diarsipkan
+  /agent/heartbeat:
+    post:
+      summary: Kirim sinyal heartbeat ringan dari AI Agent untuk pemantauan status koneksi nyata
+      responses:
+        '200':
+          description: Timestamp heartbeat tercatat
+  /accounts:
+    get:
+      summary: Daftar akun media sosial aktif yang diizinkan untuk AI Agent ini (tanpa token OAuth)
+      responses:
+        '200':
+          description: Daftar akun sosial yang diizinkan
+  /account-groups:
+    get:
+      summary: Daftar Account Group aktif beserta anggota akun yang diizinkan untuk AI Agent ini
+      responses:
+        '200':
+          description: Daftar grup akun
+  /media:
+    get:
+      summary: Daftar aset media milik AI Agent ini di Pustaka Media
+      parameters:
+        - name: source
+          in: query
+          schema:
+            type: string
+            enum: [all, muse, manual]
+        - name: page
+          in: query
+          schema:
+            type: integer
+            default: 1
+        - name: pageSize
+          in: query
+          schema:
+            type: integer
+            default: 24
+      responses:
+        '200':
+          description: Daftar aset media yang diizinkan
+  /media/{id}:
+    get:
+      summary: Detail satu aset media milik AI Agent ini
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Detail aset media
+        '403':
+          description: Aset media milik AI Agent lain
+        '404':
+          description: Aset media tidak ditemukan
   /media/presign:
     post:
-      summary: Minta URL unggah sementara (presigned URL) ke Cloudflare R2
+      summary: Minta URL unggah sementara (presigned PUT URL) ke Cloudflare R2
       requestBody:
         required: true
         content:
@@ -117,7 +245,7 @@ paths:
           description: URL unggah sementara berhasil dibuat
   /media/complete:
     post:
-      summary: Daftarkan unggahan video selesai atau tarik dari remote URL aman
+      summary: Konfirmasi unggahan video selesai atau tarik dari remote URL aman
       requestBody:
         required: true
         content:
@@ -129,7 +257,13 @@ paths:
           description: Aset media siap dipublikasikan
   /publish:
     post:
-      summary: Publikasikan video segera ke platform atau grup akun terpilih
+      summary: Antrekan publikasi asinkron segera ke satu atau banyak akun target (HTTP 202 Accepted)
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          schema:
+            type: string
       requestBody:
         required: true
         content:
@@ -137,11 +271,23 @@ paths:
             schema:
               $ref: '#/components/schemas/PublishRequest'
       responses:
-        '201':
-          description: Job publikasi dibuat
+        '202':
+          description: Job publikasi independen per akun berhasil diantrekan
+        '200':
+          description: Replay idempoten atau pencegahan duplikasi
+        '403':
+          description: Mencoba memublikasikan ke akun/grup atau media di luar izin AI Agent
+        '409':
+          description: Sebagian target sudah memiliki job aktif/terpublikasi untuk aset media ini
   /schedule:
     post:
-      summary: Jadwalkan publikasi video dengan interval opsional
+      summary: Jadwalkan publikasi asinkron ke satu atau banyak akun dengan interval opsional (HTTP 202 Accepted)
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          schema:
+            type: string
       requestBody:
         required: true
         content:
@@ -149,65 +295,77 @@ paths:
             schema:
               $ref: '#/components/schemas/ScheduleRequest'
       responses:
-        '201':
-          description: Job jadwal dibuat
-  /accounts:
-    get:
-      summary: Daftar akun media sosial terhubung
-      responses:
-        '200':
-          description: Daftar akun sosial
-  /account-groups:
-    get:
-      summary: Daftar grup akun publikasi
-      responses:
-        '200':
-          description: Daftar grup akun
+        '202':
+          description: Job jadwal independen per akun berhasil disimpan
+        '403':
+          description: Mencoba menjadwalkan ke akun/grup atau media di luar izin AI Agent
   /jobs:
     get:
-      summary: Daftar antrean publikasi
+      summary: Daftar antrean publikasi milik AI Agent ini
+      parameters:
+        - name: status
+          in: query
+          schema:
+            type: string
       responses:
         '200':
           description: Daftar job publikasi
   /jobs/{id}:
     get:
-      summary: Detail status job publikasi
+      summary: Detail status job publikasi milik AI Agent ini
       parameters:
         - name: id
           in: path
           required: true
           schema:
             type: string
+            format: uuid
       responses:
         '200':
           description: Detail job
+        '403':
+          description: Job milik AI Agent lain
   /jobs/{id}/retry:
     post:
-      summary: Ulangi job yang gagal
+      summary: Antrekan ulang job gagal milik AI Agent ini (menolak retry otomatis pada TIKTOK_SANDBOX_OR_POLICY)
       parameters:
         - name: id
           in: path
           required: true
           schema:
             type: string
+            format: uuid
       responses:
-        '200':
+        '202':
           description: Job dijadwalkan ulang
+        '403':
+          description: Job milik AI Agent lain
+        '409':
+          description: Job tidak memenuhi syarat untuk retry atau terblokir kebijakan TikTok
   /jobs/{id}/cancel:
     post:
-      summary: Batalkan job yang tertunda
+      summary: Batalkan job tertunda/terjadwal milik AI Agent ini
       parameters:
         - name: id
           in: path
           required: true
           schema:
             type: string
+            format: uuid
       responses:
         '200':
           description: Job dibatalkan
+        '403':
+          description: Job milik AI Agent lain
+  /content:
+    get:
+      summary: Daftar konten milik AI Agent ini
+      responses:
+        '200':
+          description: Daftar konten
   /history:
     get:
-      summary: Riwayat hasil publikasi
+      summary: Riwayat hasil publikasi milik AI Agent ini
       responses:
         '200':
           description: Daftar riwayat publikasi

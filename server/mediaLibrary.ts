@@ -80,6 +80,10 @@ export interface SafeDeleteMediaResult {
 export interface MediaLibraryQueryOptions {
   search?: string;
   source?: 'all' | 'muse_agent' | 'manual';
+  agentId?: string;
+  accountGroupId?: string;
+  accountId?: string;
+  platform?: string;
   publicationStatus?:
     | 'all'
     | 'unpublished'
@@ -123,8 +127,10 @@ export interface MediaLibraryItemDTO {
   width: number | null;
   height: number | null;
   aspectRatio: string | null;
-  sourceType: 'manual' | 'muse_agent' | 'remote_url';
-  sourceLabel: 'Muse AI' | 'Manual Upload';
+  sourceType: 'manual' | 'muse_agent' | 'ai_agent' | 'remote_url';
+  sourceLabel: string;
+  agentId: string | null;
+  agentName: string | null;
   storageProvider: string;
   objectKey: string;
   status: string;
@@ -182,7 +188,7 @@ export interface StorageCleanupCandidate {
   id: string;
   title: string;
   originalFilename: string;
-  sourceLabel: 'Muse AI' | 'Manual Upload';
+  sourceLabel: string;
   fileSizeBytes: number;
   createdAt: string;
   expiresAt: string | null;
@@ -906,15 +912,17 @@ export async function getMediaLibraryData(params: {
 
   const assetRows = db
     .prepare(
-      `SELECT id, workspace_id, storage_provider, object_key, original_filename, title, caption,
-              hashtags, tags, thumbnail_object_key, mime_type, file_size_bytes, sha256_hash,
-              duration_seconds, width, height, source_type, retention_hours, expires_at,
-              protect_from_auto_delete, status, storage_status, storage_verified_at,
-              deleted_at, created_at, updated_at
-       FROM media_assets
-       WHERE workspace_id = ?
-         AND status != 'aborted'
-       ORDER BY created_at DESC`
+      `SELECT ma.id, ma.workspace_id, ma.storage_provider, ma.object_key, ma.original_filename, ma.title, ma.caption,
+              ma.hashtags, ma.tags, ma.thumbnail_object_key, ma.mime_type, ma.file_size_bytes, ma.sha256_hash,
+              ma.duration_seconds, ma.width, ma.height, ma.source_type, ma.agent_id, ag.name AS agent_name,
+              ma.retention_hours, ma.expires_at,
+              ma.protect_from_auto_delete, ma.status, ma.storage_status, ma.storage_verified_at,
+              ma.deleted_at, ma.created_at, ma.updated_at
+       FROM media_assets ma
+       LEFT JOIN ai_agents ag ON ag.id = ma.agent_id
+       WHERE ma.workspace_id = ?
+         AND ma.status != 'aborted'
+       ORDER BY ma.created_at DESC`
     )
     .all(workspaceId) as Array<{
     id: string;
@@ -934,6 +942,8 @@ export async function getMediaLibraryData(params: {
     width: number | null;
     height: number | null;
     source_type: string;
+    agent_id: string | null;
+    agent_name: string | null;
     retention_hours: number;
     expires_at: string | null;
     protect_from_auto_delete: number | null;
@@ -1009,14 +1019,24 @@ export async function getMediaLibraryData(params: {
               : 'available';
 
     const isActiveInStorage = !row.deleted_at && storageStatus !== 'deleted' && storageStatus !== 'pending_upload';
-    const isMuse = row.source_type === 'muse_agent' || row.source_type === 'remote_url';
+    const isMuse =
+      row.source_type === 'muse_agent' ||
+      row.source_type === 'ai_agent' ||
+      row.source_type === 'remote_url' ||
+      Boolean(row.agent_id);
     const sourceType: MediaLibraryItemDTO['sourceType'] =
-      row.source_type === 'muse_agent'
-        ? 'muse_agent'
-        : row.source_type === 'remote_url'
-          ? 'remote_url'
-          : 'manual';
-    const sourceLabel: MediaLibraryItemDTO['sourceLabel'] = isMuse ? 'Muse AI' : 'Manual Upload';
+      row.source_type === 'ai_agent'
+        ? 'ai_agent'
+        : row.source_type === 'muse_agent'
+          ? 'muse_agent'
+          : row.source_type === 'remote_url'
+            ? 'remote_url'
+            : 'manual';
+    const sourceLabel = row.agent_name
+      ? row.agent_name
+      : isMuse
+        ? 'Muse AI (Legacy)'
+        : 'Manual Upload';
 
     // Aggregate per-account latest status (jobs are ordered created_at DESC)
     const latestByAccount = new Map<string, MediaLibraryPlatformSummary>();
@@ -1174,6 +1194,8 @@ export async function getMediaLibraryData(params: {
       ),
       sourceType,
       sourceLabel,
+      agentId: row.agent_id ?? null,
+      agentName: row.agent_name ?? null,
       storageProvider: row.storage_provider || (infra.r2Configured ? 'r2' : 'local_preview'),
       objectKey: row.object_key,
       status: row.status,
@@ -1214,9 +1236,39 @@ export async function getMediaLibraryData(params: {
   }
 
   if (query.source === 'muse_agent') {
-    filtered = filtered.filter((i) => i.sourceType === 'muse_agent' || i.sourceType === 'remote_url');
+    filtered = filtered.filter(
+      (i) => i.sourceType === 'muse_agent' || i.sourceType === 'ai_agent' || i.sourceType === 'remote_url' || Boolean(i.agentId)
+    );
   } else if (query.source === 'manual') {
-    filtered = filtered.filter((i) => i.sourceType === 'manual');
+    filtered = filtered.filter((i) => i.sourceType === 'manual' && !i.agentId);
+  }
+
+  if (query.agentId && query.agentId !== 'all') {
+    if (query.agentId === 'manual') {
+      filtered = filtered.filter((i) => i.sourceType === 'manual' && !i.agentId);
+    } else if (query.agentId === 'legacy_muse') {
+      filtered = filtered.filter(
+        (i) => !i.agentId && (i.sourceType === 'muse_agent' || i.sourceType === 'remote_url' || i.sourceType === 'ai_agent')
+      );
+    } else {
+      filtered = filtered.filter((i) => i.agentId === query.agentId);
+    }
+  }
+
+  if (query.accountGroupId && query.accountGroupId !== 'all') {
+    const memberRows = db
+      .prepare(`SELECT social_account_id FROM account_group_members WHERE group_id = ?`)
+      .all(query.accountGroupId) as Array<{ social_account_id: string }>;
+    const memberSet = new Set(memberRows.map((m) => m.social_account_id));
+    filtered = filtered.filter((i) => i.platformSummaries.some((s) => memberSet.has(s.accountId)));
+  }
+
+  if (query.accountId && query.accountId !== 'all') {
+    filtered = filtered.filter((i) => i.platformSummaries.some((s) => s.accountId === query.accountId));
+  }
+
+  if (query.platform && query.platform !== 'all') {
+    filtered = filtered.filter((i) => i.platformSummaries.some((s) => s.platform === query.platform));
   }
 
   if (query.publicationStatus && query.publicationStatus !== 'all') {

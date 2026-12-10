@@ -25,6 +25,8 @@ export const ALLOWED_API_KEY_SCOPES = [
 export interface ApiKeyRecord {
   id: string;
   workspace_id: string;
+  agent_id: string | null;
+  agent_name?: string | null;
   name: string;
   key_prefix: string;
   permissions_json: string;
@@ -49,6 +51,8 @@ export interface ApiKeyCounts {
 export interface ApiActivityLogRecord {
   id: string;
   api_key_id: string | null;
+  agent_id: string | null;
+  agent_name: string | null;
   method: string;
   path: string;
   status_code: number;
@@ -111,10 +115,13 @@ function normalizeKeyRecord(raw: Record<string, unknown>, nowMs = Date.now()): A
   const revokedAt = typeof raw.revoked_at === 'string' && raw.revoked_at ? raw.revoked_at : null;
   const expiresAt = typeof raw.expires_at === 'string' && raw.expires_at ? raw.expires_at : null;
   const lastUsedAt = typeof raw.last_used_at === 'string' && raw.last_used_at ? raw.last_used_at : null;
+  const agentId = typeof raw.agent_id === 'string' && raw.agent_id ? raw.agent_id : null;
 
   return {
     id: String(raw.id),
     workspace_id: String(raw.workspace_id),
+    agent_id: agentId,
+    agent_name: typeof raw.agent_name === 'string' ? raw.agent_name : null,
     name: String(raw.name || ''),
     key_prefix: String(raw.key_prefix || ''),
     permissions_json: JSON.stringify(permissions),
@@ -204,6 +211,7 @@ function mapSupabaseWriteError(
 function upsertKeyIntoLocalMirror(row: {
   id: string;
   workspace_id: string;
+  agent_id?: string | null;
   name: string;
   key_prefix: string;
   key_hash?: string | null;
@@ -216,20 +224,22 @@ function upsertKeyIntoLocalMirror(row: {
   created_at: string;
 }): void {
   const existing = db
-    .prepare(`SELECT key_hash FROM api_keys WHERE id = ?`)
-    .get(row.id) as { key_hash: string } | undefined;
+    .prepare(`SELECT key_hash, agent_id FROM api_keys WHERE id = ?`)
+    .get(row.id) as { key_hash: string; agent_id: string | null } | undefined;
   const resolvedHash = row.key_hash || existing?.key_hash || `remote-${row.id}`;
+  const resolvedAgentId = row.agent_id !== undefined ? row.agent_id : (existing?.agent_id ?? null);
 
   db.exec('PRAGMA foreign_keys = OFF;');
   try {
     db.prepare(
       `INSERT OR REPLACE INTO api_keys (
-        id, workspace_id, name, key_prefix, key_hash, permissions_json,
+        id, workspace_id, agent_id, name, key_prefix, key_hash, permissions_json,
         allowed_group_ids_json, rate_limit_per_min, expires_at, last_used_at, revoked_at, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
       row.id,
       row.workspace_id,
+      resolvedAgentId,
       row.name,
       row.key_prefix,
       resolvedHash,
@@ -290,6 +300,7 @@ function reconcileLocalKeysFromRemote(workspaceId: string, remoteRows: Record<st
     upsertKeyIntoLocalMirror({
       id: String(r.id),
       workspace_id: String(r.workspace_id || workspaceId),
+      agent_id: typeof r.agent_id === 'string' ? r.agent_id : null,
       name: String(r.name || ''),
       key_prefix: String(r.key_prefix || ''),
       key_hash: typeof r.key_hash === 'string' ? r.key_hash : null,
@@ -314,15 +325,17 @@ function reconcileLocalActivityLogsFromRemote(
     for (const al of remoteLogs) {
       db.prepare(
         `INSERT OR REPLACE INTO api_activity_logs (
-          id, workspace_id, api_key_id, api_key_name, api_key_prefix, method, path,
+          id, workspace_id, api_key_id, api_key_name, api_key_prefix, agent_id, agent_name, method, path,
           status_code, ip_address, duration_ms, error_message, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ).run(
         String(al.id),
         String(al.workspace_id || workspaceId),
         (al.api_key_id as string) ?? null,
         (al.api_key_name as string) ?? null,
         (al.api_key_prefix as string) ?? null,
+        (al.agent_id as string) ?? null,
+        (al.agent_name as string) ?? null,
         String(al.method || 'GET'),
         String(al.path || ''),
         Number(al.status_code ?? 0),
@@ -340,12 +353,15 @@ function reconcileLocalActivityLogsFromRemote(
 function readLocalActivityLogs(workspaceId: string, limit = 50): ApiActivityLogRecord[] {
   const rows = db
     .prepare(
-      `SELECT l.id, l.api_key_id, l.method, l.path, l.status_code, l.duration_ms, l.error_message, l.created_at,
+      `SELECT l.id, l.api_key_id, COALESCE(l.agent_id, k.agent_id) AS agent_id,
+              COALESCE(ag.name, l.agent_name) AS agent_name,
+              l.method, l.path, l.status_code, l.duration_ms, l.error_message, l.created_at,
               COALESCE(k.name, l.api_key_name) AS key_name,
               COALESCE(k.key_prefix, l.api_key_prefix) AS key_prefix,
               CASE WHEN k.id IS NULL AND (l.api_key_name IS NOT NULL OR l.api_key_prefix IS NOT NULL OR l.api_key_id IS NULL) THEN 1 ELSE 0 END AS key_deleted
        FROM api_activity_logs l
        LEFT JOIN api_keys k ON k.id = l.api_key_id
+       LEFT JOIN ai_agents ag ON ag.id = COALESCE(l.agent_id, k.agent_id)
        WHERE l.workspace_id = ?
        ORDER BY l.created_at DESC
        LIMIT ?`
@@ -355,6 +371,8 @@ function readLocalActivityLogs(workspaceId: string, limit = 50): ApiActivityLogR
   return rows.map((r) => ({
     id: String(r.id),
     api_key_id: (r.api_key_id as string) ?? null,
+    agent_id: (r.agent_id as string) ?? null,
+    agent_name: (r.agent_name as string) ?? null,
     method: String(r.method),
     path: String(r.path),
     status_code: Number(r.status_code),
@@ -375,7 +393,7 @@ async function fetchRemoteActivityLogs(
   const primary = await client
     .from('api_activity_logs')
     .select(
-      'id, workspace_id, api_key_id, api_key_name, api_key_prefix, method, path, status_code, ip_address, duration_ms, error_message, created_at'
+      'id, workspace_id, api_key_id, api_key_name, api_key_prefix, agent_id, agent_name, method, path, status_code, ip_address, duration_ms, error_message, created_at'
     )
     .eq('workspace_id', workspaceId)
     .order('created_at', { ascending: false })
@@ -387,8 +405,7 @@ async function fetchRemoteActivityLogs(
 
   const errCode = (primary.error as { code?: string }).code || '';
   const errMsg = primary.error.message || '';
-  if (errCode === '42703' || errCode === 'PGRST204' || /api_key_name|api_key_prefix/i.test(errMsg)) {
-    // Graceful fallback before Migration 003 is applied
+  if (errCode === '42703' || errCode === 'PGRST204' || /api_key_name|api_key_prefix|agent_id|agent_name/i.test(errMsg)) {
     const legacy = await client
       .from('api_activity_logs')
       .select('id, workspace_id, api_key_id, method, path, status_code, ip_address, duration_ms, error_message, created_at')
@@ -433,22 +450,53 @@ export async function listWorkspaceApiKeys(params: {
       };
     }
 
-    const { data: remoteKeys, error: keysErr } = await client
+    let remoteKeys: Record<string, unknown>[] | null = null;
+    const primaryKeys = await client
       .from('api_keys')
       .select(
-        'id, workspace_id, name, key_prefix, key_hash, permissions, allowed_group_ids, rate_limit_per_min, expires_at, last_used_at, revoked_at, created_at'
+        'id, workspace_id, agent_id, name, key_prefix, key_hash, permissions, allowed_group_ids, rate_limit_per_min, expires_at, last_used_at, revoked_at, created_at'
       )
       .eq('workspace_id', workspaceId)
       .order('created_at', { ascending: false });
 
-    if (keysErr) {
-      return mapSupabaseWriteError(keysErr, 'api_keys', 'membaca daftar API Key');
+    if (primaryKeys.error) {
+      const errCode = (primaryKeys.error as { code?: string }).code || '';
+      const errMsg = primaryKeys.error.message || '';
+      if (errCode === '42703' || errCode === 'PGRST204' || /agent_id/i.test(errMsg)) {
+        const legacyKeys = await client
+          .from('api_keys')
+          .select(
+            'id, workspace_id, name, key_prefix, key_hash, permissions, allowed_group_ids, rate_limit_per_min, expires_at, last_used_at, revoked_at, created_at'
+          )
+          .eq('workspace_id', workspaceId)
+          .order('created_at', { ascending: false });
+        if (legacyKeys.error) {
+          return mapSupabaseWriteError(legacyKeys.error, 'api_keys', 'membaca daftar API Key');
+        }
+        remoteKeys = (legacyKeys.data || []) as Record<string, unknown>[];
+      } else {
+        return mapSupabaseWriteError(primaryKeys.error, 'api_keys', 'membaca daftar API Key');
+      }
+    } else {
+      remoteKeys = (primaryKeys.data || []) as Record<string, unknown>[];
     }
 
-    const rows = (remoteKeys || []) as Record<string, unknown>[];
+    const rows = remoteKeys || [];
     reconcileLocalKeysFromRemote(workspaceId, rows);
+    const agentNameRows = db
+      .prepare(`SELECT id, name FROM ai_agents WHERE workspace_id = ?`)
+      .all(workspaceId) as Array<{ id: string; name: string }>;
+    const agentNameMap = new Map(agentNameRows.map((a) => [a.id, a.name]));
     const nowMs = Date.now();
-    allKeys = rows.map((r) => normalizeKeyRecord(r, nowMs));
+    allKeys = rows.map((r) =>
+      normalizeKeyRecord(
+        {
+          ...r,
+          agent_name: typeof r.agent_id === 'string' ? (agentNameMap.get(r.agent_id) ?? null) : null,
+        },
+        nowMs
+      )
+    );
     syncedWithSupabase = true;
 
     const remoteLogs = await fetchRemoteActivityLogs(client, workspaceId, 50);
@@ -458,9 +506,11 @@ export async function listWorkspaceApiKeys(params: {
   } else {
     const localRows = db
       .prepare(
-        `SELECT id, workspace_id, name, key_prefix, permissions_json, allowed_group_ids_json,
-                rate_limit_per_min, expires_at, last_used_at, revoked_at, created_at
-         FROM api_keys WHERE workspace_id = ? ORDER BY created_at DESC`
+        `SELECT k.id, k.workspace_id, k.agent_id, ag.name AS agent_name, k.name, k.key_prefix, k.permissions_json, k.allowed_group_ids_json,
+                k.rate_limit_per_min, k.expires_at, k.last_used_at, k.revoked_at, k.created_at
+         FROM api_keys k
+         LEFT JOIN ai_agents ag ON ag.id = k.agent_id
+         WHERE k.workspace_id = ? ORDER BY k.created_at DESC`
       )
       .all(workspaceId) as Array<Record<string, unknown>>;
     const nowMs = Date.now();
@@ -484,6 +534,7 @@ export async function listWorkspaceApiKeys(params: {
 export async function createWorkspaceApiKey(params: {
   workspaceId: string;
   userAccessToken?: string | null;
+  agentId?: string | null;
   name: string;
   permissions: string[];
   allowedGroupIds: string[];
@@ -496,7 +547,7 @@ export async function createWorkspaceApiKey(params: {
     persistedToSupabase: boolean;
   }>
 > {
-  const { workspaceId, userAccessToken, name, permissions, allowedGroupIds, rateLimitPerMin, expiresInDays } = params;
+  const { workspaceId, userAccessToken, agentId = null, name, permissions, allowedGroupIds, rateLimitPerMin, expiresInDays } = params;
 
   const allowedScopeSet = new Set<string>(ALLOWED_API_KEY_SCOPES);
   const normalizedPermissions = Array.from(new Set(permissions.filter((p) => allowedScopeSet.has(p))));
@@ -509,6 +560,24 @@ export async function createWorkspaceApiKey(params: {
       errorCategory: 'validation',
       errorSource: 'backend',
     };
+  }
+
+  let resolvedAgentName: string | null = null;
+  if (agentId) {
+    const agentRow = db
+      .prepare(`SELECT id, name FROM ai_agents WHERE id = ? AND workspace_id = ?`)
+      .get(agentId, workspaceId) as { id: string; name: string } | undefined;
+    if (!agentRow) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        error: 'AI Agent yang dipilih tidak valid atau tidak dimiliki workspace ini.',
+        errorCode: 'INVALID_AGENT',
+        errorCategory: 'validation',
+        errorSource: 'backend',
+      };
+    }
+    resolvedAgentName = agentRow.name;
   }
 
   // Validate that all specified allowedGroupIds belong to this workspace
@@ -555,39 +624,68 @@ export async function createWorkspaceApiKey(params: {
       };
     }
 
-    const { data: inserted, error: insertErr } = await client
+    const baseInsert = {
+      id,
+      workspace_id: workspaceId,
+      name,
+      key_prefix: keyPrefix,
+      key_hash: keyHash,
+      permissions: normalizedPermissions,
+      allowed_group_ids: cleanGroupIds,
+      rate_limit_per_min: rateLimitPerMin,
+      expires_at: expiresAt,
+      created_at: createdAt,
+    };
+
+    const primaryRes = await client
       .from('api_keys')
-      .insert({
-        id,
-        workspace_id: workspaceId,
-        name,
-        key_prefix: keyPrefix,
-        key_hash: keyHash,
-        permissions: normalizedPermissions,
-        allowed_group_ids: cleanGroupIds,
-        rate_limit_per_min: rateLimitPerMin,
-        expires_at: expiresAt,
-        created_at: createdAt,
-      })
+      .insert({ ...baseInsert, agent_id: agentId })
       .select(
-        'id, workspace_id, name, key_prefix, permissions, allowed_group_ids, rate_limit_per_min, expires_at, last_used_at, revoked_at, created_at'
+        'id, workspace_id, agent_id, name, key_prefix, permissions, allowed_group_ids, rate_limit_per_min, expires_at, last_used_at, revoked_at, created_at'
       )
       .single();
 
-    if (insertErr || !inserted) {
+    let insertedRow = primaryRes.data as Record<string, unknown> | null;
+    if (primaryRes.error) {
+      const code = (primaryRes.error as { code?: string }).code || '';
+      const msg = primaryRes.error.message || '';
+      if (code === '42703' || code === 'PGRST204' || /agent_id/i.test(msg)) {
+        const legacyRes = await client
+          .from('api_keys')
+          .insert(baseInsert)
+          .select(
+            'id, workspace_id, name, key_prefix, permissions, allowed_group_ids, rate_limit_per_min, expires_at, last_used_at, revoked_at, created_at'
+          )
+          .single();
+        if (legacyRes.error || !legacyRes.data) {
+          return mapSupabaseWriteError(
+            legacyRes.error || { message: 'Database tidak mengembalikan baris API Key yang baru dibuat.' },
+            'api_keys',
+            'menyimpan API Key baru'
+          );
+        }
+        insertedRow = { ...(legacyRes.data as Record<string, unknown>), agent_id: agentId };
+      } else {
+        return mapSupabaseWriteError(primaryRes.error, 'api_keys', 'menyimpan API Key baru');
+      }
+    }
+
+    if (!insertedRow) {
       return mapSupabaseWriteError(
-        insertErr || { message: 'Database tidak mengembalikan baris API Key yang baru dibuat.' },
+        { message: 'Database tidak mengembalikan baris API Key yang baru dibuat.' },
         'api_keys',
         'menyimpan API Key baru'
       );
     }
 
     persistedToSupabase = true;
-    savedRecord = normalizeKeyRecord(inserted as Record<string, unknown>);
+    savedRecord = normalizeKeyRecord({ ...insertedRow, agent_name: resolvedAgentName });
   } else {
     savedRecord = normalizeKeyRecord({
       id,
       workspace_id: workspaceId,
+      agent_id: agentId,
+      agent_name: resolvedAgentName,
       name,
       key_prefix: keyPrefix,
       permissions: normalizedPermissions,
@@ -604,6 +702,7 @@ export async function createWorkspaceApiKey(params: {
   upsertKeyIntoLocalMirror({
     id: savedRecord.id,
     workspace_id: savedRecord.workspace_id,
+    agent_id: savedRecord.agent_id,
     name: savedRecord.name,
     key_prefix: savedRecord.key_prefix,
     key_hash: keyHash,
@@ -621,6 +720,121 @@ export async function createWorkspaceApiKey(params: {
     apiKey: savedRecord,
     plainTextKeyOnce: rawSecret,
     persistedToSupabase,
+  };
+}
+
+/**
+ * Safely associates or unlinks an existing API Key (including the legacy production Muse API key)
+ * with an AI Agent record WITHOUT rotating, re-hashing, or invalidating the secret key.
+ */
+export async function assignApiKeyToAgent(params: {
+  workspaceId: string;
+  keyId: string;
+  agentId: string | null;
+  userAccessToken?: string | null;
+}): Promise<ApiKeyOperationResult<{ apiKey: ApiKeyRecord }>> {
+  const { workspaceId, keyId, agentId, userAccessToken } = params;
+  let resolvedAgentName: string | null = null;
+  if (agentId) {
+    const ag = db
+      .prepare(`SELECT id, name FROM ai_agents WHERE id = ? AND workspace_id = ?`)
+      .get(agentId, workspaceId) as { id: string; name: string } | undefined;
+    if (!ag) {
+      return {
+        ok: false,
+        httpStatus: 404,
+        error: 'AI Agent tidak ditemukan pada workspace ini.',
+        errorCode: 'AGENT_NOT_FOUND',
+        errorCategory: 'not_found',
+        errorSource: 'backend',
+      };
+    }
+    resolvedAgentName = ag.name;
+  }
+
+  const { supabaseConfigured, client } = resolveSupabaseClientForApiKeys(userAccessToken);
+  if (supabaseConfigured) {
+    if (!client) {
+      return {
+        ok: false,
+        httpStatus: 503,
+        error: 'Koneksi Supabase tidak tersedia untuk menautkan API Key ke AI Agent.',
+        errorCode: 'SUPABASE_CLIENT_UNAVAILABLE',
+        errorCategory: 'config',
+        errorSource: 'supabase',
+      };
+    }
+
+    const { data: updated, error: updateErr } = await client
+      .from('api_keys')
+      .update({ agent_id: agentId })
+      .eq('id', keyId)
+      .eq('workspace_id', workspaceId)
+      .select(
+        'id, workspace_id, agent_id, name, key_prefix, key_hash, permissions, allowed_group_ids, rate_limit_per_min, expires_at, last_used_at, revoked_at, created_at'
+      )
+      .maybeSingle();
+
+    if (updateErr) {
+      const code = (updateErr as { code?: string }).code || '';
+      const msg = updateErr.message || '';
+      if (code === '42703' || code === 'PGRST204' || /agent_id/i.test(msg)) {
+        return {
+          ok: false,
+          httpStatus: 409,
+          error: 'Kolom api_keys.agent_id belum tersedia di Supabase. Jalankan migrasi 007_multi_agent_and_multi_account.sql terlebih dahulu.',
+          errorCode: 'MIGRATION_007_REQUIRED',
+          errorCategory: 'schema',
+          errorSource: 'supabase',
+        };
+      }
+      return mapSupabaseWriteError(updateErr, 'api_keys', 'menautkan API Key ke AI Agent');
+    }
+
+    if (!updated) {
+      return {
+        ok: false,
+        httpStatus: 404,
+        error: 'API Key tidak ditemukan pada workspace ini.',
+        errorCode: 'API_KEY_NOT_FOUND',
+        errorCategory: 'not_found',
+        errorSource: 'backend',
+      };
+    }
+
+    const normalized = normalizeKeyRecord({ ...(updated as Record<string, unknown>), agent_name: resolvedAgentName });
+    upsertKeyIntoLocalMirror({
+      ...normalized,
+      key_hash: typeof (updated as Record<string, unknown>).key_hash === 'string'
+        ? String((updated as Record<string, unknown>).key_hash)
+        : null,
+    });
+    return { ok: true, apiKey: normalized };
+  }
+
+  const existing = db
+    .prepare(
+      `SELECT id, workspace_id, agent_id, name, key_prefix, permissions_json, allowed_group_ids_json,
+              rate_limit_per_min, expires_at, last_used_at, revoked_at, created_at
+       FROM api_keys WHERE id = ? AND workspace_id = ?`
+    )
+    .get(keyId, workspaceId) as Record<string, unknown> | undefined;
+
+  if (!existing) {
+    return {
+      ok: false,
+      httpStatus: 404,
+      error: 'API Key tidak ditemukan pada workspace ini.',
+      errorCode: 'API_KEY_NOT_FOUND',
+      errorCategory: 'not_found',
+      errorSource: 'backend',
+    };
+  }
+
+  db.prepare(`UPDATE api_keys SET agent_id = ? WHERE id = ? AND workspace_id = ?`).run(agentId, keyId, workspaceId);
+  return {
+    ok: true,
+    apiKey: normalizeKeyRecord({ ...existing, agent_id: agentId, agent_name: resolvedAgentName }),
   };
 }
 

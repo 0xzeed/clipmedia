@@ -4,6 +4,7 @@ export type PageId =
   | 'upload'
   | 'queue'
   | 'accounts'
+  | 'agents'
   | 'history'
   | 'integrations'
   | 'settings';
@@ -110,6 +111,8 @@ export interface IntegrationItem {
   isEnabled: boolean;
   status: string;
   connectedAccounts: number;
+  issueAccounts?: number;
+  totalAccounts?: number;
   lastTestedAt: string | null;
   lastError: string | null;
   updatedAt: string | null;
@@ -128,6 +131,14 @@ export interface SocialAccount {
   last_synced_at: string | null;
   last_error: string | null;
   created_at: string;
+  groupIds?: string[];
+  groupNames?: string[];
+  directAgentIds?: string[];
+  agentIds?: string[];
+  agentNames?: string[];
+  activeJobsCount?: number;
+  scheduledJobsCount?: number;
+  publishedCount?: number;
 }
 
 export interface AccountGroup {
@@ -135,7 +146,123 @@ export interface AccountGroup {
   name: string;
   description: string | null;
   is_default: number;
+  archived_at?: string | null;
   memberIds: string[];
+  connectedAccountCount?: number;
+  associatedAgents?: Array<{ id: string; name: string; is_enabled: boolean }>;
+}
+
+export type AiAgentType = 'muse_ai' | 'custom_agent' | 'external_automation';
+export type AgentConnectionStatus = 'active' | 'idle' | 'never_connected' | 'disabled' | 'archived';
+
+export interface AiAgentStats {
+  uploadedMediaCount: number;
+  activeJobsCount: number;
+  scheduledJobsCount: number;
+  publishedJobsCount: number;
+  failedJobsCount: number;
+  totalApiRequests: number;
+  activeApiKeysCount: number;
+  effectiveAccountCount: number;
+}
+
+export interface AiAgentSummary {
+  id: string;
+  workspace_id: string;
+  name: string;
+  slug: string;
+  description: string;
+  agent_type: AiAgentType;
+  avatar_icon: string;
+  is_enabled: boolean;
+  connection_status: AgentConnectionStatus;
+  allowed_group_ids: string[];
+  allowed_account_ids: string[];
+  permissions: string[];
+  approval_required: boolean;
+  last_activity_at: string | null;
+  last_heartbeat_at: string | null;
+  archived_at: string | null;
+  created_at: string;
+  updated_at: string;
+  stats: AiAgentStats;
+  allowedGroups: Array<{ id: string; name: string; accountCount: number }>;
+  effectiveAccounts: Array<{
+    id: string;
+    platform: PlatformId;
+    display_name: string;
+    username: string | null;
+    connection_status: string;
+  }>;
+  apiKeys: Array<{
+    id: string;
+    name: string;
+    key_prefix: string;
+    status: string;
+    last_used_at: string | null;
+    created_at: string;
+  }>;
+}
+
+export interface UnassignedApiKeySummary {
+  id: string;
+  name: string;
+  key_prefix: string;
+  last_used_at: string | null;
+  created_at: string;
+}
+
+export interface AiAgentDetailResponse {
+  agent: AiAgentSummary;
+  recentMedia: Array<{
+    id: string;
+    original_filename: string;
+    title: string | null;
+    caption: string | null;
+    hashtags: string | null;
+    file_size_bytes: number;
+    status: string;
+    storage_status: string | null;
+    created_at: string;
+  }>;
+  recentJobs: Array<{
+    id: string;
+    post_id: string;
+    media_asset_id: string;
+    social_account_id: string;
+    platform: PlatformId;
+    status: string;
+    progress_pct: number;
+    retry_count: number;
+    max_retries: number;
+    scheduled_for: string;
+    completed_at: string | null;
+    published_url: string | null;
+    error_code: string | null;
+    error_message: string | null;
+    created_at: string;
+    updated_at: string;
+    post_title: string;
+    universal_caption: string;
+    hashtags: string;
+    account_name: string;
+    account_username: string | null;
+  }>;
+  scheduledJobs: AiAgentDetailResponse['recentJobs'];
+  failedJobs: AiAgentDetailResponse['recentJobs'];
+  recentActivityLogs: Array<{
+    id: string;
+    api_key_id: string | null;
+    method: string;
+    path: string;
+    status_code: number;
+    duration_ms: number | null;
+    error_message: string | null;
+    created_at: string;
+    key_name: string | null;
+    key_prefix: string | null;
+  }>;
+  setupGuide: string;
 }
 
 export interface PublishJob {
@@ -174,6 +301,8 @@ export interface PublishJob {
   universal_caption: string;
   hashtags: string;
   source_type: string;
+  agent_id?: string | null;
+  agent_name?: string | null;
   account_name: string;
   account_username: string | null;
   original_filename: string;
@@ -244,12 +373,16 @@ export interface QueueRunSummary {
 
 export interface HistoryItem {
   id: string;
+  social_account_id?: string;
   title: string;
   universal_caption: string;
   hashtags: string;
   source_type: string;
+  agent_id?: string | null;
+  agent_name?: string | null;
   platform: PlatformId;
   account_name: string;
+  account_username?: string | null;
   status: string;
   published_url: string | null;
   platform_post_id: string | null;
@@ -265,6 +398,8 @@ export type ApiKeyFilterStatus = 'all' | ApiKeyStatus;
 
 export interface ApiKeyItem {
   id: string;
+  agent_id?: string | null;
+  agent_name?: string | null;
   name: string;
   key_prefix: string;
   permissions_json: string;
@@ -289,6 +424,8 @@ export interface ApiKeyCounts {
 export interface ApiActivityLog {
   id: string;
   api_key_id?: string | null;
+  agent_id?: string | null;
+  agent_name?: string | null;
   method: string;
   path: string;
   status_code: number;
@@ -530,6 +667,8 @@ export interface ContentItem {
   hashtags: string;
   tags?: string;
   sourceType: string;
+  agentId?: string | null;
+  agentName?: string | null;
   scheduleMode: string;
   scheduledAt: string | null;
   overallStatus: string;
@@ -692,8 +831,10 @@ export interface MediaLibraryItem {
   width: number | null;
   height: number | null;
   aspectRatio: string | null;
-  sourceType: 'manual' | 'muse_agent' | 'remote_url';
-  sourceLabel: 'Muse AI' | 'Manual Upload';
+  sourceType: 'manual' | 'muse_agent' | 'ai_agent' | 'remote_url';
+  sourceLabel: string;
+  agentId?: string | null;
+  agentName?: string | null;
   storageProvider: string;
   objectKey: string;
   status: string;

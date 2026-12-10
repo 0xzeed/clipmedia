@@ -1131,6 +1131,7 @@ export async function notifyTelegramVideoReceived(
     mediaAssetId: string;
     filename: string;
     sourceType: string;
+    agentName?: string | null;
     fileSizeBytes?: number | null;
     durationSeconds?: number | null;
   }
@@ -1142,8 +1143,9 @@ export async function notifyTelegramVideoReceived(
 
   const sizeMb = data.fileSizeBytes ? `${(data.fileSizeBytes / (1024 * 1024)).toFixed(2)} MB` : '-';
   const durStr = data.durationSeconds ? `${Math.round(data.durationSeconds)} dtk` : null;
-  const sourceLabel =
-    data.sourceType === 'muse_agent' || data.sourceType === 'remote_url'
+  const sourceLabel = data.agentName
+    ? data.agentName
+    : data.sourceType === 'muse_agent' || data.sourceType === 'ai_agent' || data.sourceType === 'remote_url'
       ? 'Muse AI Agent'
       : 'Unggahan Manual';
 
@@ -1171,6 +1173,7 @@ export async function notifyTelegramPublishingScheduled(
     title: string;
     scheduledFor: string;
     sourceType?: string;
+    agentName?: string | null;
     targets: Array<{ platform: string; accountName?: string | null; scheduledFor?: string }>;
   }
 ): Promise<void> {
@@ -1184,12 +1187,18 @@ export async function notifyTelegramPublishingScheduled(
     .map((t) => `${labelPlatform(t.platform)}${t.accountName ? ` (${t.accountName})` : ''}`)
     .join(', ');
 
+  const sourceLine = data.agentName
+    ? `• Sumber: ${escapeTelegramHtml(data.agentName)}`
+    : data.sourceType === 'muse_agent' || data.sourceType === 'ai_agent'
+      ? `• Sumber: Muse AI Agent`
+      : '';
+
   const html = [
     `🗓️ <b>Publikasi Dijadwalkan</b>`,
     `• Judul: <b>${escapeTelegramHtml(data.title)}</b>`,
     `• Jadwal Mulai: <code>${escapeTelegramHtml(data.scheduledFor)}</code>`,
     `• Target (${data.targets.length}): ${escapeTelegramHtml(targetList || '-')}`,
-    data.sourceType === 'muse_agent' ? `• Sumber: Muse AI Agent` : '',
+    sourceLine,
   ]
     .filter(Boolean)
     .join('\n');

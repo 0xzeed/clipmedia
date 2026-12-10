@@ -8,6 +8,7 @@ import {
   initBrowserSupabaseClient,
 } from './lib/supabaseClient';
 import { AccountsPage } from './pages/AccountsPage';
+import { AgentsPage } from './pages/AgentsPage';
 import { DashboardPage } from './pages/DashboardPage';
 import { HistoryPage } from './pages/HistoryPage';
 import { IntegrationsPage } from './pages/IntegrationsPage';
@@ -111,6 +112,7 @@ export default function App() {
   );
   const [appName, setAppName] = useState('ClipMedia');
   const [timezone, setTimezone] = useState('Asia/Jakarta');
+  const [historyAccountFilter, setHistoryAccountFilter] = useState<string>('all');
 
   const navigatePublic = (path: '/' | '/terms' | '/privacy') => {
     if (typeof window !== 'undefined' && window.location.pathname !== path) {
@@ -365,8 +367,20 @@ export default function App() {
         {activePage === 'media' && <MediaLibraryPage onNavigate={setActivePage} timezone={timezone} />}
         {activePage === 'upload' && <UploadPage onNavigate={setActivePage} timezone={timezone} />}
         {activePage === 'queue' && <QueuePage timezone={timezone} />}
-        {activePage === 'accounts' && <AccountsPage onNavigate={setActivePage} timezone={timezone} />}
-        {activePage === 'history' && <HistoryPage timezone={timezone} />}
+        {activePage === 'accounts' && (
+          <AccountsPage
+            onNavigate={setActivePage}
+            onViewAccountHistory={(accountId) => {
+              setHistoryAccountFilter(accountId);
+              setActivePage('history');
+            }}
+            timezone={timezone}
+          />
+        )}
+        {activePage === 'agents' && <AgentsPage timezone={timezone} onNavigate={setActivePage} />}
+        {activePage === 'history' && (
+          <HistoryPage timezone={timezone} initialAccountId={historyAccountFilter} />
+        )}
         {activePage === 'integrations' && (
           <IntegrationsPage
             baseUrl={authStatus.previewOrigin || authStatus.baseUrl}

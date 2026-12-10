@@ -14,7 +14,7 @@ import {
 } from 'lucide-react';
 import { apiRequest, formatDateId } from '../api';
 import { PlatformIcon, platformLabel, StatusIndicator, translateStatus } from '../components/PlatformIcons';
-import type { PlatformId, PublishJob, QueueDiagnostics, QueueRunSummary } from '../types';
+import type { AccountGroup, AiAgentSummary, PlatformId, PublishJob, QueueDiagnostics, QueueRunSummary } from '../types';
 
 const STATUS_TABS = [
   'Semua',
@@ -33,9 +33,13 @@ const STATUS_TABS = [
 
 export function QueuePage({ timezone }: { timezone: string }) {
   const [jobs, setJobs] = useState<PublishJob[]>([]);
+  const [agents, setAgents] = useState<AiAgentSummary[]>([]);
+  const [groups, setGroups] = useState<AccountGroup[]>([]);
   const [diagnostics, setDiagnostics] = useState<QueueDiagnostics | null>(null);
   const [loading, setLoading] = useState(true);
   const [statusFilter, setStatusFilter] = useState<string>('Semua');
+  const [agentFilter, setAgentFilter] = useState<string>('all');
+  const [groupFilter, setGroupFilter] = useState<string>('all');
   const [platformFilter, setPlatformFilter] = useState<string>('all');
   const [accountFilter, setAccountFilter] = useState<string>('all');
   const [dateFilter, setDateFilter] = useState<string>('');
@@ -47,11 +51,30 @@ export function QueuePage({ timezone }: { timezone: string }) {
   const [runResultMsg, setRunResultMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const loadMeta = async () => {
+    try {
+      const [agRes, accRes] = await Promise.all([
+        apiRequest<{ agents: AiAgentSummary[] }>('/api/agents?includeArchived=1').catch(() => ({ agents: [] })),
+        apiRequest<{ groups: AccountGroup[] }>('/api/accounts').catch(() => ({ groups: [] })),
+      ]);
+      setAgents(Array.isArray(agRes?.agents) ? agRes.agents : []);
+      setGroups(Array.isArray(accRes?.groups) ? accRes.groups : []);
+    } catch {
+      // Non-fatal
+    }
+  };
+
   const loadJobs = async () => {
     setLoading(true);
     setError(null);
     try {
-      const res = await apiRequest<{ jobs: PublishJob[]; diagnostics?: QueueDiagnostics | null }>('/api/queue');
+      const qs = new URLSearchParams();
+      if (agentFilter !== 'all') qs.set('agentId', agentFilter);
+      if (groupFilter !== 'all') qs.set('accountGroupId', groupFilter);
+      if (accountFilter !== 'all') qs.set('accountId', accountFilter);
+      if (platformFilter !== 'all') qs.set('platform', platformFilter);
+      const url = qs.toString() ? `/api/queue?${qs.toString()}` : '/api/queue';
+      const res = await apiRequest<{ jobs: PublishJob[]; diagnostics?: QueueDiagnostics | null }>(url);
       setJobs(Array.isArray(res?.jobs) ? res.jobs : []);
       if (res?.diagnostics !== undefined) {
         setDiagnostics(res.diagnostics);
@@ -64,8 +87,12 @@ export function QueuePage({ timezone }: { timezone: string }) {
   };
 
   useEffect(() => {
-    void loadJobs();
+    void loadMeta();
   }, []);
+
+  useEffect(() => {
+    void loadJobs();
+  }, [agentFilter, groupFilter, accountFilter, platformFilter]);
 
   const uniqueAccounts = useMemo(() => {
     const map = new Map<string, string>();
@@ -351,7 +378,7 @@ export function QueuePage({ timezone }: { timezone: string }) {
 
       {/* Filters & Bulk Actions */}
       <div className="p-4 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-        <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5 flex-1">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5 flex-1">
           <div className="relative">
             <Search className="w-3.5 h-3.5 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2" />
             <input
@@ -362,6 +389,32 @@ export function QueuePage({ timezone }: { timezone: string }) {
               className="w-full pl-8 pr-3 py-1.5 text-xs rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950"
             />
           </div>
+          <select
+            value={agentFilter}
+            onChange={(e) => setAgentFilter(e.target.value)}
+            className="px-2.5 py-1.5 text-xs rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950"
+          >
+            <option value="all">Semua Sumber / Agent</option>
+            <option value="manual">Manual Upload</option>
+            <option value="legacy_muse">Muse AI (Legacy)</option>
+            {agents.map((ag) => (
+              <option key={ag.id} value={ag.id}>
+                Agent: {ag.name}
+              </option>
+            ))}
+          </select>
+          <select
+            value={groupFilter}
+            onChange={(e) => setGroupFilter(e.target.value)}
+            className="px-2.5 py-1.5 text-xs rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950"
+          >
+            <option value="all">Semua Account Group</option>
+            {groups.map((g) => (
+              <option key={g.id} value={g.id}>
+                Grup: {g.name}
+              </option>
+            ))}
+          </select>
           <select
             value={platformFilter}
             onChange={(e) => setPlatformFilter(e.target.value)}
@@ -460,7 +513,8 @@ export function QueuePage({ timezone }: { timezone: string }) {
                     <td className="py-3 px-3 align-top max-w-xs">
                       <p className="font-semibold text-sm truncate">{job.title}</p>
                       <p className="text-zinc-500 truncate">
-                        {job.original_filename} · {job.source_type === 'muse_agent' ? 'Muse Agent' : 'Manual'}
+                        {job.original_filename} ·{' '}
+                        {job.agent_name || (job.source_type === 'manual' ? 'Manual Upload' : 'Muse AI (Legacy)')}
                       </p>
                       {job.error_message && (
                         <p className="mt-1 text-[11px] text-red-600 dark:text-red-400">

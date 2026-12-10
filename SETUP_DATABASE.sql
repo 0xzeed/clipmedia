@@ -1056,7 +1056,79 @@ grant execute on function public.recover_stale_publish_jobs() to service_role;
 grant execute on function public.cleanup_expired_oauth_states() to service_role;
 
 -- ----------------------------------------------------------------------------
--- 13. OPSIONAL: PENJADWALAN CRON OTOMATIS (pg_cron / pg_net)
+-- 13. CLIPMEDIA V2 EXTENSIONS (AI AGENTS, MULTI-ACCOUNT ARCHIVING, AUDIT)
+-- ----------------------------------------------------------------------------
+create table if not exists public.ai_agents (
+  id uuid primary key default gen_random_uuid(),
+  workspace_id uuid not null references public.workspaces(id) on delete cascade,
+  name text not null check (char_length(btrim(name)) between 1 and 100),
+  slug text not null check (char_length(btrim(slug)) between 1 and 80),
+  description text not null default '',
+  agent_type text not null default 'muse_ai' check (
+    agent_type in ('muse_ai', 'custom_agent', 'external_automation')
+  ),
+  avatar_icon text not null default 'bot',
+  is_enabled boolean not null default true,
+  allowed_group_ids uuid[] not null default '{}',
+  allowed_account_ids uuid[] not null default '{}',
+  permissions text[] not null default '{media:write,publish:write,accounts:read,jobs:read,history:read}',
+  approval_required boolean not null default true,
+  last_activity_at timestamptz,
+  last_heartbeat_at timestamptz,
+  telegram_routing_metadata jsonb not null default '{}'::jsonb,
+  metadata jsonb not null default '{}'::jsonb,
+  archived_at timestamptz,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  unique (workspace_id, slug)
+);
+
+create index if not exists idx_ai_agents_ws_active
+  on public.ai_agents (workspace_id, archived_at, is_enabled, created_at desc);
+
+drop trigger if exists trg_ai_agents_updated_at on public.ai_agents;
+create trigger trg_ai_agents_updated_at
+  before update on public.ai_agents
+  for each row execute function public.set_updated_at();
+
+alter table public.social_accounts add column if not exists archived_at timestamptz;
+alter table public.account_groups add column if not exists archived_at timestamptz;
+alter table public.api_keys add column if not exists agent_id uuid references public.ai_agents(id) on delete set null;
+alter table public.api_activity_logs add column if not exists agent_id uuid references public.ai_agents(id) on delete set null;
+alter table public.api_activity_logs add column if not exists agent_name text;
+alter table public.media_assets add column if not exists agent_id uuid references public.ai_agents(id) on delete set null;
+alter table public.media_assets add column if not exists api_key_id uuid references public.api_keys(id) on delete set null;
+alter table public.posts add column if not exists agent_id uuid references public.ai_agents(id) on delete set null;
+alter table public.posts add column if not exists api_key_id uuid references public.api_keys(id) on delete set null;
+alter table public.publish_jobs add column if not exists agent_id uuid references public.ai_agents(id) on delete set null;
+
+create index if not exists idx_social_accounts_ws_active
+  on public.social_accounts (workspace_id, platform, archived_at) where archived_at is null;
+create index if not exists idx_account_groups_ws_active
+  on public.account_groups (workspace_id, archived_at) where archived_at is null;
+create index if not exists idx_api_keys_agent
+  on public.api_keys (workspace_id, agent_id) where agent_id is not null;
+create index if not exists idx_media_assets_ws_agent
+  on public.media_assets (workspace_id, agent_id, created_at desc) where deleted_at is null;
+create index if not exists idx_posts_ws_agent
+  on public.posts (workspace_id, agent_id, created_at desc);
+create index if not exists idx_publish_jobs_ws_agent
+  on public.publish_jobs (workspace_id, agent_id, created_at desc);
+
+revoke all on table public.ai_agents from public, anon, authenticated;
+grant all on table public.ai_agents to service_role;
+grant select, insert, update, delete on table public.ai_agents to authenticated;
+
+alter table public.ai_agents enable row level security;
+
+drop policy if exists "Workspace scoped ai_agents" on public.ai_agents;
+create policy "Workspace scoped ai_agents" on public.ai_agents
+  for all to authenticated
+  using (public.is_super_admin() and workspace_id = public.current_workspace_id())
+  with check (public.is_super_admin() and workspace_id = public.current_workspace_id());
+
+-- ----------------------------------------------------------------------------
+-- 14. OPSIONAL: PENJADWALAN CRON OTOMATIS (pg_cron / pg_net)
 -- ----------------------------------------------------------------------------
 -- Jika Anda mengaktifkan ekstensi pg_cron di Supabase Dashboard:
 --   select cron.schedule(

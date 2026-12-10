@@ -44,10 +44,16 @@ import {
   deriveInternalTitle,
   normalizeAndDeduplicateHashtags,
 } from '../../shared/publishingText.ts';
+import {
+  resolveAgentAuthContext,
+  touchAgentActivity,
+  type AiAgentRecord,
+} from '../agents.ts';
 
 interface ApiKeyRow {
   id: string;
   workspace_id: string;
+  agent_id?: string | null;
   name: string;
   key_prefix: string;
   permissions_json: string;
@@ -59,8 +65,12 @@ interface ApiKeyRow {
 
 interface AuthedApiRequest extends Request {
   apiKey?: ApiKeyRow;
+  agent?: AiAgentRecord | null;
   apiPermissions?: string[];
   allowedGroupIds?: string[];
+  allowedAccountIds?: string[];
+  allowedAccountSet?: Set<string>;
+  isLegacyUnscoped?: boolean;
 }
 
 const rateBuckets = new Map<string, { count: number; resetAt: number }>();
@@ -85,7 +95,8 @@ function logApiActivity(
   req: Request,
   statusCode: number,
   startedAt: number,
-  errorMessage?: string
+  errorMessage?: string,
+  agent?: Pick<AiAgentRecord, 'id' | 'name'> | null
 ): void {
   const entry = {
     id: newId(),
@@ -93,6 +104,8 @@ function logApiActivity(
     api_key_id: apiKey?.id || null,
     api_key_name: apiKey?.name || null,
     api_key_prefix: apiKey?.key_prefix || null,
+    agent_id: agent?.id || null,
+    agent_name: agent?.name || null,
     method: req.method,
     path: req.originalUrl,
     status_code: statusCode,
@@ -104,15 +117,17 @@ function logApiActivity(
   try {
     db.prepare(
       `INSERT INTO api_activity_logs (
-        id, workspace_id, api_key_id, api_key_name, api_key_prefix, method, path,
+        id, workspace_id, api_key_id, api_key_name, api_key_prefix, agent_id, agent_name, method, path,
         status_code, ip_address, duration_ms, error_message, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
       entry.id,
       entry.workspace_id,
       entry.api_key_id,
       entry.api_key_name,
       entry.api_key_prefix,
+      entry.agent_id,
+      entry.agent_name,
       entry.method,
       entry.path,
       entry.status_code,
@@ -184,28 +199,7 @@ function requireApiKey(permission?: string | string[]) {
       return;
     }
 
-    const perms = JSON.parse(keyRow.permissions_json || '[]') as string[];
-    const allowedGroups = JSON.parse(keyRow.allowed_group_ids_json || '[]') as string[];
-
-    if (permission) {
-      const requiredList = Array.isArray(permission) ? permission : [permission];
-      const hasAny = perms.includes('*') || requiredList.some((p) => perms.includes(p));
-      if (!hasAny) {
-        logApiActivity(keyRow.workspace_id, keyRow, req, 403, startedAt, `Izin ${requiredList.join(' / ')} tidak dimiliki`);
-        res.status(403).json({ error: `API key tidak memiliki izin '${requiredList[0]}'.` });
-        return;
-      }
-    }
-
-    const usedAt = nowIso();
-    db.prepare(`UPDATE api_keys SET last_used_at = ? WHERE id = ?`).run(usedAt, keyRow.id);
-    if (IS_SERVERLESS) {
-      await touchApiKeyLastUsedInSupabase(keyRow.id, usedAt).catch(() => undefined);
-    } else {
-      void touchApiKeyLastUsedInSupabase(keyRow.id, usedAt);
-    }
-
-    // On cold serverless containers, hydrate workspace data if not yet loaded locally
+    // On cold serverless containers, hydrate workspace data before resolving agent & groups
     if (getInfraStatus().supabaseConfigured) {
       const wsExistsLocally = db
         .prepare(`SELECT id FROM workspaces WHERE id = ? LIMIT 1`)
@@ -215,12 +209,59 @@ function requireApiKey(permission?: string | string[]) {
       }
     }
 
+    const authCtx = await resolveAgentAuthContext({
+      workspaceId: keyRow.workspace_id,
+      apiKeyRow: keyRow,
+    });
+    if (!authCtx.ok) {
+      logApiActivity(keyRow.workspace_id, keyRow, req, authCtx.httpStatus, startedAt, authCtx.error);
+      res.status(authCtx.httpStatus).json({ error: authCtx.error, code: authCtx.errorCode });
+      return;
+    }
+
+    const perms = authCtx.effectivePermissions;
+    if (permission) {
+      const requiredList = Array.isArray(permission) ? permission : [permission];
+      const hasAny = perms.includes('*') || requiredList.some((p) => perms.includes(p));
+      if (!hasAny) {
+        logApiActivity(
+          keyRow.workspace_id,
+          keyRow,
+          req,
+          403,
+          startedAt,
+          `Izin ${requiredList.join(' / ')} tidak dimiliki`,
+          authCtx.agent
+        );
+        res.status(403).json({ error: `API key / AI Agent tidak memiliki izin '${requiredList[0]}'.` });
+        return;
+      }
+    }
+
+    const usedAt = nowIso();
+    db.prepare(`UPDATE api_keys SET last_used_at = ? WHERE id = ?`).run(usedAt, keyRow.id);
+    if (IS_SERVERLESS) {
+      await touchApiKeyLastUsedInSupabase(keyRow.id, usedAt).catch(() => undefined);
+      if (authCtx.agent) {
+        await touchAgentActivity({ workspaceId: keyRow.workspace_id, agentId: authCtx.agent.id, timestampIso: usedAt }).catch(() => undefined);
+      }
+    } else {
+      void touchApiKeyLastUsedInSupabase(keyRow.id, usedAt);
+      if (authCtx.agent) {
+        void touchAgentActivity({ workspaceId: keyRow.workspace_id, agentId: authCtx.agent.id, timestampIso: usedAt });
+      }
+    }
+
     req.apiKey = keyRow;
+    req.agent = authCtx.agent;
     req.apiPermissions = perms;
-    req.allowedGroupIds = allowedGroups;
+    req.allowedGroupIds = authCtx.allowedGroupIds;
+    req.allowedAccountIds = authCtx.allowedAccountIds;
+    req.allowedAccountSet = authCtx.allowedAccountSet;
+    req.isLegacyUnscoped = authCtx.isLegacyUnscoped;
 
     res.on('finish', () => {
-      logApiActivity(keyRow.workspace_id, keyRow, req, res.statusCode, startedAt);
+      logApiActivity(keyRow.workspace_id, keyRow, req, res.statusCode, startedAt, undefined, authCtx.agent);
     });
 
     next();
@@ -232,6 +273,8 @@ const presignSchema = z
     filename: z.string().min(1).max(200),
     contentType: z.string().regex(/^video\/(mp4|quicktime|webm|x-matroska|mpeg)$/i, 'Tipe file harus video (mp4, mov, webm).').optional(),
     content_type: z.string().regex(/^video\/(mp4|quicktime|webm|x-matroska|mpeg)$/i, 'Tipe file harus video (mp4, mov, webm).').optional(),
+    mimeType: z.string().regex(/^video\/(mp4|quicktime|webm|x-matroska|mpeg)$/i, 'Tipe file harus video (mp4, mov, webm).').optional(),
+    mime_type: z.string().regex(/^video\/(mp4|quicktime|webm|x-matroska|mpeg)$/i, 'Tipe file harus video (mp4, mov, webm).').optional(),
     fileSizeBytes: z.number().int().positive().max(500 * 1024 * 1024).optional(),
     file_size_bytes: z.number().int().positive().max(500 * 1024 * 1024).optional(),
     sha256Hash: z.string().max(128).optional(),
@@ -241,10 +284,12 @@ const presignSchema = z
     width: z.number().int().positive().optional(),
     height: z.number().int().positive().optional(),
     title: z.string().max(220).optional(),
+    caption: z.string().max(5000).optional(),
+    hashtags: z.union([z.string().max(1000), z.array(z.string().max(64)).max(40)]).optional(),
     retentionHours: z.number().int().min(1).max(8760).optional(),
     retention_hours: z.number().int().min(1).max(8760).optional(),
   })
-  .refine((d) => Boolean(d.contentType || d.content_type), { message: 'contentType wajib diisi.' })
+  .refine((d) => Boolean(d.contentType || d.content_type || d.mimeType || d.mime_type), { message: 'contentType / mimeType wajib diisi.' })
   .refine((d) => Boolean(d.fileSizeBytes || d.file_size_bytes), { message: 'fileSizeBytes wajib diisi.' });
 
 const completeSchema = z.object({
@@ -282,6 +327,7 @@ const publishSchema = z.object({
   hashtags: hashtagsSchema,
   tags: tagsSchema,
   platformCaptions: z.record(z.string(), z.string()).optional().default({}),
+  accountCaptions: z.record(z.string(), z.string()).optional().default({}),
   accountIds: z.array(z.string().uuid()).optional().default([]),
   targetAccounts: z.array(z.string().uuid()).optional().default([]),
   accountGroupIds: z.array(z.string().uuid()).optional().default([]),
@@ -332,9 +378,9 @@ export function createV1Router(): express.Router {
       openapi: '3.1.0',
       info: {
         title: 'ClipMedia Auto Publisher API',
-        version: '1.1.0',
+        version: '2.0.0',
         description:
-          'API-first REST interface asinkron untuk agen AI eksternal (Muse) mendistribusikan dan menjadwalkan video ke YouTube Shorts, TikTok, Instagram Reels, dan Facebook Reels. Endpoint /publish, /schedule, dan /jobs/{id}/retry menyimpan job secara persisten ke Supabase dan langsung merespons HTTP 202 Accepted tanpa memblokir unggahan platform.',
+          'API-first REST interface asinkron multi-agent & multi-account untuk agen AI eksternal (Muse Clipping, Muse 3D Studio, Custom Agent) mendistribusikan dan menjadwalkan video ke beberapa akun YouTube Shorts, TikTok, Instagram Reels, dan Facebook Reels. Setiap API Key agen memiliki cakupan grup & akun yang ditegakkan secara ketat di backend.',
       },
       servers: [
         {
@@ -350,7 +396,7 @@ export function createV1Router(): express.Router {
           bearerAuth: {
             type: 'http',
             scheme: 'bearer',
-            description: 'ClipMedia API Key (Bearer cm_live_...)',
+            description: 'ClipMedia API Key (Bearer cf_live_...)',
           },
         },
         schemas: {
@@ -385,6 +431,11 @@ export function createV1Router(): express.Router {
               platformCaptions: {
                 type: 'object',
                 additionalProperties: { type: 'string' },
+              },
+              accountCaptions: {
+                type: 'object',
+                additionalProperties: { type: 'string' },
+                description: 'Override caption per socialAccountId saat menerbitkan ke banyak akun pada platform yang sama.',
               },
               privacyStatus: {
                 type: 'string',
@@ -533,6 +584,18 @@ export function createV1Router(): express.Router {
             summary: 'Cek kesehatan layanan',
             security: [],
             responses: { '200': { description: 'Status layanan aktif' } },
+          },
+        },
+        '/agent/me': {
+          get: {
+            summary: 'Identitas AI Agent terautentikasi, izin efektif, dan cakupan grup/akun',
+            responses: { '200': { description: 'Profil dan izin AI Agent aktif' } },
+          },
+        },
+        '/agent/heartbeat': {
+          post: {
+            summary: 'Kirim heartbeat ringan dari AI Agent untuk pemantauan koneksi real-time',
+            responses: { '200': { description: 'Heartbeat tercatat' } },
           },
         },
         '/media': {
@@ -757,6 +820,54 @@ export function createV1Router(): express.Router {
     });
   });
 
+  router.get('/agent/me', requireApiKey(), (req: AuthedApiRequest, res) => {
+    const agent = req.agent || null;
+    res.json({
+      authenticated: true,
+      apiKey: {
+        id: req.apiKey!.id,
+        name: req.apiKey!.name,
+        keyPrefix: req.apiKey!.key_prefix,
+      },
+      agent: agent
+        ? {
+            id: agent.id,
+            name: agent.name,
+            slug: agent.slug,
+            agentType: agent.agent_type,
+            description: agent.description,
+            isEnabled: agent.is_enabled,
+            approvalRequired: agent.approval_required,
+            lastActivityAt: agent.last_activity_at,
+            lastHeartbeatAt: agent.last_heartbeat_at,
+          }
+        : null,
+      isLegacyUnscoped: Boolean(req.isLegacyUnscoped),
+      effectivePermissions: req.apiPermissions || [],
+      allowedGroupIds: req.allowedGroupIds || [],
+      allowedAccountIds: req.allowedAccountIds || [],
+      allowedAccountCount: (req.allowedAccountIds || []).length,
+    });
+  });
+
+  router.post('/agent/heartbeat', requireApiKey(), async (req: AuthedApiRequest, res) => {
+    const ts = nowIso();
+    if (req.agent) {
+      await touchAgentActivity({
+        workspaceId: req.apiKey!.workspace_id,
+        agentId: req.agent.id,
+        isHeartbeat: true,
+        timestampIso: ts,
+      });
+    }
+    res.json({
+      ok: true,
+      agentId: req.agent?.id ?? null,
+      agentName: req.agent?.name ?? null,
+      heartbeatAt: ts,
+    });
+  });
+
   router.get(
     '/media',
     requireApiKey(['media:read', 'media:write', 'media:upload', 'content:read', 'jobs:read']),
@@ -773,34 +884,46 @@ export function createV1Router(): express.Router {
 
       let sourceClause = '';
       if (sourceParam === 'muse' || sourceParam === 'muse_agent') {
-        sourceClause = `AND source_type IN ('muse_agent', 'remote_url')`;
+        sourceClause = `AND ma.source_type IN ('muse_agent', 'ai_agent', 'remote_url')`;
       } else if (sourceParam === 'manual') {
-        sourceClause = `AND source_type = 'manual'`;
+        sourceClause = `AND ma.source_type = 'manual'`;
+      }
+
+      const scopeParams: Array<string | number | null> = [workspaceId];
+      let scopeClause = '';
+      if (req.agent) {
+        scopeClause = `AND ma.agent_id = ?`;
+        scopeParams.push(req.agent.id);
+      } else if (!req.isLegacyUnscoped) {
+        scopeClause = `AND ma.api_key_id = ?`;
+        scopeParams.push(req.apiKey!.id);
       }
 
       const totalRow = db
         .prepare(
-          `SELECT COUNT(*) AS cnt FROM media_assets
-           WHERE workspace_id = ? AND deleted_at IS NULL AND status != 'aborted' ${sourceClause}`
+          `SELECT COUNT(*) AS cnt FROM media_assets ma
+           WHERE ma.workspace_id = ? AND ma.deleted_at IS NULL AND ma.status != 'aborted' ${sourceClause} ${scopeClause}`
         )
-        .get(workspaceId) as { cnt: number };
+        .get(...scopeParams) as { cnt: number };
 
       const rows = db
         .prepare(
-          `SELECT id, original_filename, title, caption, hashtags, tags, mime_type,
-                  file_size_bytes, sha256_hash, duration_seconds, width, height,
-                  source_type, storage_provider, status, storage_status,
-                  protect_from_auto_delete, retention_hours, expires_at, created_at, updated_at
-           FROM media_assets
-           WHERE workspace_id = ? AND deleted_at IS NULL AND status != 'aborted' ${sourceClause}
-           ORDER BY created_at DESC
+          `SELECT ma.id, ma.original_filename, ma.title, ma.caption, ma.hashtags, ma.tags, ma.mime_type,
+                  ma.file_size_bytes, ma.sha256_hash, ma.duration_seconds, ma.width, ma.height,
+                  ma.source_type, ma.agent_id, ag.name AS agent_name, ma.storage_provider, ma.status, ma.storage_status,
+                  ma.protect_from_auto_delete, ma.retention_hours, ma.expires_at, ma.created_at, ma.updated_at
+           FROM media_assets ma
+           LEFT JOIN ai_agents ag ON ag.id = ma.agent_id
+           WHERE ma.workspace_id = ? AND ma.deleted_at IS NULL AND ma.status != 'aborted' ${sourceClause} ${scopeClause}
+           ORDER BY ma.created_at DESC
            LIMIT ? OFFSET ?`
         )
-        .all(workspaceId, pageSize, offset) as Array<Record<string, unknown>>;
+        .all(...scopeParams, pageSize, offset) as Array<Record<string, unknown>>;
 
       const formatV1Media = (r: Record<string, unknown>) => {
         const sourceType = String(r.source_type || 'manual');
-        const sourceLabel = sourceType === 'manual' ? 'Manual Upload' : 'Muse AI';
+        const agentName = (r.agent_name as string) ?? null;
+        const sourceLabel = agentName || (sourceType === 'manual' ? 'Manual Upload' : 'Muse AI');
         const w = r.width !== null && r.width !== undefined ? Number(r.width) : null;
         const h = r.height !== null && r.height !== undefined ? Number(r.height) : null;
         return {
@@ -821,6 +944,8 @@ export function createV1Router(): express.Router {
           aspect_ratio: computeAspectRatioLabel(w, h),
           source_type: sourceType,
           source_label: sourceLabel,
+          agent_id: (r.agent_id as string) ?? null,
+          agent_name: agentName,
           storage_provider: String(r.storage_provider || 'r2'),
           status: String(r.status || 'ready'),
           storage_status: String(r.storage_status || 'available'),
@@ -856,12 +981,13 @@ export function createV1Router(): express.Router {
 
       const r = db
         .prepare(
-          `SELECT id, original_filename, title, caption, hashtags, tags, mime_type,
-                  file_size_bytes, sha256_hash, duration_seconds, width, height,
-                  source_type, storage_provider, status, storage_status,
-                  protect_from_auto_delete, retention_hours, expires_at, deleted_at, created_at, updated_at
-           FROM media_assets
-           WHERE id = ? AND workspace_id = ?`
+          `SELECT ma.id, ma.original_filename, ma.title, ma.caption, ma.hashtags, ma.tags, ma.mime_type,
+                  ma.file_size_bytes, ma.sha256_hash, ma.duration_seconds, ma.width, ma.height,
+                  ma.source_type, ma.agent_id, ma.api_key_id, ag.name AS agent_name, ma.storage_provider, ma.status, ma.storage_status,
+                  ma.protect_from_auto_delete, ma.retention_hours, ma.expires_at, ma.deleted_at, ma.created_at, ma.updated_at
+           FROM media_assets ma
+           LEFT JOIN ai_agents ag ON ag.id = ma.agent_id
+           WHERE ma.id = ? AND ma.workspace_id = ?`
         )
         .get(req.params.id, workspaceId) as Record<string, unknown> | undefined;
 
@@ -870,8 +996,25 @@ export function createV1Router(): express.Router {
         return;
       }
 
+      // Enforce strict agent-level isolation on media detail
+      if (req.agent && r.agent_id !== req.agent.id) {
+        res.status(403).json({
+          error: 'AI Agent tidak memiliki akses ke aset media milik sumber atau agent lain.',
+          code: 'CROSS_AGENT_MEDIA_FORBIDDEN',
+        });
+        return;
+      }
+      if (!req.agent && !req.isLegacyUnscoped && r.api_key_id !== req.apiKey!.id) {
+        res.status(403).json({
+          error: 'API Key tidak memiliki akses ke aset media ini.',
+          code: 'MEDIA_ACCESS_FORBIDDEN',
+        });
+        return;
+      }
+
       const sourceType = String(r.source_type || 'manual');
-      const sourceLabel = sourceType === 'manual' ? 'Manual Upload' : 'Muse AI';
+      const agentName = (r.agent_name as string) ?? null;
+      const sourceLabel = agentName || (sourceType === 'manual' ? 'Manual Upload' : 'Muse AI');
       const w = r.width !== null && r.width !== undefined ? Number(r.width) : null;
       const h = r.height !== null && r.height !== undefined ? Number(r.height) : null;
 
@@ -894,6 +1037,8 @@ export function createV1Router(): express.Router {
           aspect_ratio: computeAspectRatioLabel(w, h),
           source_type: sourceType,
           source_label: sourceLabel,
+          agent_id: (r.agent_id as string) ?? null,
+          agent_name: agentName,
           storage_provider: String(r.storage_provider || 'r2'),
           status: String(r.status || 'ready'),
           storage_status: String(r.storage_status || (r.deleted_at ? 'deleted' : 'available')),
@@ -920,13 +1065,19 @@ export function createV1Router(): express.Router {
 
       const workspaceId = req.apiKey!.workspace_id;
       const filename = parsed.data.filename;
-      const contentType = parsed.data.contentType || parsed.data.content_type || 'video/mp4';
+      const contentType =
+        parsed.data.contentType || parsed.data.content_type || parsed.data.mimeType || parsed.data.mime_type || 'video/mp4';
       const fileSizeBytes = parsed.data.fileSizeBytes ?? parsed.data.file_size_bytes ?? 0;
       const sha256Hash = parsed.data.sha256Hash ?? parsed.data.sha256_hash;
       const durationSeconds = parsed.data.durationSeconds ?? parsed.data.duration_seconds ?? null;
       const width = parsed.data.width ?? null;
       const height = parsed.data.height ?? null;
       const requestedRetention = parsed.data.retentionHours ?? parsed.data.retention_hours;
+      const caption = (parsed.data.caption || '').trim();
+      const hashtags = normalizeHashtags(parsed.data.hashtags);
+      const agentId = req.agent?.id ?? null;
+      const apiKeyId = req.apiKey!.id;
+      const sourceType = req.agent && req.agent.agent_type !== 'muse_ai' ? 'ai_agent' : 'muse_agent';
 
       const ext = path.extname(filename).replace(/[^a-zA-Z0-9.]/g, '') || '.mp4';
       const mediaAssetId = newId();
@@ -952,10 +1103,10 @@ export function createV1Router(): express.Router {
 
       db.prepare(
         `INSERT INTO media_assets (
-          id, workspace_id, storage_provider, object_key, original_filename, title, mime_type,
-          file_size_bytes, sha256_hash, duration_seconds, width, height, source_type,
+          id, workspace_id, storage_provider, object_key, original_filename, title, caption, hashtags, mime_type,
+          file_size_bytes, sha256_hash, duration_seconds, width, height, source_type, agent_id, api_key_id,
           retention_hours, expires_at, status, storage_status, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'muse_agent', ?, ?, 'pending_upload', 'pending_upload', ?, ?)`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_upload', 'pending_upload', ?, ?)`
       ).run(
         mediaAssetId,
         workspaceId,
@@ -963,12 +1114,17 @@ export function createV1Router(): express.Router {
         objectKey,
         filename,
         title,
+        caption,
+        hashtags,
         contentType,
         fileSizeBytes,
         sha256Hash || `pending-${mediaAssetId}`,
         durationSeconds,
         width,
         height,
+        sourceType,
+        agentId,
+        apiKeyId,
         retHours,
         expiresAt,
         ts,
@@ -1103,9 +1259,9 @@ export function createV1Router(): express.Router {
             `INSERT INTO media_assets (
               id, workspace_id, storage_provider, object_key, original_filename, title, mime_type,
               file_size_bytes, sha256_hash, duration_seconds, width, height, source_type,
-              source_url, retention_hours, expires_at, status, storage_status, storage_verified_at,
+              source_url, agent_id, api_key_id, retention_hours, expires_at, status, storage_status, storage_verified_at,
               created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'remote_url', ?, ?, ?, 'ready', 'available', ?, ?, ?)`
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'remote_url', ?, ?, ?, ?, ?, 'ready', 'available', ?, ?, ?)`
           ).run(
             mediaAssetId,
             workspaceId,
@@ -1120,6 +1276,8 @@ export function createV1Router(): express.Router {
             data.width ?? null,
             data.height ?? null,
             safeUrl.toString(),
+            req.agent?.id ?? null,
+            req.apiKey!.id,
             retHours,
             expiresAt,
             ts,
@@ -1146,17 +1304,18 @@ export function createV1Router(): express.Router {
           await recordMediaAuditLog({
             workspaceId,
             mediaAssetId,
-            actorId: req.apiKey?.id || null,
+            actorId: req.agent?.id || req.apiKey?.id || null,
             actorType: 'muse_agent',
             action: 'upload_completed',
             status: 'success',
-            summary: `Video Muse AI (URL remote) "${title}" berhasil disimpan (${buf.byteLength} byte).`,
-            details: { filename: fname, sizeBytes: buf.byteLength, sourceType: 'remote_url' },
+            summary: `Video ${req.agent?.name || 'Muse AI'} (URL remote) "${title}" berhasil disimpan (${buf.byteLength} byte).`,
+            details: { filename: fname, sizeBytes: buf.byteLength, sourceType: 'remote_url', agentId: req.agent?.id ?? null },
           });
           await notifyTelegramVideoReceived(workspaceId, {
             mediaAssetId,
             filename: fname,
             sourceType: 'remote_url',
+            agentName: req.agent?.name ?? null,
             fileSizeBytes: buf.byteLength,
             durationSeconds: durationInput ?? null,
           }).catch(() => {});
@@ -1189,6 +1348,8 @@ export function createV1Router(): express.Router {
         original_filename: string;
         title: string | null;
         source_type: string;
+        agent_id: string | null;
+        api_key_id: string | null;
         duration_seconds: number | null;
         deleted_at: string | null;
       };
@@ -1205,6 +1366,14 @@ export function createV1Router(): express.Router {
 
       if (!asset || asset.deleted_at) {
         res.status(404).json({ error: 'Aset media tidak ditemukan.' });
+        return;
+      }
+
+      if (req.agent && asset.agent_id && asset.agent_id !== req.agent.id) {
+        res.status(403).json({
+          error: 'AI Agent tidak diizinkan mengonfirmasi unggahan milik AI Agent lain.',
+          code: 'CROSS_AGENT_MEDIA_FORBIDDEN',
+        });
         return;
       }
 
@@ -1275,6 +1444,7 @@ export function createV1Router(): express.Router {
         mediaAssetId: asset.id,
         filename: asset.original_filename,
         sourceType: asset.source_type || 'muse_agent',
+        agentName: req.agent?.name ?? null,
         fileSizeBytes: verified.sizeBytes ?? null,
         durationSeconds: durationInput ?? asset.duration_seconds ?? null,
       }).catch(() => {});
@@ -1387,19 +1557,36 @@ export function createV1Router(): express.Router {
       await refreshSingleMediaAssetFromSupabase(workspaceId, payload.mediaAssetId);
     }
     const asset = db
-      .prepare(`SELECT id, status, original_filename, title FROM media_assets WHERE id = ? AND workspace_id = ? AND deleted_at IS NULL`)
+      .prepare(`SELECT id, status, original_filename, title, agent_id, api_key_id FROM media_assets WHERE id = ? AND workspace_id = ? AND deleted_at IS NULL`)
       .get(payload.mediaAssetId, workspaceId) as
-      | { id: string; status: string; original_filename: string; title: string | null }
+      | { id: string; status: string; original_filename: string; title: string | null; agent_id: string | null; api_key_id: string | null }
       | undefined;
     if (!asset || asset.status === 'pending_upload') {
       res.status(400).json({ error: 'Media asset tidak ditemukan atau unggahan belum dikonfirmasi.' });
       return;
     }
 
-    // Resolve target accounts from accountIds + accountGroupIds (with strict allowedGroupIds enforcement)
+    // Prevent cross-agent media publishing: an agent can publish its own media or unowned legacy media only if authorized,
+    // NEVER media owned by a different AI Agent!
+    if (req.agent && asset.agent_id && asset.agent_id !== req.agent.id) {
+      res.status(403).json({
+        error: 'AI Agent tidak diizinkan memublikasikan aset media milik AI Agent lain.',
+        code: 'CROSS_AGENT_MEDIA_FORBIDDEN',
+      });
+      return;
+    }
+
+    // Resolve target accounts from accountIds + targetAccounts + accountGroupIds with strict backend authorization
     const allowedGroups = req.allowedGroupIds || [];
-    if (allowedGroups.length > 0 && payload.accountGroupIds.some((gid) => !allowedGroups.includes(gid))) {
-      res.status(403).json({ error: 'API key tidak diizinkan mengakses salah satu grup akun yang dipilih.' });
+    const allowedGroupSet = new Set(allowedGroups);
+    const allowedAccountSet = req.allowedAccountSet || new Set<string>();
+    const isLegacyUnscoped = Boolean(req.isLegacyUnscoped);
+
+    if (!isLegacyUnscoped && payload.accountGroupIds.some((gid) => !allowedGroupSet.has(gid))) {
+      res.status(403).json({
+        error: 'AI Agent / API key tidak diizinkan mengakses salah satu Account Group yang dipilih.',
+        code: 'UNAUTHORIZED_ACCOUNT_GROUP',
+      });
       return;
     }
 
@@ -1409,7 +1596,7 @@ export function createV1Router(): express.Router {
         .prepare(
           `SELECT m.social_account_id FROM account_group_members m
            JOIN account_groups g ON g.id = m.group_id
-           WHERE g.id = ? AND g.workspace_id = ?`
+           WHERE g.id = ? AND g.workspace_id = ? AND g.archived_at IS NULL`
         )
         .all(gid, workspaceId) as Array<{ social_account_id: string }>;
       for (const m of members) accountIdSet.add(m.social_account_id);
@@ -1420,21 +1607,21 @@ export function createV1Router(): express.Router {
       return;
     }
 
-    // Enforce allowedGroupIds against all resolved target accounts (prevents bypassing group scope via accountIds/targetAccounts)
-    if (allowedGroups.length > 0) {
-      const groupPlaceholders = allowedGroups.map(() => '?').join(',');
-      const allowedMembers = db
-        .prepare(
-          `SELECT DISTINCT m.social_account_id FROM account_group_members m
-           JOIN account_groups g ON g.id = m.group_id
-           WHERE g.workspace_id = ? AND g.id IN (${groupPlaceholders})`
-        )
-        .all(workspaceId, ...allowedGroups) as Array<{ social_account_id: string }>;
-      const allowedAccountSet = new Set(allowedMembers.map((m) => m.social_account_id));
+    // Strict backend enforcement: an agent or scoped key can NEVER publish to unauthorized accounts
+    // by manually supplying another account ID — and a newly created agent with 0 assigned accounts is denied.
+    if (!isLegacyUnscoped) {
+      if (allowedAccountSet.size === 0) {
+        res.status(403).json({
+          error: 'AI Agent ini belum memiliki Account Group atau akun media sosial yang diizinkan.',
+          code: 'AGENT_NO_ALLOWED_ACCOUNTS',
+        });
+        return;
+      }
       for (const targetAccId of accountIdSet) {
         if (!allowedAccountSet.has(targetAccId)) {
           res.status(403).json({
-            error: 'API key hanya diizinkan memublikasikan ke akun di dalam grup yang ditetapkan.',
+            error: 'AI Agent / API key tidak diizinkan memublikasikan ke salah satu akun media sosial yang diminta.',
+            code: 'UNAUTHORIZED_SOCIAL_ACCOUNT',
           });
           return;
         }
@@ -1450,7 +1637,7 @@ export function createV1Router(): express.Router {
     const accountIdsArr = Array.from(accountIdSet);
     const accounts = db
       .prepare(
-        `SELECT * FROM social_accounts WHERE workspace_id = ? AND id IN (${accountIdsArr
+        `SELECT * FROM social_accounts WHERE workspace_id = ? AND archived_at IS NULL AND id IN (${accountIdsArr
           .map(() => '?')
           .join(',')})`
       )
@@ -1567,11 +1754,15 @@ export function createV1Router(): express.Router {
         ? { note: payload.instructions }
         : payload.instructions || {};
 
+    const postSourceType = req.agent && req.agent.agent_type !== 'muse_ai' ? 'ai_agent' : 'muse_agent';
+    const agentId = req.agent?.id ?? null;
+    const apiKeyId = req.apiKey!.id;
+
     db.prepare(
       `INSERT INTO posts (
         id, workspace_id, media_asset_id, title, universal_caption, hashtags, tags, instructions_json,
-        source_type, schedule_mode, scheduled_at, idempotency_key, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'muse_agent', ?, ?, ?, ?, ?)`
+        source_type, agent_id, api_key_id, schedule_mode, scheduled_at, idempotency_key, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
       postId,
       workspaceId,
@@ -1581,6 +1772,9 @@ export function createV1Router(): express.Router {
       resolvedHashtags,
       resolvedTags,
       JSON.stringify(instructionsPayload),
+      postSourceType,
+      agentId,
+      apiKeyId,
       mode,
       mode === 'scheduled' ? new Date(baseTime).toISOString() : null,
       idempKey,
@@ -1608,7 +1802,8 @@ export function createV1Router(): express.Router {
       const targetId = newId();
       const jobId = newId();
       const scheduledFor = new Date(baseTime + idx * intervalMs).toISOString();
-      const customCaption = payload.platformCaptions?.[acc.platform] ?? null;
+      const customCaption =
+        payload.accountCaptions?.[acc.id] ?? payload.platformCaptions?.[acc.platform] ?? null;
 
       db.prepare(
         `INSERT INTO post_targets (
@@ -1620,9 +1815,9 @@ export function createV1Router(): express.Router {
       db.prepare(
         `INSERT INTO publish_jobs (
           id, workspace_id, post_id, post_target_id, media_asset_id, social_account_id,
-          platform, status, processing_stage, progress_pct, idempotency_key, retry_count, max_retries,
+          platform, agent_id, status, processing_stage, progress_pct, idempotency_key, retry_count, max_retries,
           scheduled_for, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?, ?)`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?, ?)`
       ).run(
         jobId,
         workspaceId,
@@ -1631,6 +1826,7 @@ export function createV1Router(): express.Router {
         asset.id,
         acc.id,
         acc.platform,
+        agentId,
         jobStatus,
         jobStatus,
         `job-${postId}-${acc.id}`,
@@ -1695,7 +1891,8 @@ export function createV1Router(): express.Router {
           postId,
           title: resolvedInternalTitle,
           scheduledFor: new Date(baseTime).toISOString(),
-          sourceType: 'muse_agent',
+          sourceType: postSourceType,
+          agentName: req.agent?.name ?? null,
           targets: createdJobs.map((j) => ({
             platform: j.platform,
             accountName: j.accountName,
@@ -1740,10 +1937,16 @@ export function createV1Router(): express.Router {
     const rawAccounts = db
       .prepare(
         `SELECT id, platform, platform_account_id, username, display_name, connection_status, is_default, token_expires_at, metadata_json
-         FROM social_accounts WHERE workspace_id = ? ORDER BY created_at DESC`
+         FROM social_accounts WHERE workspace_id = ? AND archived_at IS NULL ORDER BY platform ASC, display_name ASC`
       )
       .all(req.apiKey!.workspace_id) as Array<Record<string, unknown>>;
-    const accounts = rawAccounts.map((a) => ({
+
+    const allowedSet = req.allowedAccountSet || new Set<string>();
+    const filteredAccounts = req.isLegacyUnscoped
+      ? rawAccounts
+      : rawAccounts.filter((a) => allowedSet.has(String(a.id)));
+
+    const accounts = filteredAccounts.map((a) => ({
       id: a.id,
       platform: a.platform,
       platform_account_id: a.platform_account_id,
@@ -1758,21 +1961,47 @@ export function createV1Router(): express.Router {
 
   router.get('/account-groups', requireApiKey('accounts:read'), (req: AuthedApiRequest, res) => {
     const groups = db
-      .prepare(`SELECT id, name, description, is_default, created_at FROM account_groups WHERE workspace_id = ?`)
+      .prepare(
+        `SELECT id, name, description, is_default, created_at
+         FROM account_groups WHERE workspace_id = ? AND archived_at IS NULL ORDER BY name ASC`
+      )
       .all(req.apiKey!.workspace_id) as Array<{ id: string; name: string }>;
-    const withMembers = groups.map((g) => {
+
+    const allowedGroupSet = new Set(req.allowedGroupIds || []);
+    const allowedAccountSet = req.allowedAccountSet || new Set<string>();
+    const visibleGroups = req.isLegacyUnscoped
+      ? groups
+      : groups.filter((g) => allowedGroupSet.has(g.id));
+
+    const withMembers = visibleGroups.map((g) => {
       const members = db
         .prepare(
-          `SELECT sa.id, sa.platform, sa.display_name, sa.username
+          `SELECT sa.id, sa.platform, sa.display_name, sa.username, sa.connection_status
            FROM account_group_members m
            JOIN social_accounts sa ON sa.id = m.social_account_id
-           WHERE m.group_id = ?`
+           WHERE m.group_id = ? AND sa.archived_at IS NULL`
         )
-        .all(g.id);
-      return { ...g, members };
+        .all(g.id) as Array<Record<string, unknown>>;
+      const visibleMembers = req.isLegacyUnscoped
+        ? members
+        : members.filter((m) => allowedAccountSet.has(String(m.id)));
+      return { ...g, members: visibleMembers };
     });
     res.json({ accountGroups: withMembers });
   });
+
+  function isJobAuthorizedForRequest(
+    req: AuthedApiRequest,
+    jobRow: { agent_id?: string | null; post_agent_id?: string | null; post_api_key_id?: string | null; social_account_id: string }
+  ): boolean {
+    if (req.isLegacyUnscoped) return true;
+    const effectiveAgentId = jobRow.agent_id ?? jobRow.post_agent_id ?? null;
+    if (req.agent) {
+      return effectiveAgentId === req.agent.id;
+    }
+    const allowedSet = req.allowedAccountSet || new Set<string>();
+    return allowedSet.has(jobRow.social_account_id) || jobRow.post_api_key_id === req.apiKey!.id;
+  }
 
   router.get('/jobs', requireApiKey('jobs:read'), async (req: AuthedApiRequest, res) => {
     const workspaceId = req.apiKey!.workspace_id;
@@ -1780,29 +2009,35 @@ export function createV1Router(): express.Router {
       await refreshPublishJobsFromSupabase(workspaceId).catch(() => undefined);
     }
     const statusFilter = typeof req.query.status === 'string' ? req.query.status : null;
-    const rawJobs = (
-      statusFilter
-        ? db
-            .prepare(
-              `SELECT j.*, p.title, sa.display_name AS account_name
-               FROM publish_jobs j
-               JOIN posts p ON p.id = j.post_id
-               JOIN social_accounts sa ON sa.id = j.social_account_id
-               WHERE j.workspace_id = ? AND j.status = ?
-               ORDER BY j.created_at DESC LIMIT 100`
-            )
-            .all(workspaceId, statusFilter)
-        : db
-            .prepare(
-              `SELECT j.*, p.title, sa.display_name AS account_name
-               FROM publish_jobs j
-               JOIN posts p ON p.id = j.post_id
-               JOIN social_accounts sa ON sa.id = j.social_account_id
-               WHERE j.workspace_id = ?
-               ORDER BY j.created_at DESC LIMIT 100`
-            )
-            .all(workspaceId)
-    ) as Array<Record<string, unknown>>;
+    const params: Array<string | number | null> = [workspaceId];
+    const whereParts: string[] = ['j.workspace_id = ?'];
+    if (statusFilter) {
+      whereParts.push('j.status = ?');
+      params.push(statusFilter);
+    }
+    if (req.agent) {
+      whereParts.push('COALESCE(j.agent_id, p.agent_id) = ?');
+      params.push(req.agent.id);
+    } else if (!req.isLegacyUnscoped) {
+      const allowedIds = req.allowedAccountIds || [];
+      if (allowedIds.length === 0) {
+        res.json({ jobs: [] });
+        return;
+      }
+      whereParts.push(`j.social_account_id IN (${allowedIds.map(() => '?').join(',')})`);
+      params.push(...allowedIds);
+    }
+
+    const rawJobs = db
+      .prepare(
+        `SELECT j.*, p.title, sa.display_name AS account_name
+         FROM publish_jobs j
+         JOIN posts p ON p.id = j.post_id
+         JOIN social_accounts sa ON sa.id = j.social_account_id
+         WHERE ${whereParts.join(' AND ')}
+         ORDER BY j.created_at DESC LIMIT 100`
+      )
+      .all(...params) as Array<Record<string, unknown>>;
     res.json({ jobs: rawJobs.map(formatJobForMuse) });
   });
 
@@ -1813,7 +2048,8 @@ export function createV1Router(): express.Router {
     }
     const job = db
       .prepare(
-        `SELECT j.*, p.title, p.universal_caption, p.hashtags, sa.display_name AS account_name
+        `SELECT j.*, p.title, p.universal_caption, p.hashtags, p.agent_id AS post_agent_id, p.api_key_id AS post_api_key_id,
+                sa.display_name AS account_name
          FROM publish_jobs j
          JOIN posts p ON p.id = j.post_id
          JOIN social_accounts sa ON sa.id = j.social_account_id
@@ -1823,6 +2059,17 @@ export function createV1Router(): express.Router {
 
     if (!job) {
       res.status(404).json({ error: 'Job tidak ditemukan.' });
+      return;
+    }
+    if (
+      !isJobAuthorizedForRequest(req, {
+        agent_id: (job.agent_id as string | null) ?? null,
+        post_agent_id: (job.post_agent_id as string | null) ?? null,
+        post_api_key_id: (job.post_api_key_id as string | null) ?? null,
+        social_account_id: String(job.social_account_id),
+      })
+    ) {
+      res.status(403).json({ error: 'AI Agent tidak diizinkan melihat job milik sumber atau agent lain.', code: 'CROSS_AGENT_JOB_FORBIDDEN' });
       return;
     }
     const attempts = db
@@ -1839,22 +2086,44 @@ export function createV1Router(): express.Router {
 
     const existing = db
       .prepare(
-        `SELECT id, post_id, post_target_id, status, publish_submitted_at
-         FROM publish_jobs
-         WHERE id = ? AND workspace_id = ?`
+        `SELECT j.id, j.post_id, j.post_target_id, j.social_account_id, j.agent_id, j.status, j.error_code, j.publish_submitted_at,
+                p.agent_id AS post_agent_id, p.api_key_id AS post_api_key_id
+         FROM publish_jobs j
+         JOIN posts p ON p.id = j.post_id
+         WHERE j.id = ? AND j.workspace_id = ?`
       )
       .get(req.params.id, workspaceId) as
       | {
           id: string;
           post_id: string;
           post_target_id: string;
+          social_account_id: string;
+          agent_id: string | null;
+          post_agent_id: string | null;
+          post_api_key_id: string | null;
           status: string;
+          error_code: string | null;
           publish_submitted_at: string | null;
         }
       | undefined;
 
     if (!existing) {
       res.status(404).json({ error: 'Job tidak ditemukan.' });
+      return;
+    }
+    if (!isJobAuthorizedForRequest(req, existing)) {
+      res.status(403).json({
+        error: 'AI Agent tidak diizinkan mengulang job milik AI Agent atau akun lain.',
+        code: 'CROSS_AGENT_RETRY_FORBIDDEN',
+      });
+      return;
+    }
+    if (existing.error_code === 'TIKTOK_SANDBOX_OR_POLICY') {
+      res.status(409).json({
+        error:
+          'Job gagal karena pembatasan kebijakan aplikasi TikTok (TIKTOK_SANDBOX_OR_POLICY / unaudited_client_can_only_post_to_private_accounts) dan tidak dapat diulang otomatis.',
+        code: 'TIKTOK_POLICY_NOT_RETRYABLE',
+      });
       return;
     }
     if (existing.status === 'Published') {
@@ -1934,6 +2203,36 @@ export function createV1Router(): express.Router {
 
   router.post('/jobs/:id/cancel', requireApiKey('publish:write'), async (req: AuthedApiRequest, res) => {
     const workspaceId = req.apiKey!.workspace_id;
+    const existing = db
+      .prepare(
+        `SELECT j.id, j.social_account_id, j.agent_id, j.status, p.agent_id AS post_agent_id, p.api_key_id AS post_api_key_id
+         FROM publish_jobs j
+         JOIN posts p ON p.id = j.post_id
+         WHERE j.id = ? AND j.workspace_id = ?`
+      )
+      .get(req.params.id, workspaceId) as
+      | {
+          id: string;
+          social_account_id: string;
+          agent_id: string | null;
+          post_agent_id: string | null;
+          post_api_key_id: string | null;
+          status: string;
+        }
+      | undefined;
+
+    if (!existing) {
+      res.status(404).json({ error: 'Job tertunda tidak ditemukan atau sudah berjalan.' });
+      return;
+    }
+    if (!isJobAuthorizedForRequest(req, existing)) {
+      res.status(403).json({
+        error: 'AI Agent tidak diizinkan membatalkan job milik AI Agent atau akun lain.',
+        code: 'CROSS_AGENT_CANCEL_FORBIDDEN',
+      });
+      return;
+    }
+
     const ts = nowIso();
     const result = db
       .prepare(
@@ -1960,36 +2259,64 @@ export function createV1Router(): express.Router {
 
   router.get('/content', requireApiKey('jobs:read'), (req: AuthedApiRequest, res) => {
     const wsId = req.apiKey!.workspace_id;
+    const params: Array<string | number | null> = [wsId];
+    let scopeClause = '';
+    if (req.agent) {
+      scopeClause = 'AND p.agent_id = ?';
+      params.push(req.agent.id);
+    } else if (!req.isLegacyUnscoped) {
+      scopeClause = 'AND p.api_key_id = ?';
+      params.push(req.apiKey!.id);
+    }
     const posts = db
       .prepare(
-        `SELECT p.id, p.title, p.universal_caption, p.hashtags, p.tags, p.instructions_json, p.source_type, p.schedule_mode,
-                p.scheduled_at, p.created_at, p.updated_at,
+        `SELECT p.id, p.title, p.universal_caption, p.hashtags, p.tags, p.instructions_json, p.source_type, p.agent_id,
+                ag.name AS agent_name, p.schedule_mode, p.scheduled_at, p.created_at, p.updated_at,
                 ma.id AS media_asset_id, ma.original_filename, ma.file_size_bytes,
                 ma.duration_seconds, ma.width, ma.height, ma.status AS media_status
          FROM posts p
          JOIN media_assets ma ON ma.id = p.media_asset_id
-         WHERE p.workspace_id = ?
+         LEFT JOIN ai_agents ag ON ag.id = p.agent_id
+         WHERE p.workspace_id = ? ${scopeClause}
          ORDER BY p.created_at DESC
          LIMIT 100`
       )
-      .all(wsId);
+      .all(...params);
     res.json({ content: posts });
   });
 
   router.get('/history', requireApiKey('history:read'), (req: AuthedApiRequest, res) => {
+    const wsId = req.apiKey!.workspace_id;
+    const params: Array<string | number | null> = [wsId];
+    let scopeClause = '';
+    if (req.agent) {
+      scopeClause = 'AND COALESCE(j.agent_id, p.agent_id) = ?';
+      params.push(req.agent.id);
+    } else if (!req.isLegacyUnscoped) {
+      const allowedIds = req.allowedAccountIds || [];
+      if (allowedIds.length === 0) {
+        res.json({ history: [] });
+        return;
+      }
+      scopeClause = `AND j.social_account_id IN (${allowedIds.map(() => '?').join(',')})`;
+      params.push(...allowedIds);
+    }
+
     const rows = db
       .prepare(
-        `SELECT j.id, p.title, p.universal_caption, p.source_type, j.platform,
+        `SELECT j.id, p.title, p.universal_caption, p.source_type, COALESCE(j.agent_id, p.agent_id) AS agent_id,
+                ag.name AS agent_name, j.platform, j.social_account_id,
                 sa.display_name AS account_name, j.status, j.published_url,
                 j.duration_ms, j.error_message, j.completed_at, j.created_at
          FROM publish_jobs j
          JOIN posts p ON p.id = j.post_id
          JOIN social_accounts sa ON sa.id = j.social_account_id
-         WHERE j.workspace_id = ? AND j.status IN ('Published', 'Failed', 'Cancelled', 'Action Required')
+         LEFT JOIN ai_agents ag ON ag.id = COALESCE(j.agent_id, p.agent_id)
+         WHERE j.workspace_id = ? AND j.status IN ('Published', 'Failed', 'Cancelled', 'Action Required') ${scopeClause}
          ORDER BY COALESCE(j.completed_at, j.updated_at) DESC
          LIMIT 200`
       )
-      .all(req.apiKey!.workspace_id);
+      .all(...params);
     res.json({ history: rows });
   });
 

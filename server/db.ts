@@ -118,6 +118,7 @@ export function initDatabase(): void {
       last_synced_at TEXT,
       last_error TEXT,
       metadata_json TEXT NOT NULL DEFAULT '{}',
+      archived_at TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
       UNIQUE (workspace_id, platform, platform_account_id),
@@ -159,11 +160,38 @@ export function initDatabase(): void {
       name TEXT NOT NULL,
       description TEXT,
       is_default INTEGER NOT NULL DEFAULT 0,
+      archived_at TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
       UNIQUE (workspace_id, name),
       FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
     );
+
+    CREATE TABLE IF NOT EXISTS ai_agents (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      name TEXT NOT NULL,
+      slug TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      agent_type TEXT NOT NULL DEFAULT 'muse_ai',
+      avatar_icon TEXT NOT NULL DEFAULT 'bot',
+      is_enabled INTEGER NOT NULL DEFAULT 1,
+      allowed_group_ids_json TEXT NOT NULL DEFAULT '[]',
+      allowed_account_ids_json TEXT NOT NULL DEFAULT '[]',
+      permissions_json TEXT NOT NULL DEFAULT '["media:write","publish:write","accounts:read","jobs:read","history:read"]',
+      approval_required INTEGER NOT NULL DEFAULT 1,
+      last_activity_at TEXT,
+      last_heartbeat_at TEXT,
+      telegram_routing_metadata_json TEXT NOT NULL DEFAULT '{}',
+      metadata_json TEXT NOT NULL DEFAULT '{}',
+      archived_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE (workspace_id, slug),
+      FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_ai_agents_ws ON ai_agents (workspace_id, archived_at, is_enabled);
 
     CREATE TABLE IF NOT EXISTS account_group_members (
       id TEXT PRIMARY KEY,
@@ -194,6 +222,8 @@ export function initDatabase(): void {
       height INTEGER,
       source_type TEXT NOT NULL DEFAULT 'manual',
       source_url TEXT,
+      agent_id TEXT,
+      api_key_id TEXT,
       retention_hours INTEGER NOT NULL DEFAULT 0,
       expires_at TEXT,
       protect_from_auto_delete INTEGER NOT NULL DEFAULT 0,
@@ -236,6 +266,8 @@ export function initDatabase(): void {
       tags TEXT NOT NULL DEFAULT '',
       instructions_json TEXT NOT NULL DEFAULT '{}',
       source_type TEXT NOT NULL DEFAULT 'manual',
+      agent_id TEXT,
+      api_key_id TEXT,
       schedule_mode TEXT NOT NULL DEFAULT 'now',
       scheduled_at TEXT,
       idempotency_key TEXT,
@@ -268,6 +300,7 @@ export function initDatabase(): void {
       post_target_id TEXT NOT NULL,
       media_asset_id TEXT NOT NULL,
       social_account_id TEXT NOT NULL,
+      agent_id TEXT,
       platform TEXT NOT NULL,
       status TEXT NOT NULL DEFAULT 'Queued',
       processing_stage TEXT NOT NULL DEFAULT 'Queued',
@@ -357,6 +390,7 @@ export function initDatabase(): void {
     CREATE TABLE IF NOT EXISTS api_keys (
       id TEXT PRIMARY KEY,
       workspace_id TEXT NOT NULL,
+      agent_id TEXT,
       name TEXT NOT NULL,
       key_prefix TEXT NOT NULL,
       key_hash TEXT NOT NULL UNIQUE,
@@ -376,6 +410,8 @@ export function initDatabase(): void {
       api_key_id TEXT,
       api_key_name TEXT,
       api_key_prefix TEXT,
+      agent_id TEXT,
+      agent_name TEXT,
       method TEXT NOT NULL,
       path TEXT NOT NULL,
       status_code INTEGER NOT NULL,
@@ -569,12 +605,37 @@ export function initDatabase(): void {
   ensureJobCol('worker_lock_expires_at', 'TEXT');
   ensureJobCol('provider_metadata_json', `TEXT NOT NULL DEFAULT '{}'`);
   ensureJobCol('telegram_notified_events_json', `TEXT NOT NULL DEFAULT '[]'`);
+  ensureJobCol('agent_id', 'TEXT');
+
+  const ensureCol = (table: string, colName: string, def: string) => {
+    const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === colName)) {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN ${colName} ${def};`);
+    }
+  };
+  ensureCol('social_accounts', 'archived_at', 'TEXT');
+  ensureCol('account_groups', 'archived_at', 'TEXT');
+  ensureCol('api_keys', 'agent_id', 'TEXT');
+  ensureCol('api_activity_logs', 'agent_id', 'TEXT');
+  ensureCol('api_activity_logs', 'agent_name', 'TEXT');
+  ensureCol('media_assets', 'agent_id', 'TEXT');
+  ensureCol('media_assets', 'api_key_id', 'TEXT');
+  ensureCol('posts', 'agent_id', 'TEXT');
+  ensureCol('posts', 'api_key_id', 'TEXT');
 
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_jobs_ig_processing
       ON publish_jobs (platform, status, next_check_at);
     CREATE INDEX IF NOT EXISTS idx_jobs_worker_lock
       ON publish_jobs (locked_at, worker_lock_expires_at);
+    CREATE INDEX IF NOT EXISTS idx_media_ws_agent
+      ON media_assets (workspace_id, agent_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_posts_ws_agent
+      ON posts (workspace_id, agent_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_jobs_ws_agent
+      ON publish_jobs (workspace_id, agent_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_api_keys_agent
+      ON api_keys (workspace_id, agent_id);
   `);
 }
 

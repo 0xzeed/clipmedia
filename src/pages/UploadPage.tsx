@@ -77,10 +77,12 @@ export function UploadPage({
   }, [items]);
 
   const counts = useMemo(() => {
+    const isAgentItem = (i: ContentItem) =>
+      i.sourceType === 'muse_agent' || i.sourceType === 'ai_agent' || Boolean(i.agentId);
     return {
       all: items.length,
-      muse_agent: items.filter((i) => i.sourceType === 'muse_agent').length,
-      manual: items.filter((i) => i.sourceType !== 'muse_agent').length,
+      muse_agent: items.filter(isAgentItem).length,
+      manual: items.filter((i) => !isAgentItem(i)).length,
       draft: items.filter((i) => i.overallStatus === 'Draft').length,
       scheduled: items.filter((i) => i.overallStatus === 'Scheduled' || i.overallStatus === 'Queued').length,
     };
@@ -89,8 +91,10 @@ export function UploadPage({
   const filteredItems = useMemo(() => {
     const q = search.trim().toLowerCase();
     return items.filter((item) => {
-      if (filter === 'muse_agent' && item.sourceType !== 'muse_agent') return false;
-      if (filter === 'manual' && item.sourceType === 'muse_agent') return false;
+      const isAgentItem =
+        item.sourceType === 'muse_agent' || item.sourceType === 'ai_agent' || Boolean(item.agentId);
+      if (filter === 'muse_agent' && !isAgentItem) return false;
+      if (filter === 'manual' && isAgentItem) return false;
       if (filter === 'draft' && item.overallStatus !== 'Draft') return false;
       if (filter === 'scheduled' && item.overallStatus !== 'Scheduled' && item.overallStatus !== 'Queued') {
         return false;
@@ -100,6 +104,7 @@ export function UploadPage({
         item.title.toLowerCase().includes(q) ||
         item.universalCaption.toLowerCase().includes(q) ||
         item.hashtags.toLowerCase().includes(q) ||
+        (item.agentName || '').toLowerCase().includes(q) ||
         item.media.filename.toLowerCase().includes(q)
       );
     });
@@ -466,15 +471,15 @@ export function UploadPage({
                         <h3 className="text-sm font-bold leading-snug truncate">{item.title}</h3>
                         <p className="text-xs text-zinc-500 dark:text-zinc-400 flex flex-wrap items-center gap-x-2 gap-y-0.5">
                           <span className="inline-flex items-center gap-1 font-medium text-zinc-700 dark:text-zinc-300">
-                            {item.sourceType === 'muse_agent' ? (
+                            {item.sourceType === 'muse_agent' || item.sourceType === 'ai_agent' || item.agentId ? (
                               <>
                                 <Bot className="w-3.5 h-3.5 text-amber-600 dark:text-yellow-400" />
-                                <span>Muse Agent</span>
+                                <span>{item.agentName || 'Muse AI (Legacy)'}</span>
                               </>
                             ) : (
                               <>
                                 <UploadCloud className="w-3.5 h-3.5" />
-                                <span>Manual</span>
+                                <span>Manual Upload</span>
                               </>
                             )}
                           </span>

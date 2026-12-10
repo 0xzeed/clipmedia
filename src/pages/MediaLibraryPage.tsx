@@ -32,10 +32,14 @@ import { MediaReusePublishModal } from '../components/MediaReusePublishModal';
 import { MediaUploadDrawer } from '../components/MediaUploadDrawer';
 import { StorageManagementModal } from '../components/StorageManagementModal';
 import type {
+  AccountGroup,
+  AiAgentSummary,
   MediaLibraryItem,
   MediaLibraryResponse,
   MediaStorageStats,
   PageId,
+  PlatformId,
+  SocialAccount,
 } from '../types';
 
 function publicationBadgeClass(status: MediaLibraryItem['publicationStatus']): string {
@@ -112,6 +116,13 @@ export function MediaLibraryPage({
   const [searchInput, setSearchInput] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [sourceFilter, setSourceFilter] = useState<'all' | 'muse_agent' | 'manual'>('all');
+  const [agentFilter, setAgentFilter] = useState<string>('all');
+  const [groupFilter, setGroupFilter] = useState<string>('all');
+  const [accountFilter, setAccountFilter] = useState<string>('all');
+  const [platformFilter, setPlatformFilter] = useState<string>('all');
+  const [agents, setAgents] = useState<AiAgentSummary[]>([]);
+  const [groups, setGroups] = useState<AccountGroup[]>([]);
+  const [accounts, setAccounts] = useState<SocialAccount[]>([]);
   const [pubFilter, setPubFilter] = useState<string>('all');
   const [storageFilter, setStorageFilter] = useState<string>('active');
   const [sizeFilter, setSizeFilter] = useState<'all' | 'small' | 'medium' | 'large'>('all');
@@ -147,6 +158,22 @@ export function MediaLibraryPage({
     return () => window.clearTimeout(t);
   }, [searchInput]);
 
+  useEffect(() => {
+    Promise.all([
+      apiRequest<{ agents: AiAgentSummary[] }>('/api/agents?includeArchived=1').catch(() => ({ agents: [] })),
+      apiRequest<{ accounts: SocialAccount[]; groups: AccountGroup[] }>('/api/accounts').catch(() => ({
+        accounts: [],
+        groups: [],
+      })),
+    ])
+      .then(([agRes, accRes]) => {
+        setAgents(Array.isArray(agRes?.agents) ? agRes.agents : []);
+        setAccounts(Array.isArray(accRes?.accounts) ? accRes.accounts : []);
+        setGroups(Array.isArray(accRes?.groups) ? accRes.groups : []);
+      })
+      .catch(() => undefined);
+  }, []);
+
   const loadLibrary = useCallback(async () => {
     setLoading(true);
     setError(null);
@@ -154,6 +181,10 @@ export function MediaLibraryPage({
       const qs = new URLSearchParams();
       if (debouncedSearch) qs.set('search', debouncedSearch);
       if (sourceFilter !== 'all') qs.set('source', sourceFilter);
+      if (agentFilter !== 'all') qs.set('agentId', agentFilter);
+      if (groupFilter !== 'all') qs.set('accountGroupId', groupFilter);
+      if (accountFilter !== 'all') qs.set('accountId', accountFilter);
+      if (platformFilter !== 'all') qs.set('platform', platformFilter);
       if (pubFilter !== 'all') qs.set('publicationStatus', pubFilter);
       if (storageFilter) qs.set('storageStatus', storageFilter);
       if (sizeFilter !== 'all') qs.set('sizeFilter', sizeFilter);
@@ -175,7 +206,7 @@ export function MediaLibraryPage({
     } finally {
       setLoading(false);
     }
-  }, [debouncedSearch, sourceFilter, pubFilter, storageFilter, sizeFilter, dateFrom, dateTo, sortBy, page]);
+  }, [debouncedSearch, sourceFilter, agentFilter, groupFilter, accountFilter, platformFilter, pubFilter, storageFilter, sizeFilter, dateFrom, dateTo, sortBy, page]);
 
   useEffect(() => {
     void loadLibrary();
@@ -508,16 +539,23 @@ export function MediaLibraryPage({
 
           <div className="flex flex-wrap items-center gap-2">
             <select
-              value={sourceFilter}
+              value={agentFilter}
               onChange={(e) => {
-                setSourceFilter(e.target.value as 'all' | 'muse_agent' | 'manual');
+                const v = e.target.value;
+                setAgentFilter(v);
+                setSourceFilter('all');
                 setPage(1);
               }}
               className="px-2.5 py-2 text-xs rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950"
             >
-              <option value="all">Semua Sumber</option>
-              <option value="muse_agent">Muse AI</option>
+              <option value="all">Semua Sumber / Agent</option>
               <option value="manual">Manual Upload</option>
+              <option value="legacy_muse">Muse AI (Legacy)</option>
+              {agents.map((ag) => (
+                <option key={ag.id} value={ag.id}>
+                  Agent: {ag.name}
+                </option>
+              ))}
             </select>
 
             <select
@@ -598,6 +636,63 @@ export function MediaLibraryPage({
 
         {showAdvancedFilters && (
           <div className="pt-3 border-t border-zinc-200 dark:border-zinc-800 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+            <div className="space-y-1">
+              <label className="text-[11px] text-zinc-500">Account Group</label>
+              <select
+                value={groupFilter}
+                onChange={(e) => {
+                  setGroupFilter(e.target.value);
+                  setPage(1);
+                }}
+                className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950"
+              >
+                <option value="all">Semua Account Group</option>
+                {groups.map((g) => (
+                  <option key={g.id} value={g.id}>
+                    {g.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="space-y-1">
+              <label className="text-[11px] text-zinc-500">Akun Sosial</label>
+              <select
+                value={accountFilter}
+                onChange={(e) => {
+                  setAccountFilter(e.target.value);
+                  setPage(1);
+                }}
+                className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950"
+              >
+                <option value="all">Semua Akun Sosial</option>
+                {accounts.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.display_name} ({platformLabel(a.platform)})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="space-y-1">
+              <label className="text-[11px] text-zinc-500">Platform</label>
+              <select
+                value={platformFilter}
+                onChange={(e) => {
+                  setPlatformFilter(e.target.value);
+                  setPage(1);
+                }}
+                className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950"
+              >
+                <option value="all">Semua Platform</option>
+                {(['youtube', 'tiktok', 'facebook', 'instagram'] as PlatformId[]).map((p) => (
+                  <option key={p} value={p}>
+                    {platformLabel(p)}
+                  </option>
+                ))}
+              </select>
+            </div>
+
             <div className="space-y-1">
               <label className="text-[11px] text-zinc-500">Status Penyimpanan</label>
               <select

@@ -1003,7 +1003,14 @@ curl -X POST "${activeApiBaseUrl}/jobs/JOB_UUID/retry" \\
                     </div>
                     <div>
                       <span className="text-zinc-500 block font-sans">Akun Terhubung</span>
-                      <span>{item.connectedAccounts} akun</span>
+                      <span>
+                        {item.connectedAccounts} akun
+                        {(item.issueAccounts ?? 0) > 0 && (
+                          <span className="text-orange-600 dark:text-orange-400">
+                            {' '}· {item.issueAccounts} perlu perhatian
+                          </span>
+                        )}
+                      </span>
                     </div>
                   </div>
                 ) : (
@@ -1052,7 +1059,7 @@ curl -X POST "${activeApiBaseUrl}/jobs/JOB_UUID/retry" \\
                       className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold rounded-lg bg-yellow-400 hover:bg-yellow-300 text-zinc-950 disabled:opacity-40"
                     >
                       <Link2 className="w-3.5 h-3.5" />
-                      <span>Hubungkan Akun</span>
+                      <span>{item.connectedAccounts > 0 ? 'Tambah Akun' : 'Hubungkan Akun'}</span>
                     </button>
                     {(item.platform === 'facebook' || item.platform === 'instagram') && (
                       <button

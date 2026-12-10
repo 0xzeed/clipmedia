@@ -481,7 +481,7 @@ export async function createOAuthAuthorizationUrl(params: {
       response_type: 'code',
       scope: guide.requiredScopes.join(' '),
       access_type: 'offline',
-      prompt: 'consent',
+      prompt: 'select_account consent',
       include_granted_scopes: 'true',
       state,
       code_challenge: codeChallenge,
@@ -489,7 +489,7 @@ export async function createOAuthAuthorizationUrl(params: {
     });
     authUrl = `https://accounts.google.com/o/oauth2/v2/auth?${q.toString()}`;
   } else if (params.platform === 'tiktok') {
-    const q = new URLSearchParams({
+    const tiktokParams: Record<string, string> = {
       client_key: clientId,
       redirect_uri: redirectUri,
       response_type: 'code',
@@ -497,7 +497,11 @@ export async function createOAuthAuthorizationUrl(params: {
       state,
       code_challenge: codeChallenge,
       code_challenge_method: 'S256',
-    });
+    };
+    if (!params.reconnectAccountId) {
+      tiktokParams.disable_auto_auth = '1';
+    }
+    const q = new URLSearchParams(tiktokParams);
     authUrl = `https://www.tiktok.com/v2/auth/authorize/?${q.toString()}`;
   } else {
     // Facebook Reels & Instagram Reels via Meta Graph API (Facebook Login for Business)

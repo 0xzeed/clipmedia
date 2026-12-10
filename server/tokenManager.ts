@@ -121,6 +121,7 @@ export interface SocialAccountRecord {
   token_expires_at: string | null;
   last_synced_at: string | null;
   last_error: string | null;
+  archived_at?: string | null;
   metadata_json: string;
   created_at: string;
   updated_at: string;
@@ -870,12 +871,14 @@ function mirrorSocialAccountLocally(row: {
   token_expires_at: string | null;
   last_synced_at: string | null;
   last_error: string | null;
+  archived_at?: string | null;
   metadata: unknown;
   created_at: string;
   updated_at: string;
 }): SocialAccountRecord {
   const metaJson = JSON.stringify(safeJsonObject(row.metadata));
   const isDefaultInt = row.is_default ? 1 : 0;
+  const archivedAt = row.archived_at ?? null;
 
   // Remove any conflicting local row with a stale UUID for the same platform_account_id
   db.prepare(
@@ -888,8 +891,8 @@ function mirrorSocialAccountLocally(row: {
     `INSERT INTO social_accounts (
       id, workspace_id, platform, platform_account_id, username, display_name,
       profile_picture_url, connection_status, is_default, token_expires_at,
-      last_synced_at, last_error, metadata_json, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      last_synced_at, last_error, archived_at, metadata_json, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       workspace_id = excluded.workspace_id,
       platform = excluded.platform,
@@ -902,6 +905,7 @@ function mirrorSocialAccountLocally(row: {
       token_expires_at = excluded.token_expires_at,
       last_synced_at = excluded.last_synced_at,
       last_error = excluded.last_error,
+      archived_at = excluded.archived_at,
       metadata_json = excluded.metadata_json,
       updated_at = excluded.updated_at`
   ).run(
@@ -917,6 +921,7 @@ function mirrorSocialAccountLocally(row: {
     row.token_expires_at ?? null,
     row.last_synced_at ?? null,
     row.last_error ?? null,
+    archivedAt,
     metaJson,
     row.created_at,
     row.updated_at
@@ -935,6 +940,7 @@ function mirrorSocialAccountLocally(row: {
     token_expires_at: row.token_expires_at ?? null,
     last_synced_at: row.last_synced_at ?? null,
     last_error: row.last_error ?? null,
+    archived_at: archivedAt,
     metadata_json: metaJson,
     created_at: row.created_at,
     updated_at: row.updated_at,
@@ -1138,6 +1144,7 @@ export async function syncAuthoritativeOAuthStateFromSupabase(workspaceId: strin
           token_expires_at: (rec.token_expires_at as string | null) ?? null,
           last_synced_at: (rec.last_synced_at as string | null) ?? null,
           last_error: (rec.last_error as string | null) ?? null,
+          archived_at: (rec.archived_at as string | null) ?? null,
           metadata: rec.metadata,
           created_at: String(rec.created_at || nowIso()),
           updated_at: String(rec.updated_at || nowIso()),
@@ -1388,6 +1395,7 @@ async function upsertSocialAccountRowToSupabase(
     token_expires_at: string | null;
     last_synced_at: string | null;
     last_error: string | null;
+    archived_at?: string | null;
     metadata: Record<string, unknown>;
     created_at: string;
     updated_at: string;
@@ -1398,23 +1406,29 @@ async function upsertSocialAccountRowToSupabase(
     auth_status: payload.connection_status,
   };
 
+  const fullRow: Record<string, unknown> = {
+    ...payload,
+    archived_at: payload.archived_at ?? null,
+    metadata: enrichedMeta,
+  };
+
   const { error } = await admin
     .from('social_accounts')
-    .upsert(
-      {
-        ...payload,
-        metadata: enrichedMeta,
-      },
-      { onConflict: 'workspace_id,platform,platform_account_id' }
-    );
+    .upsert(fullRow, { onConflict: 'workspace_id,platform,platform_account_id' });
 
-  if (error && isCheckConstraintViolation(error)) {
+  if (
+    error &&
+    (isCheckConstraintViolation(error) ||
+      (error as { code?: string }).code === 'PGRST204' ||
+      /archived_at|column.*social_accounts/i.test(error.message || ''))
+  ) {
     const legacyStatus = mapAccountStatusForLegacyDb(payload.connection_status);
+    const { archived_at: _arch, ...legacyBase } = fullRow;
     const { error: retryErr } = await admin
       .from('social_accounts')
       .upsert(
         {
-          ...payload,
+          ...legacyBase,
           connection_status: legacyStatus,
           metadata: enrichedMeta,
         },
@@ -1465,6 +1479,7 @@ export async function recomputeIntegrationSummaryStatus(
           token_expires_at: (rec.token_expires_at as string | null) ?? null,
           last_synced_at: (rec.last_synced_at as string | null) ?? null,
           last_error: (rec.last_error as string | null) ?? null,
+          archived_at: (rec.archived_at as string | null) ?? null,
           metadata: rec.metadata,
           created_at: String(rec.created_at || nowIso()),
           updated_at: String(rec.updated_at || nowIso()),
@@ -1473,9 +1488,11 @@ export async function recomputeIntegrationSummaryStatus(
     }
   } else {
     accounts = db
-      .prepare(`SELECT * FROM social_accounts WHERE workspace_id = ? AND platform = ?`)
+      .prepare(`SELECT * FROM social_accounts WHERE workspace_id = ? AND platform = ? AND archived_at IS NULL`)
       .all(workspaceId, platform) as unknown as SocialAccountRecord[];
   }
+
+  accounts = accounts.filter((a) => !a.archived_at && a.connection_status !== 'Disconnected');
 
   const hasCreds = Boolean(existing.client_id_encrypted && existing.client_secret_encrypted);
   const statuses = accounts.map((a) => resolveEffectiveAccountStatus(a.connection_status, a.metadata_json));
@@ -1669,6 +1686,21 @@ export async function persistConnectedAccountAuthoritative(input: {
   const ts = nowIso();
   const admin = getAdminClient();
 
+  // Guard: If reconnecting a specific existing account, verify that the authorized external account
+  // matches that target account so Account A can NEVER be accidentally confused with or overwritten by Account B.
+  if (input.reconnectAccountId) {
+    const targetAcc = db
+      .prepare(`SELECT id, platform_account_id, display_name FROM social_accounts WHERE id = ? AND workspace_id = ? AND platform = ?`)
+      .get(input.reconnectAccountId, input.workspaceId, input.platform) as
+      | { id: string; platform_account_id: string; display_name: string }
+      | undefined;
+    if (targetAcc && targetAcc.platform_account_id !== input.platformAccountId) {
+      throw new Error(
+        `Akun ${input.platform} yang diotorisasi ("${input.displayName}") berbeda dengan akun yang sedang dihubungkan ulang ("${targetAcc.display_name}"). Silakan pilih akun yang sesuai saat OAuth, atau gunakan tombol "Tambah Akun" untuk menghubungkan akun kedua secara terpisah.`
+      );
+    }
+  }
+
   let existingAcc: SocialAccountRecord | null = null;
   let existingCred: OAuthCredentialRecord | null = null;
 
@@ -1798,6 +1830,7 @@ export async function persistConnectedAccountAuthoritative(input: {
       token_expires_at: input.expiresAt,
       last_synced_at: ts,
       last_error: null,
+      archived_at: null,
       metadata: mergedMeta,
       created_at: accountCreatedAt,
       updated_at: ts,
@@ -1839,6 +1872,7 @@ export async function persistConnectedAccountAuthoritative(input: {
     token_expires_at: input.expiresAt,
     last_synced_at: ts,
     last_error: null,
+    archived_at: null,
     metadata: mergedMeta,
     created_at: accountCreatedAt,
     updated_at: ts,
@@ -3393,4 +3427,126 @@ export function isAccountQueueEligible(connectionStatus: string, metadataInput?:
 
 export function listAllSupportedPlatforms(): readonly PlatformType[] {
   return PLATFORMS;
+}
+
+/**
+ * Safely disconnects a social account WITHOUT deleting the social_accounts row so
+ * historical publishing records (post_targets, publish_jobs, publish_attempts, publish_logs)
+ * are 100% preserved despite ON DELETE CASCADE foreign keys.
+ * Deletes encrypted OAuth credentials, removes group memberships, marks status = 'Disconnected'
+ * and archived_at = nowIso(), and recomputes the parent platform integration summary.
+ */
+export async function softDisconnectSocialAccountAuthoritative(
+  workspaceId: string,
+  accountId: string
+): Promise<{
+  ok: boolean;
+  notFound?: boolean;
+  platform?: PlatformType;
+  displayName?: string;
+  activeJobsWarningCount: number;
+  scheduledJobsWarningCount: number;
+}> {
+  const existing = db
+    .prepare(`SELECT * FROM social_accounts WHERE id = ? AND workspace_id = ?`)
+    .get(accountId, workspaceId) as unknown as SocialAccountRecord | undefined;
+
+  if (!existing) {
+    return { ok: false, notFound: true, activeJobsWarningCount: 0, scheduledJobsWarningCount: 0 };
+  }
+
+  const jobStats = db
+    .prepare(
+      `SELECT
+         SUM(CASE WHEN status IN ('Queued', 'Uploading', 'Creating Container', 'Processing', 'Ready to Publish', 'Publishing', 'Retry Scheduled') THEN 1 ELSE 0 END) AS active_cnt,
+         SUM(CASE WHEN status = 'Scheduled' THEN 1 ELSE 0 END) AS scheduled_cnt
+       FROM publish_jobs
+       WHERE workspace_id = ? AND social_account_id = ?`
+    )
+    .get(workspaceId, accountId) as { active_cnt: number | null; scheduled_cnt: number | null };
+
+  const ts = nowIso();
+  const nextMeta: Record<string, unknown> = {
+    ...safeJsonObject(existing.metadata_json),
+    auth_status: 'Disconnected',
+    disconnected_at: ts,
+    refresh_lock_at: null,
+    refresh_lock_owner: null,
+  };
+
+  inFlightRefreshes.delete(accountId);
+
+  const admin = getAdminClient();
+  if (admin) {
+    // 1. Delete encrypted OAuth tokens from Supabase
+    const { error: credDelErr } = await admin
+      .from('oauth_credentials')
+      .delete()
+      .eq('social_account_id', accountId)
+      .eq('workspace_id', workspaceId);
+    if (credDelErr) {
+      throwPostgrestError(credDelErr, 'menghapus kredensial OAuth akun yang diputus');
+    }
+
+    // 2. Remove from account groups
+    const { error: memDelErr } = await admin
+      .from('account_group_members')
+      .delete()
+      .eq('social_account_id', accountId);
+    if (memDelErr) {
+      throwPostgrestError(memDelErr, 'melepaskan akun dari Account Group');
+    }
+
+    // 3. Soft-disconnect the social_accounts row (preserves all publish_jobs & post_targets)
+    await upsertSocialAccountRowToSupabase(admin, {
+      id: existing.id,
+      workspace_id: existing.workspace_id,
+      platform: existing.platform,
+      platform_account_id: existing.platform_account_id,
+      username: existing.username,
+      display_name: existing.display_name,
+      profile_picture_url: existing.profile_picture_url,
+      connection_status: 'Disconnected',
+      is_default: false,
+      token_expires_at: null,
+      last_synced_at: existing.last_synced_at,
+      last_error: null,
+      archived_at: ts,
+      metadata: nextMeta,
+      created_at: existing.created_at,
+      updated_at: ts,
+    });
+  }
+
+  // Mirror locally
+  db.prepare(`DELETE FROM oauth_credentials WHERE social_account_id = ?`).run(accountId);
+  db.prepare(`DELETE FROM account_group_members WHERE social_account_id = ?`).run(accountId);
+  mirrorSocialAccountLocally({
+    id: existing.id,
+    workspace_id: existing.workspace_id,
+    platform: existing.platform,
+    platform_account_id: existing.platform_account_id,
+    username: existing.username,
+    display_name: existing.display_name,
+    profile_picture_url: existing.profile_picture_url,
+    connection_status: 'Disconnected',
+    is_default: false,
+    token_expires_at: null,
+    last_synced_at: existing.last_synced_at,
+    last_error: null,
+    archived_at: ts,
+    metadata: nextMeta,
+    created_at: existing.created_at,
+    updated_at: ts,
+  });
+
+  await recomputeIntegrationSummaryStatus(workspaceId, existing.platform);
+
+  return {
+    ok: true,
+    platform: existing.platform,
+    displayName: existing.display_name,
+    activeJobsWarningCount: Number(jobStats?.active_cnt ?? 0),
+    scheduledJobsWarningCount: Number(jobStats?.scheduled_cnt ?? 0),
+  };
 }

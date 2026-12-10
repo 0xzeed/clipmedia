@@ -51,6 +51,7 @@ import {
 } from '../supabase.ts';
 import {
   ALLOWED_API_KEY_SCOPES,
+  assignApiKeyToAgent,
   bulkDeleteInactiveWorkspaceApiKeys,
   createWorkspaceApiKey,
   deleteInactiveWorkspaceApiKey,
@@ -58,6 +59,16 @@ import {
   revokeWorkspaceApiKey,
   sanitizeApiKeyError,
 } from '../apiKeys.ts';
+import {
+  ALLOWED_AGENT_TYPES,
+  archiveWorkspaceAgent,
+  createWorkspaceAgent,
+  generateAgentSetupGuide,
+  getWorkspaceAgentDetail,
+  listWorkspaceAgents,
+  sanitizeAgentError,
+  updateWorkspaceAgent,
+} from '../agents.ts';
 import {
   deriveInternalTitle,
   normalizeAndDeduplicateHashtags,
@@ -96,6 +107,8 @@ import {
   flushPendingSync,
   hydrateFromSupabase,
   persistNewPostAndJobsAuthoritative,
+  refreshAccountGroupsFromSupabase,
+  refreshAgentsFromSupabase,
   refreshMediaAssetsFromSupabase,
   refreshPublishJobsFromSupabase,
   refreshSingleMediaAssetFromSupabase,
@@ -137,6 +150,7 @@ import {
   recomputeIntegrationSummaryStatus,
   resolveEffectiveAccountStatus,
   resolveEffectiveIntegrationStatus,
+  softDisconnectSocialAccountAuthoritative,
   syncAuthoritativeOAuthStateFromSupabase,
   validateAccountConnection,
 } from '../tokenManager.ts';
@@ -1336,7 +1350,7 @@ export function createAppRouter(): express.Router {
     };
 
     const rawAccounts = db
-      .prepare(`SELECT connection_status, metadata_json FROM social_accounts WHERE workspace_id = ?`)
+      .prepare(`SELECT connection_status, metadata_json FROM social_accounts WHERE workspace_id = ? AND archived_at IS NULL`)
       .all(wsId) as Array<{ connection_status: string; metadata_json: string }>;
     const accountStats = {
       total: rawAccounts.length,
@@ -1430,6 +1444,10 @@ export function createAppRouter(): express.Router {
     const query: MediaLibraryQueryOptions = {
       search: typeof req.query.search === 'string' ? req.query.search : undefined,
       source: (typeof req.query.source === 'string' ? req.query.source : 'all') as MediaLibraryQueryOptions['source'],
+      agentId: typeof req.query.agentId === 'string' ? req.query.agentId : undefined,
+      accountGroupId: typeof req.query.accountGroupId === 'string' ? req.query.accountGroupId : undefined,
+      accountId: typeof req.query.accountId === 'string' ? req.query.accountId : undefined,
+      platform: typeof req.query.platform === 'string' ? req.query.platform : undefined,
       publicationStatus: (typeof req.query.publicationStatus === 'string'
         ? req.query.publicationStatus
         : 'all') as MediaLibraryQueryOptions['publicationStatus'],
@@ -2400,6 +2418,7 @@ export function createAppRouter(): express.Router {
       hashtags: z.string().max(1000).optional().default(''),
       tags: z.string().max(1000).optional().default(''),
       platformCaptions: z.record(z.string(), z.string()).optional().default({}),
+      accountCaptions: z.record(z.string(), z.string()).optional().default({}),
       platformOptions: z.record(z.string(), z.record(z.string(), z.unknown())).optional().default({}),
       accountIds: z.array(z.string().uuid()).optional().default([]),
       accountGroupIds: z.array(z.string().uuid()).optional().default([]),
@@ -2520,7 +2539,7 @@ export function createAppRouter(): express.Router {
       .prepare(
         `SELECT id, platform, display_name, connection_status, metadata_json
          FROM social_accounts
-         WHERE workspace_id = ? AND id IN (${Array.from(targetAccountIdSet)
+         WHERE workspace_id = ? AND archived_at IS NULL AND id IN (${Array.from(targetAccountIdSet)
            .map(() => '?')
            .join(',')})`
       )
@@ -2535,6 +2554,16 @@ export function createAppRouter(): express.Router {
     if (!accounts.length) {
       res.status(400).json({ error: 'Akun media sosial target tidak ditemukan.' });
       return;
+    }
+
+    for (const acc of accounts) {
+      const eligibility = isAccountQueueEligible(acc.connection_status, acc.metadata_json);
+      if (!eligibility.eligible) {
+        res.status(400).json({
+          error: `Akun ${acc.display_name} (${acc.platform}) berstatus ${eligibility.effectiveStatus}. Hubungkan ulang sebelum memublikasikan.`,
+        });
+        return;
+      }
     }
 
     // 1. Guard against duplicate concurrent active jobs on the same media + account
@@ -2622,7 +2651,7 @@ export function createAppRouter(): express.Router {
     for (const acc of accounts) {
       const targetId = newId();
       const jobId = newId();
-      const customCaption = data.platformCaptions?.[acc.platform] ?? null;
+      const customCaption = data.accountCaptions?.[acc.id] ?? data.platformCaptions?.[acc.platform] ?? null;
       const platformOpts = data.platformOptions?.[acc.platform] ?? {};
 
       db.prepare(
@@ -2839,6 +2868,7 @@ export function createAppRouter(): express.Router {
           hashtags: z.string().max(1000).default(''),
           tags: z.string().max(1000).default(''),
           platformCaptions: z.record(z.string(), z.string()).default({}),
+          accountCaptions: z.record(z.string(), z.string()).optional().default({}),
           accountIds: z.array(z.string().uuid()).default([]),
           accountGroupIds: z.array(z.string().uuid()).default([]),
           privacyStatus: z.enum(['public', 'unlisted', 'private', 'followers_only']).default('public'),
@@ -2913,12 +2943,18 @@ export function createAppRouter(): express.Router {
 
       const accounts = db
         .prepare(
-          `SELECT id, platform, display_name FROM social_accounts
-           WHERE workspace_id = ? AND id IN (${Array.from(accountIdSet)
+          `SELECT id, platform, display_name, connection_status, metadata_json FROM social_accounts
+           WHERE workspace_id = ? AND archived_at IS NULL AND id IN (${Array.from(accountIdSet)
              .map(() => '?')
              .join(',')})`
         )
-        .all(wsId, ...Array.from(accountIdSet)) as Array<{ id: string; platform: string; display_name: string }>;
+        .all(wsId, ...Array.from(accountIdSet)) as Array<{
+        id: string;
+        platform: string;
+        display_name: string;
+        connection_status: string;
+        metadata_json: string;
+      }>;
 
       if (!accounts.length) {
         res.status(400).json({ error: 'Akun media sosial target tidak ditemukan.' });
@@ -2928,7 +2964,7 @@ export function createAppRouter(): express.Router {
       // Pull authoritative OAuth state from Supabase before validating targets
       await syncAuthoritativeOAuthStateFromSupabase(wsId).catch(() => undefined);
 
-      // Verify platform integrations are configured & enabled unless saving as Draft
+      // Verify platform integrations are configured & enabled and accounts are queue-eligible unless saving as Draft
       if (scheduleMode !== 'draft') {
         for (const acc of accounts) {
           const cfg = db
@@ -2938,6 +2974,13 @@ export function createAppRouter(): express.Router {
           if (!cfg || effCfgStatus === 'Not Configured' || !cfg.is_enabled) {
             res.status(400).json({
               error: `Integrasi platform ${acc.platform} belum dikonfigurasi atau sedang dinonaktifkan.`,
+            });
+            return;
+          }
+          const eligibility = isAccountQueueEligible(acc.connection_status, acc.metadata_json);
+          if (!eligibility.eligible) {
+            res.status(400).json({
+              error: `Akun ${acc.display_name} (${acc.platform}) berstatus ${eligibility.effectiveStatus}. Hubungkan ulang sebelum memublikasikan.`,
             });
             return;
           }
@@ -2969,7 +3012,7 @@ export function createAppRouter(): express.Router {
       for (const acc of accounts) {
         const targetId = newId();
         const jobId = newId();
-        const customCaption = item.platformCaptions?.[acc.platform] ?? null;
+        const customCaption = item.accountCaptions?.[acc.id] ?? item.platformCaptions?.[acc.platform] ?? null;
 
         db.prepare(
           `INSERT INTO post_targets (
@@ -3071,11 +3114,12 @@ export function createAppRouter(): express.Router {
 
     const posts = db
       .prepare(
-        `SELECT p.*, ma.original_filename, ma.mime_type, ma.file_size_bytes, ma.duration_seconds,
+        `SELECT p.*, ag.name AS agent_name, ma.original_filename, ma.mime_type, ma.file_size_bytes, ma.duration_seconds,
                 ma.width, ma.height, ma.storage_provider, ma.object_key, ma.status AS media_status,
                 ma.deleted_at AS media_deleted_at
          FROM posts p
          JOIN media_assets ma ON ma.id = p.media_asset_id
+         LEFT JOIN ai_agents ag ON ag.id = p.agent_id
          WHERE p.workspace_id = ?
          ORDER BY p.created_at DESC
          LIMIT 150`
@@ -3089,6 +3133,8 @@ export function createAppRouter(): express.Router {
       hashtags: string;
       tags?: string;
       source_type: string;
+      agent_id?: string | null;
+      agent_name?: string | null;
       schedule_mode: string;
       scheduled_at: string | null;
       created_at: string;
@@ -3187,6 +3233,8 @@ export function createAppRouter(): express.Router {
         hashtags: p.hashtags,
         tags: p.tags || '',
         sourceType: p.source_type,
+        agentId: p.agent_id ?? null,
+        agentName: p.agent_name ?? null,
         scheduleMode: p.schedule_mode,
         scheduledAt: p.scheduled_at,
         overallStatus,
@@ -3549,22 +3597,61 @@ export function createAppRouter(): express.Router {
     if (IS_SERVERLESS) {
       await refreshPublishJobsFromSupabase(wsId).catch(() => undefined);
     }
+    const agentId = typeof req.query.agentId === 'string' ? req.query.agentId : 'all';
+    const accountGroupId = typeof req.query.accountGroupId === 'string' ? req.query.accountGroupId : 'all';
+    const accountId = typeof req.query.accountId === 'string' ? req.query.accountId : 'all';
+    const platform = typeof req.query.platform === 'string' ? req.query.platform : 'all';
+
+    const whereParts: string[] = ['j.workspace_id = ?'];
+    const params: Array<string | number | null> = [wsId];
+
+    if (agentId === 'manual') {
+      whereParts.push(`p.source_type = 'manual' AND COALESCE(j.agent_id, p.agent_id) IS NULL`);
+    } else if (agentId === 'legacy_muse') {
+      whereParts.push(`p.source_type IN ('muse_agent', 'remote_url', 'ai_agent') AND COALESCE(j.agent_id, p.agent_id) IS NULL`);
+    } else if (agentId && agentId !== 'all') {
+      whereParts.push(`COALESCE(j.agent_id, p.agent_id) = ?`);
+      params.push(agentId);
+    }
+
+    if (accountId && accountId !== 'all') {
+      whereParts.push(`j.social_account_id = ?`);
+      params.push(accountId);
+    }
+
+    if (platform && platform !== 'all') {
+      whereParts.push(`j.platform = ?`);
+      params.push(platform);
+    }
+
+    if (accountGroupId && accountGroupId !== 'all') {
+      whereParts.push(`EXISTS (SELECT 1 FROM account_group_members gm WHERE gm.group_id = ? AND gm.social_account_id = j.social_account_id)`);
+      params.push(accountGroupId);
+    }
+
     const jobs = db
       .prepare(
         `SELECT j.*, p.title, p.universal_caption, p.hashtags, p.source_type,
+                COALESCE(j.agent_id, p.agent_id) AS resolved_agent_id,
+                ag.name AS agent_name,
                 sa.display_name AS account_name, sa.username AS account_username,
                 ma.original_filename, ma.file_size_bytes
          FROM publish_jobs j
          JOIN posts p ON p.id = j.post_id
          JOIN social_accounts sa ON sa.id = j.social_account_id
          JOIN media_assets ma ON ma.id = j.media_asset_id
-         WHERE j.workspace_id = ?
+         LEFT JOIN ai_agents ag ON ag.id = COALESCE(j.agent_id, p.agent_id)
+         WHERE ${whereParts.join(' AND ')}
          ORDER BY j.created_at DESC
          LIMIT 300`
       )
-      .all(wsId);
+      .all(...params) as Array<Record<string, unknown>>;
+    const normalizedJobs = jobs.map((r) => ({
+      ...r,
+      agent_id: (r.resolved_agent_id as string) ?? null,
+    }));
     const diagnostics = await getQueueDiagnostics(wsId).catch(() => null);
-    res.json({ jobs, diagnostics });
+    res.json({ jobs: normalizedJobs, diagnostics });
   });
 
   router.get('/queue/diagnostics', async (req: AuthedRequest, res) => {
@@ -3795,30 +3882,74 @@ export function createAppRouter(): express.Router {
   });
 
   router.get('/history', (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    const agentId = typeof req.query.agentId === 'string' ? req.query.agentId : 'all';
+    const accountGroupId = typeof req.query.accountGroupId === 'string' ? req.query.accountGroupId : 'all';
+    const accountId = typeof req.query.accountId === 'string' ? req.query.accountId : 'all';
+    const platform = typeof req.query.platform === 'string' ? req.query.platform : 'all';
+
+    const whereParts: string[] = [
+      'j.workspace_id = ?',
+      `j.status IN ('Published', 'Failed', 'Cancelled', 'Action Required')`,
+    ];
+    const params: Array<string | number | null> = [wsId];
+
+    if (agentId === 'manual') {
+      whereParts.push(`p.source_type = 'manual' AND COALESCE(j.agent_id, p.agent_id) IS NULL`);
+    } else if (agentId === 'legacy_muse') {
+      whereParts.push(`p.source_type IN ('muse_agent', 'remote_url', 'ai_agent') AND COALESCE(j.agent_id, p.agent_id) IS NULL`);
+    } else if (agentId && agentId !== 'all') {
+      whereParts.push(`COALESCE(j.agent_id, p.agent_id) = ?`);
+      params.push(agentId);
+    }
+
+    if (accountId && accountId !== 'all') {
+      whereParts.push(`j.social_account_id = ?`);
+      params.push(accountId);
+    }
+
+    if (platform && platform !== 'all') {
+      whereParts.push(`j.platform = ?`);
+      params.push(platform);
+    }
+
+    if (accountGroupId && accountGroupId !== 'all') {
+      whereParts.push(`EXISTS (SELECT 1 FROM account_group_members gm WHERE gm.group_id = ? AND gm.social_account_id = j.social_account_id)`);
+      params.push(accountGroupId);
+    }
+
     const rows = db
       .prepare(
-        `SELECT j.id, p.title, p.universal_caption, p.hashtags, p.source_type,
-                j.platform, sa.display_name AS account_name, j.status, j.published_url,
+        `SELECT j.id, j.social_account_id, p.title, p.universal_caption, p.hashtags, p.source_type,
+                COALESCE(j.agent_id, p.agent_id) AS agent_id, ag.name AS agent_name,
+                j.platform, sa.display_name AS account_name, sa.username AS account_username,
+                j.status, j.published_url,
                 j.platform_post_id, j.duration_ms, j.error_code, j.error_message,
                 j.completed_at, j.created_at
          FROM publish_jobs j
          JOIN posts p ON p.id = j.post_id
          JOIN social_accounts sa ON sa.id = j.social_account_id
-         WHERE j.workspace_id = ? AND j.status IN ('Published', 'Failed', 'Cancelled', 'Action Required')
+         LEFT JOIN ai_agents ag ON ag.id = COALESCE(j.agent_id, p.agent_id)
+         WHERE ${whereParts.join(' AND ')}
          ORDER BY COALESCE(j.completed_at, j.updated_at) DESC
          LIMIT 500`
       )
-      .all(req.session!.workspaceId);
+      .all(...params);
     res.json({ history: rows });
   });
 
   // =========================================================================
-  // SOCIAL ACCOUNTS & GROUPS
+  // SOCIAL ACCOUNTS & GROUPS (MULTI-ACCOUNT PER PLATFORM)
   // =========================================================================
   router.get('/accounts', async (req: AuthedRequest, res) => {
     const wsId = req.session!.workspaceId;
+    const includeArchivedGroups = req.query.includeArchivedGroups === '1' || req.query.includeArchivedGroups === 'true';
     try {
-      await syncAuthoritativeOAuthStateFromSupabase(wsId);
+      await Promise.all([
+        syncAuthoritativeOAuthStateFromSupabase(wsId),
+        refreshAccountGroupsFromSupabase(wsId),
+        refreshAgentsFromSupabase(wsId),
+      ]);
     } catch (err) {
       sendRouteError(res, err, 'Gagal memuat akun media sosial dari Supabase.');
       return;
@@ -3827,37 +3958,143 @@ export function createAppRouter(): express.Router {
     const rawAccounts = db
       .prepare(
         `SELECT id, platform, platform_account_id, username, display_name, profile_picture_url,
-                connection_status, is_default, token_expires_at, last_synced_at, last_error, metadata_json, created_at
-         FROM social_accounts WHERE workspace_id = ? ORDER BY created_at DESC`
+                connection_status, is_default, token_expires_at, last_synced_at, last_error, archived_at, metadata_json, created_at
+         FROM social_accounts WHERE workspace_id = ? AND archived_at IS NULL ORDER BY platform ASC, created_at DESC`
       )
       .all(wsId) as Array<Record<string, unknown>>;
 
-    const accounts = rawAccounts.map((a) => ({
-      id: a.id,
-      platform: a.platform,
-      platform_account_id: a.platform_account_id,
-      username: a.username,
-      display_name: a.display_name,
-      profile_picture_url: a.profile_picture_url,
-      connection_status: resolveEffectiveAccountStatus(String(a.connection_status || 'Error'), a.metadata_json),
-      is_default: a.is_default,
-      token_expires_at: a.token_expires_at,
-      last_synced_at: a.last_synced_at,
-      last_error: a.last_error,
-      created_at: a.created_at,
-    }));
-
     const groups = db
-      .prepare(`SELECT * FROM account_groups WHERE workspace_id = ? ORDER BY created_at DESC`)
-      .all(wsId) as Array<{ id: string; name: string; description: string | null; is_default: number }>;
+      .prepare(
+        `SELECT id, workspace_id, name, description, is_default, archived_at, created_at, updated_at
+         FROM account_groups
+         WHERE workspace_id = ? ${includeArchivedGroups ? '' : 'AND archived_at IS NULL'}
+         ORDER BY archived_at IS NOT NULL ASC, is_default DESC, name ASC`
+      )
+      .all(wsId) as Array<{
+      id: string;
+      workspace_id: string;
+      name: string;
+      description: string | null;
+      is_default: number;
+      archived_at: string | null;
+      created_at: string;
+      updated_at: string;
+    }>;
 
+    const allAgents = db
+      .prepare(
+        `SELECT id, name, slug, agent_type, is_enabled, allowed_group_ids_json, allowed_account_ids_json
+         FROM ai_agents WHERE workspace_id = ? AND archived_at IS NULL`
+      )
+      .all(wsId) as Array<{
+      id: string;
+      name: string;
+      slug: string;
+      agent_type: string;
+      is_enabled: number;
+      allowed_group_ids_json: string;
+      allowed_account_ids_json: string;
+    }>;
+
+    const parsedAgents = allAgents.map((ag) => {
+      let gIds: string[] = [];
+      let aIds: string[] = [];
+      try { gIds = JSON.parse(ag.allowed_group_ids_json || '[]') as string[]; } catch { gIds = []; }
+      try { aIds = JSON.parse(ag.allowed_account_ids_json || '[]') as string[]; } catch { aIds = []; }
+      return { ...ag, allowedGroupIds: gIds, allowedAccountIds: aIds };
+    });
+
+    const memberships = db
+      .prepare(
+        `SELECT m.group_id, m.social_account_id, g.name AS group_name
+         FROM account_group_members m
+         JOIN account_groups g ON g.id = m.group_id
+         WHERE g.workspace_id = ? AND g.archived_at IS NULL`
+      )
+      .all(wsId) as Array<{ group_id: string; social_account_id: string; group_name: string }>;
+
+    const groupsByAccount = new Map<string, Array<{ id: string; name: string }>>();
+    const membersByGroup = new Map<string, string[]>();
+    for (const m of memberships) {
+      const gList = groupsByAccount.get(m.social_account_id) || [];
+      gList.push({ id: m.group_id, name: m.group_name });
+      groupsByAccount.set(m.social_account_id, gList);
+
+      const mList = membersByGroup.get(m.group_id) || [];
+      mList.push(m.social_account_id);
+      membersByGroup.set(m.group_id, mList);
+    }
+
+    const jobCountsRows = db
+      .prepare(
+        `SELECT social_account_id,
+                SUM(CASE WHEN status IN ('Queued', 'Uploading', 'Creating Container', 'Processing', 'Ready to Publish', 'Publishing', 'Retry Scheduled') THEN 1 ELSE 0 END) AS active_cnt,
+                SUM(CASE WHEN status = 'Scheduled' THEN 1 ELSE 0 END) AS scheduled_cnt,
+                SUM(CASE WHEN status = 'Published' THEN 1 ELSE 0 END) AS published_cnt
+         FROM publish_jobs
+         WHERE workspace_id = ?
+         GROUP BY social_account_id`
+      )
+      .all(wsId) as Array<{
+      social_account_id: string;
+      active_cnt: number | null;
+      scheduled_cnt: number | null;
+      published_cnt: number | null;
+    }>;
+    const jobCountsMap = new Map(jobCountsRows.map((r) => [r.social_account_id, r]));
+
+    const accounts = rawAccounts.map((a) => {
+      const accId = String(a.id);
+      const accGroups = groupsByAccount.get(accId) || [];
+      const accGroupIdSet = new Set(accGroups.map((g) => g.id));
+      const directAgents = parsedAgents.filter((ag) => ag.allowedAccountIds.includes(accId));
+      const effectiveAgents = parsedAgents.filter(
+        (ag) => ag.allowedAccountIds.includes(accId) || ag.allowedGroupIds.some((gid) => accGroupIdSet.has(gid))
+      );
+      const jc = jobCountsMap.get(accId);
+      return {
+        id: accId,
+        platform: a.platform,
+        platform_account_id: a.platform_account_id,
+        username: a.username,
+        display_name: a.display_name,
+        profile_picture_url: a.profile_picture_url,
+        connection_status: resolveEffectiveAccountStatus(String(a.connection_status || 'Error'), a.metadata_json),
+        is_default: a.is_default,
+        token_expires_at: a.token_expires_at,
+        last_synced_at: a.last_synced_at,
+        last_error: a.last_error,
+        created_at: a.created_at,
+        groupIds: accGroups.map((g) => g.id),
+        groupNames: accGroups.map((g) => g.name),
+        directAgentIds: directAgents.map((ag) => ag.id),
+        agentIds: effectiveAgents.map((ag) => ag.id),
+        agentNames: effectiveAgents.map((ag) => ag.name),
+        activeJobsCount: Number(jc?.active_cnt ?? 0),
+        scheduledJobsCount: Number(jc?.scheduled_cnt ?? 0),
+        publishedCount: Number(jc?.published_cnt ?? 0),
+      };
+    });
+
+    const activeAccountMap = new Map(accounts.map((a) => [a.id, a]));
     const groupsWithMembers = groups.map((g) => {
-      const memberIds = (
+      const rawMemberIds = (
         db
           .prepare(`SELECT social_account_id FROM account_group_members WHERE group_id = ?`)
           .all(g.id) as Array<{ social_account_id: string }>
       ).map((m) => m.social_account_id);
-      return { ...g, memberIds };
+      const activeMemberIds = rawMemberIds.filter((id) => activeAccountMap.has(id));
+      const associatedAgents = parsedAgents
+        .filter((ag) => ag.allowedGroupIds.includes(g.id))
+        .map((ag) => ({ id: ag.id, name: ag.name, is_enabled: Boolean(ag.is_enabled) }));
+      return {
+        ...g,
+        memberIds: activeMemberIds,
+        connectedAccountCount: activeMemberIds.filter(
+          (id) => activeAccountMap.get(id)?.connection_status === 'Connected'
+        ).length,
+        associatedAgents,
+      };
     });
 
     res.json({
@@ -3866,6 +4103,83 @@ export function createAppRouter(): express.Router {
       oauthReady: Boolean(getTrustedProductionUrl(wsId)),
       productionUrl: getTrustedProductionUrl(wsId),
     });
+  });
+
+  router.put('/accounts/:id/assignments', async (req: AuthedRequest, res) => {
+    const schema = z.object({
+      groupIds: z.array(z.string().uuid()).optional(),
+      directAgentIds: z.array(z.string().uuid()).optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Daftar Account Group atau AI Agent tidak valid.' });
+      return;
+    }
+
+    const wsId = req.session!.workspaceId;
+    const accountId = req.params.id;
+    const acc = db
+      .prepare(`SELECT id FROM social_accounts WHERE id = ? AND workspace_id = ? AND archived_at IS NULL`)
+      .get(accountId, wsId) as { id: string } | undefined;
+    if (!acc) {
+      res.status(404).json({ error: 'Akun media sosial tidak ditemukan.' });
+      return;
+    }
+
+    const ts = nowIso();
+    if (parsed.data.groupIds !== undefined) {
+      const uniqueGroups = Array.from(new Set(parsed.data.groupIds));
+      if (uniqueGroups.length > 0) {
+        const valid = db
+          .prepare(
+            `SELECT id FROM account_groups WHERE workspace_id = ? AND archived_at IS NULL AND id IN (${uniqueGroups
+              .map(() => '?')
+              .join(',')})`
+          )
+          .all(wsId, ...uniqueGroups) as Array<{ id: string }>;
+        if (valid.length !== uniqueGroups.length) {
+          res.status(400).json({ error: 'Salah satu Account Group tidak valid.' });
+          return;
+        }
+      }
+      db.prepare(`DELETE FROM account_group_members WHERE social_account_id = ?`).run(accountId);
+      for (const gid of uniqueGroups) {
+        db.prepare(
+          `INSERT OR IGNORE INTO account_group_members (id, group_id, social_account_id, created_at)
+           VALUES (?, ?, ?, ?)`
+        ).run(newId(), gid, accountId, ts);
+      }
+    }
+
+    if (parsed.data.directAgentIds !== undefined) {
+      const desiredSet = new Set(parsed.data.directAgentIds);
+      const workspaceAgents = db
+        .prepare(`SELECT id, allowed_account_ids_json FROM ai_agents WHERE workspace_id = ? AND archived_at IS NULL`)
+        .all(wsId) as Array<{ id: string; allowed_account_ids_json: string }>;
+      for (const ag of workspaceAgents) {
+        let currentIds: string[] = [];
+        try { currentIds = JSON.parse(ag.allowed_account_ids_json || '[]') as string[]; } catch { currentIds = []; }
+        const hasNow = currentIds.includes(accountId);
+        const shouldHave = desiredSet.has(ag.id);
+        if (hasNow !== shouldHave) {
+          const nextIds = shouldHave
+            ? Array.from(new Set([...currentIds, accountId]))
+            : currentIds.filter((id) => id !== accountId);
+          await updateWorkspaceAgent({
+            workspaceId: wsId,
+            agentId: ag.id,
+            allowedAccountIds: nextIds,
+          });
+        }
+      }
+    }
+
+    try {
+      await syncAfterWriteStrict(wsId);
+      res.json({ ok: true });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal menyimpan penugasan grup dan agen untuk akun ini.');
+    }
   });
 
   router.post('/accounts/:id/test', async (req: AuthedRequest, res) => {
@@ -3912,46 +4226,68 @@ export function createAppRouter(): express.Router {
   router.delete('/accounts/:id', async (req: AuthedRequest, res) => {
     const wsId = req.session!.workspaceId;
     await syncAuthoritativeOAuthStateFromSupabase(wsId).catch(() => undefined);
-    const acc = db
-      .prepare(`SELECT id, platform, display_name FROM social_accounts WHERE id = ? AND workspace_id = ?`)
-      .get(req.params.id, wsId) as { id: string; platform: PlatformType; display_name: string } | undefined;
-
-    if (!acc) {
-      res.status(404).json({ error: 'Akun tidak ditemukan.' });
-      return;
-    }
 
     try {
-      await deleteRemoteRecordStrict('social_accounts', 'id', acc.id, { column: 'workspace_id', value: wsId });
-      db.prepare(`DELETE FROM social_accounts WHERE id = ? AND workspace_id = ?`).run(acc.id, wsId);
-
-      await recomputeIntegrationSummaryStatus(wsId, acc.platform);
+      const result = await softDisconnectSocialAccountAuthoritative(wsId, req.params.id);
+      if (result.notFound) {
+        res.status(404).json({ error: 'Akun tidak ditemukan.' });
+        return;
+      }
 
       await dispatchWebhookEvent(wsId, 'account.disconnected', {
-        account_id: acc.id,
-        platform: acc.platform,
-        display_name: acc.display_name,
+        account_id: req.params.id,
+        platform: result.platform,
+        display_name: result.displayName,
       });
 
-      res.json({ ok: true });
+      res.json({
+        ok: true,
+        historyPreserved: true,
+        activeJobsWarningCount: result.activeJobsWarningCount,
+        scheduledJobsWarningCount: result.scheduledJobsWarningCount,
+      });
     } catch (err) {
-      sendRouteError(res, err, 'Gagal menghapus akun sosial di Supabase.');
+      sendRouteError(res, err, 'Gagal memutus koneksi akun sosial di Supabase.');
     }
   });
 
   router.post('/account-groups', async (req: AuthedRequest, res) => {
     const schema = z.object({
-      name: z.string().min(1).max(80),
+      name: z.string().trim().min(1, 'Nama grup wajib diisi.').max(80),
       description: z.string().max(240).optional().default(''),
       accountIds: z.array(z.string().uuid()).default([]),
       isDefault: z.boolean().optional().default(false),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Nama grup tidak valid.' });
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Nama grup tidak valid.' });
       return;
     }
     const wsId = req.session!.workspaceId;
+    const cleanName = parsed.data.name.trim();
+    const dup = db
+      .prepare(`SELECT id FROM account_groups WHERE workspace_id = ? AND LOWER(name) = LOWER(?)`)
+      .get(wsId, cleanName);
+    if (dup) {
+      res.status(409).json({ error: `Account Group dengan nama "${cleanName}" sudah ada.` });
+      return;
+    }
+
+    const uniqueAccountIds = Array.from(new Set(parsed.data.accountIds));
+    if (uniqueAccountIds.length > 0) {
+      const validAccs = db
+        .prepare(
+          `SELECT id FROM social_accounts WHERE workspace_id = ? AND archived_at IS NULL AND id IN (${uniqueAccountIds
+            .map(() => '?')
+            .join(',')})`
+        )
+        .all(wsId, ...uniqueAccountIds) as Array<{ id: string }>;
+      if (validAccs.length !== uniqueAccountIds.length) {
+        res.status(400).json({ error: 'Salah satu akun yang dipilih tidak valid atau bukan milik workspace ini.' });
+        return;
+      }
+    }
+
     const groupId = newId();
     const ts = nowIso();
 
@@ -3960,11 +4296,11 @@ export function createAppRouter(): express.Router {
     }
 
     db.prepare(
-      `INSERT INTO account_groups (id, workspace_id, name, description, is_default, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`
-    ).run(groupId, wsId, parsed.data.name, parsed.data.description, parsed.data.isDefault ? 1 : 0, ts, ts);
+      `INSERT INTO account_groups (id, workspace_id, name, description, is_default, archived_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, NULL, ?, ?)`
+    ).run(groupId, wsId, cleanName, parsed.data.description.trim(), parsed.data.isDefault ? 1 : 0, ts, ts);
 
-    for (const accId of parsed.data.accountIds) {
+    for (const accId of uniqueAccountIds) {
       db.prepare(
         `INSERT OR IGNORE INTO account_group_members (id, group_id, social_account_id, created_at)
          VALUES (?, ?, ?, ?)`
@@ -3976,6 +4312,133 @@ export function createAppRouter(): express.Router {
       res.status(201).json({ id: groupId });
     } catch (err) {
       sendRouteError(res, err, 'Gagal menyimpan grup akun ke Supabase.');
+    }
+  });
+
+  const handleUpdateAccountGroup = async (req: AuthedRequest, res: Response) => {
+    const schema = z.object({
+      name: z.string().trim().min(1).max(80).optional(),
+      description: z.string().max(240).optional(),
+      accountIds: z.array(z.string().uuid()).optional(),
+      isDefault: z.boolean().optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Data pembaruan Account Group tidak valid.' });
+      return;
+    }
+
+    const wsId = req.session!.workspaceId;
+    const groupId = req.params.id;
+    const existing = db
+      .prepare(`SELECT * FROM account_groups WHERE id = ? AND workspace_id = ?`)
+      .get(groupId, wsId) as
+      | { id: string; name: string; description: string | null; is_default: number; archived_at: string | null }
+      | undefined;
+
+    if (!existing) {
+      res.status(404).json({ error: 'Account Group tidak ditemukan.' });
+      return;
+    }
+
+    const nextName = parsed.data.name !== undefined ? parsed.data.name.trim() : existing.name;
+    if (nextName.toLowerCase() !== existing.name.toLowerCase()) {
+      const dup = db
+        .prepare(`SELECT id FROM account_groups WHERE workspace_id = ? AND LOWER(name) = LOWER(?) AND id != ?`)
+        .get(wsId, nextName, groupId);
+      if (dup) {
+        res.status(409).json({ error: `Account Group dengan nama "${nextName}" sudah ada.` });
+        return;
+      }
+    }
+
+    if (parsed.data.accountIds !== undefined) {
+      const uniqueIds = Array.from(new Set(parsed.data.accountIds));
+      if (uniqueIds.length > 0) {
+        const validAccs = db
+          .prepare(
+            `SELECT id FROM social_accounts WHERE workspace_id = ? AND archived_at IS NULL AND id IN (${uniqueIds
+              .map(() => '?')
+              .join(',')})`
+          )
+          .all(wsId, ...uniqueIds) as Array<{ id: string }>;
+        if (validAccs.length !== uniqueIds.length) {
+          res.status(400).json({ error: 'Salah satu akun media sosial tidak valid.' });
+          return;
+        }
+      }
+      db.prepare(`DELETE FROM account_group_members WHERE group_id = ?`).run(groupId);
+      const tsNow = nowIso();
+      for (const accId of uniqueIds) {
+        db.prepare(
+          `INSERT OR IGNORE INTO account_group_members (id, group_id, social_account_id, created_at)
+           VALUES (?, ?, ?, ?)`
+        ).run(newId(), groupId, accId, tsNow);
+      }
+    }
+
+    const ts = nowIso();
+    if (parsed.data.isDefault) {
+      db.prepare(`UPDATE account_groups SET is_default = 0 WHERE workspace_id = ?`).run(wsId);
+    }
+
+    db.prepare(
+      `UPDATE account_groups
+       SET name = ?, description = ?, is_default = ?, updated_at = ?
+       WHERE id = ? AND workspace_id = ?`
+    ).run(
+      nextName,
+      parsed.data.description !== undefined ? parsed.data.description.trim() : existing.description || '',
+      parsed.data.isDefault !== undefined ? (parsed.data.isDefault ? 1 : 0) : existing.is_default,
+      ts,
+      groupId,
+      wsId
+    );
+
+    try {
+      await syncAfterWriteStrict(wsId);
+      res.json({ ok: true, id: groupId });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal memperbarui Account Group di Supabase.');
+    }
+  };
+
+  router.put('/account-groups/:id', handleUpdateAccountGroup);
+  router.patch('/account-groups/:id', handleUpdateAccountGroup);
+
+  router.post('/account-groups/:id/archive', async (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    const ts = nowIso();
+    const result = db
+      .prepare(`UPDATE account_groups SET archived_at = ?, is_default = 0, updated_at = ? WHERE id = ? AND workspace_id = ?`)
+      .run(ts, ts, req.params.id, wsId);
+    if (result.changes === 0) {
+      res.status(404).json({ error: 'Account Group tidak ditemukan.' });
+      return;
+    }
+    try {
+      await syncAfterWriteStrict(wsId);
+      res.json({ ok: true, archivedAt: ts });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal mengarsipkan Account Group.');
+    }
+  });
+
+  router.post('/account-groups/:id/restore', async (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    const ts = nowIso();
+    const result = db
+      .prepare(`UPDATE account_groups SET archived_at = NULL, updated_at = ? WHERE id = ? AND workspace_id = ?`)
+      .run(ts, req.params.id, wsId);
+    if (result.changes === 0) {
+      res.status(404).json({ error: 'Account Group tidak ditemukan.' });
+      return;
+    }
+    try {
+      await syncAfterWriteStrict(wsId);
+      res.json({ ok: true });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal memulihkan Account Group.');
     }
   });
 
@@ -4033,17 +4496,17 @@ export function createAppRouter(): express.Router {
     }>;
 
     const allAccs = db
-      .prepare(`SELECT platform, connection_status, metadata_json FROM social_accounts WHERE workspace_id = ?`)
+      .prepare(`SELECT platform, connection_status, metadata_json FROM social_accounts WHERE workspace_id = ? AND archived_at IS NULL`)
       .all(wsId) as Array<{ platform: PlatformType; connection_status: string; metadata_json: string }>;
 
     const integrations = PLATFORMS.map((p) => {
       const row = rows.find((r) => r.platform === p);
       const guide = PLATFORM_GUIDES[p];
-      const connectedCount = allAccs.filter(
-        (a) =>
-          a.platform === p &&
-          resolveEffectiveAccountStatus(a.connection_status, a.metadata_json) === 'Connected'
+      const platformAccs = allAccs.filter((a) => a.platform === p);
+      const connectedCount = platformAccs.filter(
+        (a) => resolveEffectiveAccountStatus(a.connection_status, a.metadata_json) === 'Connected'
       ).length;
+      const issueCount = platformAccs.length - connectedCount;
 
       return {
         platform: p,
@@ -4062,6 +4525,8 @@ export function createAppRouter(): express.Router {
         isEnabled: Boolean(row?.is_enabled),
         status: row ? resolveEffectiveIntegrationStatus(row.status, row.config_metadata_json) : 'Not Configured',
         connectedAccounts: connectedCount,
+        issueAccounts: issueCount,
+        totalAccounts: platformAccs.length,
         lastTestedAt: row?.last_tested_at || null,
         lastError: row?.last_error || null,
         updatedAt: row?.updated_at || null,
@@ -4488,6 +4953,7 @@ export function createAppRouter(): express.Router {
     if (!ensureSuperAdminForApiKeys(req, res)) return;
     const schema = z.object({
       name: z.string().trim().min(2, 'Nama API Key minimal 2 karakter.').max(80, 'Nama API Key maksimal 80 karakter.'),
+      agentId: z.string().uuid().nullable().optional(),
       permissions: z.array(z.enum(ALLOWED_API_KEY_SCOPES)).min(1, 'Pilih minimal satu scope izin.'),
       allowedGroupIds: z.array(z.string().uuid()).default([]),
       rateLimitPerMin: z.number().int().min(5).max(600).default(60),
@@ -4508,6 +4974,7 @@ export function createAppRouter(): express.Router {
       const result = await createWorkspaceApiKey({
         workspaceId: req.session!.workspaceId,
         userAccessToken: extractUserTokenFromRequest(req),
+        agentId: parsed.data.agentId ?? null,
         name: parsed.data.name,
         permissions: parsed.data.permissions,
         allowedGroupIds: parsed.data.allowedGroupIds,
@@ -4541,6 +5008,380 @@ export function createAppRouter(): express.Router {
         errorSource: 'backend',
       });
     }
+  });
+
+  router.post('/api-keys/:id/assign-agent', async (req: AuthedRequest, res) => {
+    if (!ensureSuperAdminForApiKeys(req, res)) return;
+    const idCheck = uuidParamSchema.safeParse(req.params.id);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'ID API Key tidak valid.' });
+      return;
+    }
+    const bodySchema = z.object({
+      agentId: z.string().uuid().nullable(),
+    });
+    const parsed = bodySchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'ID AI Agent tidak valid.' });
+      return;
+    }
+
+    try {
+      const result = await assignApiKeyToAgent({
+        workspaceId: req.session!.workspaceId,
+        keyId: idCheck.data,
+        agentId: parsed.data.agentId,
+        userAccessToken: extractUserTokenFromRequest(req),
+      });
+      if (!result.ok) {
+        res.status(result.httpStatus).json({
+          error: result.error,
+          errorCode: result.errorCode,
+          errorCategory: result.errorCategory,
+          errorSource: result.errorSource,
+        });
+        return;
+      }
+      res.json({ ok: true, apiKey: result.apiKey });
+    } catch (err) {
+      res.status(500).json({
+        error: sanitizeApiKeyError(err, 'Gagal menautkan API Key ke AI Agent.'),
+        errorCode: 'API_KEY_ASSIGN_AGENT_ERROR',
+        errorCategory: 'database',
+        errorSource: 'backend',
+      });
+    }
+  });
+
+  // =========================================================================
+  // AI AGENTS MANAGEMENT (MULTI-AGENT REGISTRY, SCOPED KEYS & MONITORING)
+  // =========================================================================
+  const resolveApiBaseUrlForGuide = (req: AuthedRequest): string => {
+    const trusted = getTrustedProductionUrl(req.session!.workspaceId);
+    const origin = trusted || getPreviewOrigin(req);
+    return `${origin.replace(/\/+$/, '')}/api/v1`;
+  };
+
+  const agentCreateSchema = z.object({
+    name: z.string().trim().min(2, 'Nama AI Agent minimal 2 karakter.').max(80),
+    slug: z.string().trim().max(64).optional(),
+    description: z.string().max(400).optional().default(''),
+    agentType: z.enum(ALLOWED_AGENT_TYPES as unknown as [string, ...string[]]).optional().default('muse_ai'),
+    avatarIcon: z.string().trim().max(32).optional().default('bot'),
+    isEnabled: z.boolean().optional().default(true),
+    allowedGroupIds: z.array(z.string().uuid()).optional().default([]),
+    allowedAccountIds: z.array(z.string().uuid()).optional().default([]),
+    permissions: z.array(z.enum(ALLOWED_API_KEY_SCOPES)).min(1).optional(),
+    approvalRequired: z.boolean().optional().default(true),
+  });
+
+  const agentUpdateSchema = z.object({
+    name: z.string().trim().min(2).max(80).optional(),
+    slug: z.string().trim().max(64).optional(),
+    description: z.string().max(400).optional(),
+    agentType: z.enum(ALLOWED_AGENT_TYPES as unknown as [string, ...string[]]).optional(),
+    avatarIcon: z.string().trim().max(32).optional(),
+    isEnabled: z.boolean().optional(),
+    allowedGroupIds: z.array(z.string().uuid()).optional(),
+    allowedAccountIds: z.array(z.string().uuid()).optional(),
+    permissions: z.array(z.enum(ALLOWED_API_KEY_SCOPES)).min(1).optional(),
+    approvalRequired: z.boolean().optional(),
+  });
+
+  router.get('/agents', async (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    const includeArchived = req.query.includeArchived === '1' || req.query.includeArchived === 'true';
+    try {
+      const agents = await listWorkspaceAgents({ workspaceId: wsId, includeArchived });
+      const unassignedKeys = db
+        .prepare(
+          `SELECT id, name, key_prefix, permissions_json, allowed_group_ids_json, last_used_at, revoked_at, expires_at, created_at
+           FROM api_keys
+           WHERE workspace_id = ? AND agent_id IS NULL AND revoked_at IS NULL
+           ORDER BY created_at DESC`
+        )
+        .all(wsId) as Array<Record<string, unknown>>;
+      res.json({
+        agents,
+        unassignedApiKeys: unassignedKeys.map((k) => ({
+          id: String(k.id),
+          name: String(k.name),
+          key_prefix: String(k.key_prefix),
+          last_used_at: (k.last_used_at as string) ?? null,
+          created_at: String(k.created_at),
+        })),
+        apiBaseUrl: resolveApiBaseUrlForGuide(req),
+      });
+    } catch (err) {
+      res.status(500).json({ error: sanitizeAgentError(err, 'Gagal memuat daftar AI Agents.') });
+    }
+  });
+
+  router.post('/agents', async (req: AuthedRequest, res) => {
+    const parsed = agentCreateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Data AI Agent tidak valid.' });
+      return;
+    }
+    try {
+      const result = await createWorkspaceAgent({
+        workspaceId: req.session!.workspaceId,
+        name: parsed.data.name,
+        slug: parsed.data.slug,
+        description: parsed.data.description,
+        agentType: parsed.data.agentType as 'muse_ai' | 'custom_agent' | 'external_automation',
+        avatarIcon: parsed.data.avatarIcon,
+        isEnabled: parsed.data.isEnabled,
+        allowedGroupIds: parsed.data.allowedGroupIds,
+        allowedAccountIds: parsed.data.allowedAccountIds,
+        permissions: parsed.data.permissions,
+        approvalRequired: parsed.data.approvalRequired,
+      });
+      if (!result.ok) {
+        res.status(result.httpStatus).json({ error: result.error, errorCode: result.errorCode });
+        return;
+      }
+      res.status(201).json({ agent: result.agent });
+    } catch (err) {
+      res.status(500).json({ error: sanitizeAgentError(err, 'Gagal membuat AI Agent baru.') });
+    }
+  });
+
+  router.get('/agents/:id', async (req: AuthedRequest, res) => {
+    const idCheck = uuidParamSchema.safeParse(req.params.id);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'ID AI Agent tidak valid.' });
+      return;
+    }
+    try {
+      const result = await getWorkspaceAgentDetail({
+        workspaceId: req.session!.workspaceId,
+        agentId: idCheck.data,
+        apiBaseUrl: resolveApiBaseUrlForGuide(req),
+      });
+      if (!result.ok) {
+        res.status(result.httpStatus).json({ error: result.error, errorCode: result.errorCode });
+        return;
+      }
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ error: sanitizeAgentError(err, 'Gagal memuat detail AI Agent.') });
+    }
+  });
+
+  const handleUpdateAgent = async (req: AuthedRequest, res: Response) => {
+    const idCheck = uuidParamSchema.safeParse(req.params.id);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'ID AI Agent tidak valid.' });
+      return;
+    }
+    const parsed = agentUpdateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Data pembaruan AI Agent tidak valid.' });
+      return;
+    }
+    try {
+      const result = await updateWorkspaceAgent({
+        workspaceId: req.session!.workspaceId,
+        agentId: idCheck.data,
+        name: parsed.data.name,
+        slug: parsed.data.slug,
+        description: parsed.data.description,
+        agentType: parsed.data.agentType as 'muse_ai' | 'custom_agent' | 'external_automation' | undefined,
+        avatarIcon: parsed.data.avatarIcon,
+        isEnabled: parsed.data.isEnabled,
+        allowedGroupIds: parsed.data.allowedGroupIds,
+        allowedAccountIds: parsed.data.allowedAccountIds,
+        permissions: parsed.data.permissions,
+        approvalRequired: parsed.data.approvalRequired,
+      });
+      if (!result.ok) {
+        res.status(result.httpStatus).json({ error: result.error, errorCode: result.errorCode });
+        return;
+      }
+      res.json({ agent: result.agent });
+    } catch (err) {
+      res.status(500).json({ error: sanitizeAgentError(err, 'Gagal memperbarui AI Agent.') });
+    }
+  };
+
+  router.put('/agents/:id', handleUpdateAgent);
+  router.patch('/agents/:id', handleUpdateAgent);
+
+  router.post('/agents/:id/toggle', async (req: AuthedRequest, res) => {
+    const idCheck = uuidParamSchema.safeParse(req.params.id);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'ID AI Agent tidak valid.' });
+      return;
+    }
+    const bodySchema = z.object({ isEnabled: z.boolean() });
+    const parsed = bodySchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Field isEnabled wajib berupa boolean.' });
+      return;
+    }
+    try {
+      const result = await updateWorkspaceAgent({
+        workspaceId: req.session!.workspaceId,
+        agentId: idCheck.data,
+        isEnabled: parsed.data.isEnabled,
+      });
+      if (!result.ok) {
+        res.status(result.httpStatus).json({ error: result.error, errorCode: result.errorCode });
+        return;
+      }
+      res.json({ agent: result.agent });
+    } catch (err) {
+      res.status(500).json({ error: sanitizeAgentError(err, 'Gagal mengubah status aktif AI Agent.') });
+    }
+  });
+
+  router.post('/agents/:id/archive', async (req: AuthedRequest, res) => {
+    const idCheck = uuidParamSchema.safeParse(req.params.id);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'ID AI Agent tidak valid.' });
+      return;
+    }
+    try {
+      const result = await archiveWorkspaceAgent({
+        workspaceId: req.session!.workspaceId,
+        agentId: idCheck.data,
+        archived: true,
+      });
+      if (!result.ok) {
+        res.status(result.httpStatus).json({ error: result.error, errorCode: result.errorCode });
+        return;
+      }
+      res.json({ agent: result.agent });
+    } catch (err) {
+      res.status(500).json({ error: sanitizeAgentError(err, 'Gagal mengarsipkan AI Agent.') });
+    }
+  });
+
+  router.post('/agents/:id/restore', async (req: AuthedRequest, res) => {
+    const idCheck = uuidParamSchema.safeParse(req.params.id);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'ID AI Agent tidak valid.' });
+      return;
+    }
+    try {
+      const result = await archiveWorkspaceAgent({
+        workspaceId: req.session!.workspaceId,
+        agentId: idCheck.data,
+        archived: false,
+      });
+      if (!result.ok) {
+        res.status(result.httpStatus).json({ error: result.error, errorCode: result.errorCode });
+        return;
+      }
+      res.json({ agent: result.agent });
+    } catch (err) {
+      res.status(500).json({ error: sanitizeAgentError(err, 'Gagal memulihkan AI Agent.') });
+    }
+  });
+
+  router.post('/agents/:id/api-keys', async (req: AuthedRequest, res) => {
+    if (!ensureSuperAdminForApiKeys(req, res)) return;
+    const idCheck = uuidParamSchema.safeParse(req.params.id);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'ID AI Agent tidak valid.' });
+      return;
+    }
+    const schema = z.object({
+      name: z.string().trim().min(2).max(80).optional(),
+      permissions: z.array(z.enum(ALLOWED_API_KEY_SCOPES)).min(1).optional(),
+      rateLimitPerMin: z.number().int().min(5).max(600).default(60),
+      expiresInDays: z.number().int().min(1).max(3650).nullable().optional(),
+    });
+    const parsed = schema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Konfigurasi API Key agen tidak valid.' });
+      return;
+    }
+    const wsId = req.session!.workspaceId;
+    const detail = await getWorkspaceAgentDetail({
+      workspaceId: wsId,
+      agentId: idCheck.data,
+      apiBaseUrl: resolveApiBaseUrlForGuide(req),
+    });
+    if (!detail.ok) {
+      res.status(detail.httpStatus).json({ error: detail.error });
+      return;
+    }
+
+    const keyName = parsed.data.name || `${detail.agent.name} API Key`;
+    const perms = parsed.data.permissions || (detail.agent.permissions.length ? detail.agent.permissions : [...ALLOWED_API_KEY_SCOPES]);
+    const result = await createWorkspaceApiKey({
+      workspaceId: wsId,
+      userAccessToken: extractUserTokenFromRequest(req),
+      agentId: detail.agent.id,
+      name: keyName,
+      permissions: perms,
+      allowedGroupIds: detail.agent.allowed_group_ids,
+      rateLimitPerMin: parsed.data.rateLimitPerMin,
+      expiresInDays: parsed.data.expiresInDays ?? null,
+    });
+    if (!result.ok) {
+      res.status(result.httpStatus).json({ error: result.error, errorCode: result.errorCode });
+      return;
+    }
+    res.status(201).json({
+      id: result.apiKey.id,
+      apiKey: result.apiKey,
+      plainTextKeyOnce: result.plainTextKeyOnce,
+      persistedToSupabase: result.persistedToSupabase,
+    });
+  });
+
+  router.post('/agents/:id/assign-api-key', async (req: AuthedRequest, res) => {
+    if (!ensureSuperAdminForApiKeys(req, res)) return;
+    const idCheck = uuidParamSchema.safeParse(req.params.id);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'ID AI Agent tidak valid.' });
+      return;
+    }
+    const bodySchema = z.object({ apiKeyId: z.string().uuid() });
+    const parsed = bodySchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'apiKeyId tidak valid.' });
+      return;
+    }
+    const result = await assignApiKeyToAgent({
+      workspaceId: req.session!.workspaceId,
+      keyId: parsed.data.apiKeyId,
+      agentId: idCheck.data,
+      userAccessToken: extractUserTokenFromRequest(req),
+    });
+    if (!result.ok) {
+      res.status(result.httpStatus).json({ error: result.error, errorCode: result.errorCode });
+      return;
+    }
+    res.json({ ok: true, apiKey: result.apiKey });
+  });
+
+  router.get('/agents/:id/setup-guide', async (req: AuthedRequest, res) => {
+    const idCheck = uuidParamSchema.safeParse(req.params.id);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'ID AI Agent tidak valid.' });
+      return;
+    }
+    const detail = await getWorkspaceAgentDetail({
+      workspaceId: req.session!.workspaceId,
+      agentId: idCheck.data,
+      apiBaseUrl: resolveApiBaseUrlForGuide(req),
+    });
+    if (!detail.ok) {
+      res.status(detail.httpStatus).json({ error: detail.error });
+      return;
+    }
+    res.json({
+      agentId: detail.agent.id,
+      agentName: detail.agent.name,
+      setupGuide: generateAgentSetupGuide({
+        agent: detail.agent,
+        apiBaseUrl: resolveApiBaseUrlForGuide(req),
+      }),
+    });
   });
 
   router.post('/api-keys/:id/revoke', async (req: AuthedRequest, res) => {

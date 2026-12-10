@@ -342,6 +342,7 @@ export async function syncWorkspaceToSupabase(workspaceId?: string): Promise<Sup
           token_expires_at: r.token_expires_at ?? null,
           last_synced_at: r.last_synced_at ?? null,
           last_error: r.last_error ?? null,
+          archived_at: (r.archived_at as string) ?? null,
           metadata: { ...metaObj, auth_status: r.connection_status },
           created_at: r.created_at,
           updated_at: r.updated_at,
@@ -354,8 +355,13 @@ export async function syncWorkspaceToSupabase(workspaceId?: string): Promise<Sup
         const { error: accErr } = await admin
           .from('social_accounts')
           .upsert(safeAccPayloads, { onConflict: 'workspace_id,platform,platform_account_id' });
-        if (accErr && isCheckViolation(accErr)) {
-          const fallbackPayloads = safeAccPayloads.map((p) => ({
+        if (
+          accErr &&
+          (isCheckViolation(accErr) ||
+            (accErr as { code?: string }).code === 'PGRST204' ||
+            /archived_at|column.*social_accounts/i.test(accErr.message || ''))
+        ) {
+          const fallbackPayloads = safeAccPayloads.map(({ archived_at: _arch, ...p }) => ({
             ...p,
             connection_status: legacyAccountStatus(String(p.connection_status || 'Connected')),
           }));
@@ -422,19 +428,41 @@ export async function syncWorkspaceToSupabase(workspaceId?: string): Promise<Sup
     const groups = db
       .prepare(`SELECT * FROM account_groups ${wsFilter}`)
       .all(...wsArgs) as Array<Record<string, unknown>>;
-    await upsertBatch(
-      'account_groups',
-      groups.map((g) => ({
+    if (!groups.length) {
+      syncedCounts.account_groups = 0;
+    } else {
+      const mappedGroups = groups.map((g) => ({
         id: g.id,
         workspace_id: g.workspace_id,
         name: g.name,
         description: g.description ?? null,
         is_default: Boolean(g.is_default),
+        archived_at: g.archived_at ?? null,
         created_at: g.created_at,
         updated_at: g.updated_at,
-      })),
-      'id'
-    );
+      }));
+      const { error: grpErr } = await admin.from('account_groups').upsert(mappedGroups, { onConflict: 'id' });
+      if (grpErr && ((grpErr as { code?: string }).code === 'PGRST204' || /archived_at|column.*account_groups/i.test(grpErr.message || ''))) {
+        await upsertBatch(
+          'account_groups',
+          groups.map((g) => ({
+            id: g.id,
+            workspace_id: g.workspace_id,
+            name: g.name,
+            description: g.description ?? null,
+            is_default: Boolean(g.is_default),
+            created_at: g.created_at,
+            updated_at: g.updated_at,
+          })),
+          'id'
+        );
+      } else if (grpErr) {
+        errors.push(`account_groups: ${sanitizeSupabaseErrorMessage(grpErr.message)}`);
+        syncedCounts.account_groups = 0;
+      } else {
+        syncedCounts.account_groups = mappedGroups.length;
+      }
+    }
 
     const groupMembers = workspaceId
       ? (db
@@ -446,6 +474,40 @@ export async function syncWorkspaceToSupabase(workspaceId?: string): Promise<Sup
           .all(workspaceId) as Array<Record<string, unknown>>)
       : (db.prepare(`SELECT * FROM account_group_members`).all() as Array<Record<string, unknown>>);
     await upsertBatch('account_group_members', groupMembers, 'id');
+
+    // 6B. AI Agents (optional until Migration 007 is applied)
+    const agentsRows = db
+      .prepare(`SELECT * FROM ai_agents ${wsFilter}`)
+      .all(...wsArgs) as Array<Record<string, unknown>>;
+    if (agentsRows.length > 0) {
+      const mappedAgents = agentsRows.map((ag) => ({
+        id: ag.id,
+        workspace_id: ag.workspace_id,
+        name: ag.name,
+        slug: ag.slug,
+        description: (ag.description as string) || '',
+        agent_type: (ag.agent_type as string) || 'muse_ai',
+        avatar_icon: (ag.avatar_icon as string) || 'bot',
+        is_enabled: Boolean(ag.is_enabled),
+        allowed_group_ids: safeJsonParse<string[]>(ag.allowed_group_ids_json as string, []),
+        allowed_account_ids: safeJsonParse<string[]>(ag.allowed_account_ids_json as string, []),
+        permissions: safeJsonParse<string[]>(ag.permissions_json as string, []),
+        approval_required: ag.approval_required !== 0,
+        last_activity_at: ag.last_activity_at ?? null,
+        last_heartbeat_at: ag.last_heartbeat_at ?? null,
+        telegram_routing_metadata: safeJsonParse<Record<string, unknown>>(ag.telegram_routing_metadata_json as string, {}),
+        metadata: safeJsonParse<Record<string, unknown>>(ag.metadata_json as string, {}),
+        archived_at: ag.archived_at ?? null,
+        created_at: ag.created_at,
+        updated_at: ag.updated_at,
+      }));
+      const { error: agErr } = await admin.from('ai_agents').upsert(mappedAgents, { onConflict: 'id' });
+      if (!agErr) {
+        syncedCounts.ai_agents = mappedAgents.length;
+      } else if (!((agErr as { code?: string }).code === '42P01' || (agErr as { code?: string }).code === 'PGRST205')) {
+        errors.push(`ai_agents: ${sanitizeSupabaseErrorMessage(agErr.message)}`);
+      }
+    }
 
     // 7. App settings (needs account_groups synced first because of default_account_group_id FK)
     const appSettings = db
@@ -637,6 +699,8 @@ export async function syncWorkspaceToSupabase(workspaceId?: string): Promise<Sup
         tags: (p.tags as string) || '',
         instructions: safeJsonParse<Record<string, unknown>>(p.instructions_json as string, {}),
         source_type: p.source_type,
+        agent_id: (p.agent_id as string) ?? null,
+        api_key_id: (p.api_key_id as string) ?? null,
         schedule_mode: p.schedule_mode,
         scheduled_at: p.scheduled_at ?? null,
         idempotency_key: p.idempotency_key ?? null,
@@ -652,7 +716,7 @@ export async function syncWorkspaceToSupabase(workspaceId?: string): Promise<Sup
           title: p.title,
           universal_caption: p.universal_caption,
           hashtags: p.hashtags,
-          source_type: p.source_type,
+          source_type: p.source_type === 'ai_agent' ? 'muse_agent' : p.source_type,
           schedule_mode: p.schedule_mode,
           scheduled_at: p.scheduled_at ?? null,
           idempotency_key: p.idempotency_key ?? null,
@@ -769,11 +833,13 @@ export async function syncWorkspaceToSupabase(workspaceId?: string): Promise<Sup
     const apiKeys = db
       .prepare(`SELECT * FROM api_keys ${wsFilter}`)
       .all(...wsArgs) as Array<Record<string, unknown>>;
-    await upsertBatch(
-      'api_keys',
-      apiKeys.map((k) => ({
+    if (!apiKeys.length) {
+      syncedCounts.api_keys = 0;
+    } else {
+      const fullKeys = apiKeys.map((k) => ({
         id: k.id,
         workspace_id: k.workspace_id,
+        agent_id: (k.agent_id as string) ?? null,
         name: k.name,
         key_prefix: k.key_prefix,
         key_hash: k.key_hash,
@@ -784,9 +850,21 @@ export async function syncWorkspaceToSupabase(workspaceId?: string): Promise<Sup
         last_used_at: k.last_used_at ?? null,
         revoked_at: k.revoked_at ?? null,
         created_at: k.created_at,
-      })),
-      'id'
-    );
+      }));
+      const { error: akErr } = await admin.from('api_keys').upsert(fullKeys, { onConflict: 'id' });
+      if (akErr && ((akErr as { code?: string }).code === 'PGRST204' || /agent_id|column.*api_keys/i.test(akErr.message || ''))) {
+        await upsertBatch(
+          'api_keys',
+          fullKeys.map(({ agent_id: _a, ...rest }) => rest),
+          'id'
+        );
+      } else if (akErr) {
+        errors.push(`api_keys: ${sanitizeSupabaseErrorMessage(akErr.message)}`);
+        syncedCounts.api_keys = 0;
+      } else {
+        syncedCounts.api_keys = fullKeys.length;
+      }
+    }
 
     const activityLogs = db
       .prepare(`SELECT * FROM api_activity_logs ${wsFilter} ORDER BY created_at DESC LIMIT 500`)
@@ -800,7 +878,7 @@ export async function syncWorkspaceToSupabase(workspaceId?: string): Promise<Sup
       if (
         logErr &&
         ((logErr as { code?: string }).code === 'PGRST204' ||
-          /api_key_name|api_key_prefix|column.*api_activity_logs/i.test(logErr.message || ''))
+          /api_key_name|api_key_prefix|agent_id|agent_name|column.*api_activity_logs/i.test(logErr.message || ''))
       ) {
         const legacyLogs = activityLogs.map((l) => ({
           id: l.id,
@@ -1239,6 +1317,7 @@ export async function hydrateFromSupabase(): Promise<{
       telegramConfigs,
       telegramLogs,
       queueWorkerRuns,
+      aiAgents,
     ] = await Promise.all([
       pull('profiles'),
       pull('integration_configs'),
@@ -1261,6 +1340,7 @@ export async function hydrateFromSupabase(): Promise<{
       pullOptional('telegram_configs'),
       pullOptional('telegram_notification_logs'),
       pullOptional('queue_worker_runs'),
+      pullOptional('ai_agents'),
     ]);
 
     db.exec('PRAGMA foreign_keys = OFF;');
@@ -1341,8 +1421,8 @@ export async function hydrateFromSupabase(): Promise<{
           `INSERT OR REPLACE INTO social_accounts (
             id, workspace_id, platform, platform_account_id, username, display_name,
             profile_picture_url, connection_status, is_default, token_expires_at,
-            last_synced_at, last_error, metadata_json, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            last_synced_at, last_error, archived_at, metadata_json, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         ).run(
           a.id as string,
           a.workspace_id as string,
@@ -1356,6 +1436,7 @@ export async function hydrateFromSupabase(): Promise<{
           (a.token_expires_at as string) ?? null,
           (a.last_synced_at as string) ?? null,
           (a.last_error as string) ?? null,
+          (a.archived_at as string) ?? null,
           JSON.stringify(a.metadata || {}),
           a.created_at as string,
           a.updated_at as string
@@ -1390,14 +1471,15 @@ export async function hydrateFromSupabase(): Promise<{
 
       for (const g of accountGroups) {
         db.prepare(
-          `INSERT OR REPLACE INTO account_groups (id, workspace_id, name, description, is_default, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?)`
+          `INSERT OR REPLACE INTO account_groups (id, workspace_id, name, description, is_default, archived_at, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
         ).run(
           g.id as string,
           g.workspace_id as string,
           g.name as string,
           (g.description as string) ?? null,
           g.is_default ? 1 : 0,
+          (g.archived_at as string) ?? null,
           g.created_at as string,
           g.updated_at as string
         );
@@ -1408,6 +1490,10 @@ export async function hydrateFromSupabase(): Promise<{
           `INSERT OR REPLACE INTO account_group_members (id, group_id, social_account_id, created_at)
            VALUES (?, ?, ?, ?)`
         ).run(m.id as string, m.group_id as string, m.social_account_id as string, m.created_at as string);
+      }
+
+      for (const ag of aiAgents) {
+        hydrateAiAgentRowLocally(ag, fallbackTs);
       }
 
       for (const s of appSettings) {
@@ -1445,106 +1531,15 @@ export async function hydrateFromSupabase(): Promise<{
       }
 
       for (const p of posts) {
-        db.prepare(
-          `INSERT OR REPLACE INTO posts (
-            id, workspace_id, media_asset_id, title, universal_caption, hashtags, tags, instructions_json,
-            source_type, schedule_mode, scheduled_at, idempotency_key, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        ).run(
-          p.id as string,
-          p.workspace_id as string,
-          p.media_asset_id as string,
-          p.title as string,
-          (p.universal_caption as string) || '',
-          (p.hashtags as string) || '',
-          (p.tags as string) || '',
-          JSON.stringify(p.instructions || {}),
-          p.source_type as string,
-          p.schedule_mode as string,
-          (p.scheduled_at as string) ?? null,
-          (p.idempotency_key as string) ?? null,
-          p.created_at as string,
-          p.updated_at as string
-        );
+        hydratePostRowLocally(p, fallbackTs);
       }
 
       for (const pt of postTargets) {
-        db.prepare(
-          `INSERT OR REPLACE INTO post_targets (
-            id, post_id, social_account_id, platform, custom_caption, custom_title,
-            privacy_status, platform_options_json, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        ).run(
-          pt.id as string,
-          pt.post_id as string,
-          pt.social_account_id as string,
-          pt.platform as string,
-          (pt.custom_caption as string) ?? null,
-          (pt.custom_title as string) ?? null,
-          (pt.privacy_status as string) || 'public',
-          JSON.stringify(pt.platform_options || {}),
-          pt.created_at as string
-        );
+        hydratePostTargetRowLocally(pt, fallbackTs);
       }
 
       for (const pj of publishJobs) {
-        const providerMetaJson =
-          typeof pj.provider_metadata === 'string'
-            ? pj.provider_metadata
-            : JSON.stringify(pj.provider_metadata || {});
-        const tgEventsJson =
-          typeof pj.telegram_notified_events === 'string'
-            ? pj.telegram_notified_events
-            : JSON.stringify(pj.telegram_notified_events || []);
-        db.prepare(
-          `INSERT OR REPLACE INTO publish_jobs (
-            id, workspace_id, post_id, post_target_id, media_asset_id, social_account_id,
-            platform, status, processing_stage, progress_pct, idempotency_key, retry_count, max_retries,
-            scheduled_for, next_retry_at, external_container_id, external_container_status,
-            processing_started_at, last_checked_at, next_check_at, processing_attempts,
-            publish_submitted_at, locked_at, locked_by, worker_lock_expires_at,
-            started_at, completed_at, duration_ms, platform_post_id, published_url,
-            error_code, error_message, provider_metadata_json, telegram_notified_events_json,
-            created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        ).run(
-          pj.id as string,
-          pj.workspace_id as string,
-          pj.post_id as string,
-          pj.post_target_id as string,
-          pj.media_asset_id as string,
-          pj.social_account_id as string,
-          pj.platform as string,
-          pj.status as string,
-          (pj.processing_stage as string) || (pj.status as string) || 'Queued',
-          Number(pj.progress_pct ?? 0),
-          pj.idempotency_key as string,
-          Number(pj.retry_count ?? 0),
-          Number(pj.max_retries ?? 3),
-          normalizeUtcIso(pj.scheduled_for) || fallbackTs,
-          normalizeUtcIso(pj.next_retry_at),
-          (pj.external_container_id as string) ?? null,
-          (pj.external_container_status as string) ?? null,
-          normalizeUtcIso(pj.processing_started_at),
-          normalizeUtcIso(pj.last_checked_at),
-          normalizeUtcIso(pj.next_check_at),
-          Number(pj.processing_attempts ?? 0),
-          normalizeUtcIso(pj.publish_submitted_at),
-          normalizeUtcIso(pj.locked_at),
-          (pj.locked_by as string) ?? null,
-          normalizeUtcIso(pj.worker_lock_expires_at),
-          normalizeUtcIso(pj.started_at),
-          normalizeUtcIso(pj.completed_at),
-          pj.duration_ms !== null && pj.duration_ms !== undefined ? Number(pj.duration_ms) : null,
-          (pj.platform_post_id as string) ?? null,
-          (pj.published_url as string) ?? null,
-          (pj.error_code as string) ?? null,
-          (pj.error_message as string) ?? null,
-          providerMetaJson,
-          tgEventsJson,
-          normalizeUtcIso(pj.created_at) || fallbackTs,
-          normalizeUtcIso(pj.updated_at) || fallbackTs
-        );
+        hydratePublishJobRowLocally(pj, fallbackTs);
       }
 
       for (const wr of queueWorkerRuns) {
@@ -1611,12 +1606,13 @@ export async function hydrateFromSupabase(): Promise<{
       for (const ak of apiKeys) {
         db.prepare(
           `INSERT OR REPLACE INTO api_keys (
-            id, workspace_id, name, key_prefix, key_hash, permissions_json,
+            id, workspace_id, agent_id, name, key_prefix, key_hash, permissions_json,
             allowed_group_ids_json, rate_limit_per_min, expires_at, last_used_at, revoked_at, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         ).run(
           ak.id as string,
           ak.workspace_id as string,
+          (ak.agent_id as string) ?? null,
           ak.name as string,
           ak.key_prefix as string,
           ak.key_hash as string,
@@ -1633,14 +1629,16 @@ export async function hydrateFromSupabase(): Promise<{
       for (const al of apiActivityLogs) {
         db.prepare(
           `INSERT OR REPLACE INTO api_activity_logs (
-            id, workspace_id, api_key_id, api_key_name, api_key_prefix, method, path, status_code, ip_address, duration_ms, error_message, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            id, workspace_id, api_key_id, api_key_name, api_key_prefix, agent_id, agent_name, method, path, status_code, ip_address, duration_ms, error_message, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         ).run(
           al.id as string,
           al.workspace_id as string,
           (al.api_key_id as string) ?? null,
           (al.api_key_name as string) ?? null,
           (al.api_key_prefix as string) ?? null,
+          (al.agent_id as string) ?? null,
+          (al.agent_name as string) ?? null,
           al.method as string,
           al.path as string,
           Number(al.status_code),
@@ -2098,12 +2096,13 @@ export async function verifyApiKeyFromSupabase(keyHash: string): Promise<{
     try {
       db.prepare(
         `INSERT OR REPLACE INTO api_keys (
-          id, workspace_id, name, key_prefix, key_hash, permissions_json,
+          id, workspace_id, agent_id, name, key_prefix, key_hash, permissions_json,
           allowed_group_ids_json, rate_limit_per_min, expires_at, last_used_at, revoked_at, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ).run(
         ak.id as string,
         ak.workspace_id as string,
+        (ak.agent_id as string) ?? null,
         ak.name as string,
         ak.key_prefix as string,
         ak.key_hash as string,
@@ -2140,6 +2139,8 @@ export async function recordApiActivityLogInSupabase(entry: {
   api_key_id: string | null;
   api_key_name: string | null;
   api_key_prefix: string | null;
+  agent_id?: string | null;
+  agent_name?: string | null;
   method: string;
   path: string;
   status_code: number;
@@ -2155,7 +2156,7 @@ export async function recordApiActivityLogInSupabase(entry: {
     if (
       error &&
       ((error as { code?: string }).code === 'PGRST204' ||
-        /api_key_name|api_key_prefix/i.test(error.message || ''))
+        /api_key_name|api_key_prefix|agent_id|agent_name/i.test(error.message || ''))
     ) {
       await admin.from('api_activity_logs').insert({
         id: entry.id,
@@ -2219,6 +2220,7 @@ export function mapLocalPublishJobToRemote(
 
   return {
     ...base,
+    agent_id: (j.agent_id as string) ?? null,
     processing_stage: (j.processing_stage as string) || (j.status as string) || 'Queued',
     external_container_id: j.external_container_id ?? null,
     external_container_status: j.external_container_status ?? null,
@@ -2240,6 +2242,7 @@ export function mapLocalPublishJobToRemote(
 }
 
 const MIGRATION_005_JOB_COLS = new Set([
+  'agent_id',
   'processing_stage',
   'external_container_id',
   'external_container_status',
@@ -2405,6 +2408,8 @@ export async function persistNewPostAndJobsAuthoritative(params: {
     tags: (postRow.tags as string) || '',
     instructions: safeJsonParse<Record<string, unknown>>(postRow.instructions_json as string, {}),
     source_type: postRow.source_type,
+    agent_id: (postRow.agent_id as string) ?? null,
+    api_key_id: (postRow.api_key_id as string) ?? null,
     schedule_mode: postRow.schedule_mode,
     scheduled_at: normalizeUtcIso(postRow.scheduled_at),
     idempotency_key: postRow.idempotency_key ?? null,
@@ -2414,7 +2419,9 @@ export async function persistNewPostAndJobsAuthoritative(params: {
   const { error: postErr } = await admin.from('posts').upsert([mappedPost], { onConflict: 'id' });
   if (
     postErr &&
-    ((postErr as { code?: string }).code === 'PGRST204' || /column.*posts/i.test(postErr.message || ''))
+    ((postErr as { code?: string }).code === 'PGRST204' ||
+      (postErr as { code?: string }).code === '23514' ||
+      /column.*posts|posts_source_type_check/i.test(postErr.message || ''))
   ) {
     await upsertRemoteRecordStrict(
       'posts',
@@ -2426,7 +2433,7 @@ export async function persistNewPostAndJobsAuthoritative(params: {
           title: postRow.title,
           universal_caption: postRow.universal_caption,
           hashtags: postRow.hashtags,
-          source_type: postRow.source_type,
+          source_type: postRow.source_type === 'ai_agent' ? 'muse_agent' : postRow.source_type,
           schedule_mode: postRow.schedule_mode,
           scheduled_at: normalizeUtcIso(postRow.scheduled_at),
           idempotency_key: postRow.idempotency_key ?? null,
@@ -2661,6 +2668,68 @@ export async function fetchQueueWorkerRunsAuthoritative(limit = 10): Promise<Que
   }));
 }
 
+export function hydrateAiAgentRowLocally(ag: Record<string, unknown>, fallbackTs = new Date().toISOString()): void {
+  const allowedGroupsJson =
+    typeof ag.allowed_group_ids === 'string'
+      ? ag.allowed_group_ids
+      : typeof ag.allowed_group_ids_json === 'string'
+        ? ag.allowed_group_ids_json
+        : JSON.stringify(ag.allowed_group_ids || []);
+  const allowedAccountsJson =
+    typeof ag.allowed_account_ids === 'string'
+      ? ag.allowed_account_ids
+      : typeof ag.allowed_account_ids_json === 'string'
+        ? ag.allowed_account_ids_json
+        : JSON.stringify(ag.allowed_account_ids || []);
+  const permissionsJson =
+    typeof ag.permissions === 'string'
+      ? ag.permissions
+      : typeof ag.permissions_json === 'string'
+        ? ag.permissions_json
+        : JSON.stringify(ag.permissions || []);
+  const tgRoutingJson =
+    typeof ag.telegram_routing_metadata === 'string'
+      ? ag.telegram_routing_metadata
+      : typeof ag.telegram_routing_metadata_json === 'string'
+        ? ag.telegram_routing_metadata_json
+        : JSON.stringify(ag.telegram_routing_metadata || {});
+  const metaJson =
+    typeof ag.metadata === 'string'
+      ? ag.metadata
+      : typeof ag.metadata_json === 'string'
+        ? ag.metadata_json
+        : JSON.stringify(ag.metadata || {});
+
+  db.prepare(
+    `INSERT OR REPLACE INTO ai_agents (
+      id, workspace_id, name, slug, description, agent_type, avatar_icon,
+      is_enabled, allowed_group_ids_json, allowed_account_ids_json, permissions_json,
+      approval_required, last_activity_at, last_heartbeat_at,
+      telegram_routing_metadata_json, metadata_json, archived_at, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    String(ag.id),
+    String(ag.workspace_id),
+    String(ag.name || 'AI Agent'),
+    String(ag.slug || `agent-${String(ag.id).slice(0, 8)}`),
+    String(ag.description || ''),
+    String(ag.agent_type || 'muse_ai'),
+    String(ag.avatar_icon || 'bot'),
+    ag.is_enabled === false || ag.is_enabled === 0 ? 0 : 1,
+    allowedGroupsJson,
+    allowedAccountsJson,
+    permissionsJson,
+    ag.approval_required === false || ag.approval_required === 0 ? 0 : 1,
+    normalizeUtcIso(ag.last_activity_at),
+    normalizeUtcIso(ag.last_heartbeat_at),
+    tgRoutingJson,
+    metaJson,
+    normalizeUtcIso(ag.archived_at),
+    normalizeUtcIso(ag.created_at) || fallbackTs,
+    normalizeUtcIso(ag.updated_at) || fallbackTs
+  );
+}
+
 function hydratePostRowLocally(p: Record<string, unknown>, fallbackTs: string): void {
   const instructionsJson =
     typeof p.instructions === 'string'
@@ -2671,8 +2740,8 @@ function hydratePostRowLocally(p: Record<string, unknown>, fallbackTs: string): 
   db.prepare(
     `INSERT OR REPLACE INTO posts (
       id, workspace_id, media_asset_id, title, universal_caption, hashtags, tags, instructions_json,
-      source_type, schedule_mode, scheduled_at, idempotency_key, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      source_type, agent_id, api_key_id, schedule_mode, scheduled_at, idempotency_key, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     String(p.id),
     String(p.workspace_id),
@@ -2683,6 +2752,8 @@ function hydratePostRowLocally(p: Record<string, unknown>, fallbackTs: string): 
     String(p.tags || ''),
     instructionsJson,
     String(p.source_type || 'manual'),
+    (p.agent_id as string) ?? null,
+    (p.api_key_id as string) ?? null,
     String(p.schedule_mode || 'now'),
     normalizeUtcIso(p.scheduled_at),
     (p.idempotency_key as string) ?? null,
@@ -2732,14 +2803,14 @@ function hydratePublishJobRowLocally(pj: Record<string, unknown>, fallbackTs: st
   db.prepare(
     `INSERT OR REPLACE INTO publish_jobs (
       id, workspace_id, post_id, post_target_id, media_asset_id, social_account_id,
-      platform, status, processing_stage, progress_pct, idempotency_key, retry_count, max_retries,
+      platform, agent_id, status, processing_stage, progress_pct, idempotency_key, retry_count, max_retries,
       scheduled_for, next_retry_at, external_container_id, external_container_status,
       processing_started_at, last_checked_at, next_check_at, processing_attempts,
       publish_submitted_at, locked_at, locked_by, worker_lock_expires_at,
       started_at, completed_at, duration_ms, platform_post_id, published_url,
       error_code, error_message, provider_metadata_json, telegram_notified_events_json,
       created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     String(pj.id),
     String(pj.workspace_id),
@@ -2748,6 +2819,7 @@ function hydratePublishJobRowLocally(pj: Record<string, unknown>, fallbackTs: st
     String(pj.media_asset_id),
     String(pj.social_account_id),
     String(pj.platform),
+    (pj.agent_id as string) ?? null,
     String(pj.status),
     (pj.processing_stage as string) || String(pj.status) || 'Queued',
     Number(pj.progress_pct ?? 0),
@@ -2794,8 +2866,8 @@ function hydrateSocialAccountRowLocally(a: Record<string, unknown>, fallbackTs: 
     `INSERT OR REPLACE INTO social_accounts (
       id, workspace_id, platform, platform_account_id, username, display_name,
       profile_picture_url, connection_status, is_default, token_expires_at,
-      last_synced_at, last_error, metadata_json, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      last_synced_at, last_error, archived_at, metadata_json, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     String(a.id),
     String(a.workspace_id),
@@ -2809,6 +2881,7 @@ function hydrateSocialAccountRowLocally(a: Record<string, unknown>, fallbackTs: 
     normalizeUtcIso(a.token_expires_at),
     normalizeUtcIso(a.last_synced_at),
     (a.last_error as string) ?? null,
+    normalizeUtcIso(a.archived_at),
     metaJson,
     normalizeUtcIso(a.created_at) || fallbackTs,
     normalizeUtcIso(a.updated_at) || fallbackTs
@@ -3103,7 +3176,7 @@ function mapLocalMediaAssetToRemote(m: Record<string, unknown>, legacyOnly: bool
       m.duration_seconds !== null && m.duration_seconds !== undefined ? Number(m.duration_seconds) : null,
     width: m.width !== null && m.width !== undefined ? Number(m.width) : null,
     height: m.height !== null && m.height !== undefined ? Number(m.height) : null,
-    source_type: m.source_type,
+    source_type: legacyOnly && m.source_type === 'ai_agent' ? 'muse_agent' : m.source_type,
     source_url: (m.source_url as string) ?? null,
     retention_hours: Number(m.retention_hours ?? 0),
     expires_at: (m.expires_at as string) ?? null,
@@ -3115,6 +3188,8 @@ function mapLocalMediaAssetToRemote(m: Record<string, unknown>, legacyOnly: bool
   if (legacyOnly) return base;
   return {
     ...base,
+    agent_id: (m.agent_id as string) ?? null,
+    api_key_id: (m.api_key_id as string) ?? null,
     title: (m.title as string) ?? null,
     caption: (m.caption as string) || '',
     hashtags: (m.hashtags as string) || '',
@@ -3149,10 +3224,10 @@ function hydrateSingleMediaAssetRowLocally(m: Record<string, unknown>): void {
     `INSERT OR REPLACE INTO media_assets (
       id, workspace_id, storage_provider, object_key, original_filename, title, caption,
       hashtags, tags, thumbnail_object_key, mime_type, file_size_bytes, sha256_hash,
-      duration_seconds, width, height, source_type, source_url, retention_hours, expires_at,
+      duration_seconds, width, height, source_type, source_url, agent_id, api_key_id, retention_hours, expires_at,
       protect_from_auto_delete, status, storage_status, storage_verified_at, metadata_json,
       deleted_at, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     String(m.id),
     String(m.workspace_id),
@@ -3172,6 +3247,8 @@ function hydrateSingleMediaAssetRowLocally(m: Record<string, unknown>): void {
     m.height !== null && m.height !== undefined ? Number(m.height) : null,
     String(m.source_type || 'manual'),
     (m.source_url as string) ?? null,
+    (m.agent_id as string) ?? null,
+    (m.api_key_id as string) ?? null,
     Number(m.retention_hours ?? 0),
     normalizeUtcIso(m.expires_at),
     m.protect_from_auto_delete ? 1 : 0,
@@ -3240,7 +3317,11 @@ export async function upsertMediaAssetAuthoritative(
   const fullPayload = mapLocalMediaAssetToRemote(row, false);
   const { error } = await admin.from('media_assets').upsert([fullPayload], { onConflict: 'id' });
   if (error) {
-    if ((error as { code?: string }).code === 'PGRST204' || /column.*media_assets/i.test(error.message || '')) {
+    if (
+      (error as { code?: string }).code === 'PGRST204' ||
+      (error as { code?: string }).code === '23514' ||
+      /column.*media_assets|media_assets_source_type_check/i.test(error.message || '')
+    ) {
       usedLegacyFallback = true;
       const legacyPayload = mapLocalMediaAssetToRemote(row, true);
       const { error: legacyErr } = await admin.from('media_assets').upsert([legacyPayload], { onConflict: 'id' });
@@ -3414,6 +3495,104 @@ export async function refreshMediaAssetsFromSupabase(workspaceId: string): Promi
     }
   } catch {
     // Non-blocking refresh
+  }
+}
+
+export async function refreshAccountGroupsFromSupabase(workspaceId: string): Promise<void> {
+  const admin = createSupabaseAdminClient();
+  if (!admin) return;
+  try {
+    const { data: groups, error: grpErr } = await admin
+      .from('account_groups')
+      .select('*')
+      .eq('workspace_id', workspaceId);
+    if (grpErr || !Array.isArray(groups)) return;
+    const groupIds = groups.map((g) => String((g as Record<string, unknown>).id)).filter(Boolean);
+    let members: Array<Record<string, unknown>> = [];
+    if (groupIds.length > 0) {
+      const { data: memData } = await admin
+        .from('account_group_members')
+        .select('*')
+        .in('group_id', groupIds);
+      if (Array.isArray(memData)) members = memData as Array<Record<string, unknown>>;
+    }
+    const fallbackTs = new Date().toISOString();
+    db.exec('PRAGMA foreign_keys = OFF;');
+    try {
+      const existingIds = new Set(groupIds);
+      const localRows = db
+        .prepare(`SELECT id FROM account_groups WHERE workspace_id = ?`)
+        .all(workspaceId) as Array<{ id: string }>;
+      for (const lr of localRows) {
+        if (!existingIds.has(lr.id)) {
+          db.prepare(`DELETE FROM account_group_members WHERE group_id = ?`).run(lr.id);
+          db.prepare(`DELETE FROM account_groups WHERE id = ?`).run(lr.id);
+        }
+      }
+      for (const g of groups as Array<Record<string, unknown>>) {
+        db.prepare(
+          `INSERT OR REPLACE INTO account_groups (id, workspace_id, name, description, is_default, archived_at, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          String(g.id),
+          String(g.workspace_id),
+          String(g.name),
+          (g.description as string) ?? null,
+          g.is_default ? 1 : 0,
+          normalizeUtcIso(g.archived_at),
+          normalizeUtcIso(g.created_at) || fallbackTs,
+          normalizeUtcIso(g.updated_at) || fallbackTs
+        );
+        db.prepare(`DELETE FROM account_group_members WHERE group_id = ?`).run(String(g.id));
+      }
+      for (const m of members) {
+        db.prepare(
+          `INSERT OR REPLACE INTO account_group_members (id, group_id, social_account_id, created_at)
+           VALUES (?, ?, ?, ?)`
+        ).run(
+          String(m.id),
+          String(m.group_id),
+          String(m.social_account_id),
+          normalizeUtcIso(m.created_at) || fallbackTs
+        );
+      }
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON;');
+    }
+  } catch {
+    // Non-blocking refresh
+  }
+}
+
+export async function refreshAgentsFromSupabase(workspaceId: string): Promise<void> {
+  const admin = createSupabaseAdminClient();
+  if (!admin) return;
+  try {
+    const { data, error } = await admin
+      .from('ai_agents')
+      .select('*')
+      .eq('workspace_id', workspaceId);
+    if (error || !Array.isArray(data)) return;
+    const fallbackTs = new Date().toISOString();
+    const remoteIds = new Set(data.map((r) => String((r as Record<string, unknown>).id)));
+    db.exec('PRAGMA foreign_keys = OFF;');
+    try {
+      const localRows = db
+        .prepare(`SELECT id FROM ai_agents WHERE workspace_id = ?`)
+        .all(workspaceId) as Array<{ id: string }>;
+      for (const lr of localRows) {
+        if (!remoteIds.has(lr.id)) {
+          db.prepare(`DELETE FROM ai_agents WHERE id = ?`).run(lr.id);
+        }
+      }
+      for (const ag of data as Array<Record<string, unknown>>) {
+        hydrateAiAgentRowLocally(ag, fallbackTs);
+      }
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON;');
+    }
+  } catch {
+    // Non-blocking refresh (e.g., before Migration 007)
   }
 }
 

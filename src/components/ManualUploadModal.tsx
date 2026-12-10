@@ -14,7 +14,7 @@ import {
   formatBytes,
   formatDurationSec,
 } from '../api';
-import { PlatformIcon, platformLabel } from './PlatformIcons';
+import { PlatformIcon, platformLabel, StatusIndicator } from './PlatformIcons';
 import { PublishingTextPreview } from './PublishingTextPreview';
 import type {
   AccountGroup,
@@ -167,6 +167,25 @@ export function ManualUploadModal({
     setSelectedGroupIds((prev) =>
       prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
     );
+  };
+
+  // Deduplicated destination accounts across selected groups + individual accounts
+  const effectiveDestinationIds = Array.from(
+    new Set([
+      ...selectedAccountIds,
+      ...groups
+        .filter((g) => selectedGroupIds.includes(g.id))
+        .flatMap((g) => g.memberIds || []),
+    ])
+  ).filter((id) => accounts.some((a) => a.id === id));
+
+  const selectAllAccounts = () => {
+    setSelectedAccountIds(accounts.map((a) => a.id));
+  };
+
+  const clearAccountSelection = () => {
+    setSelectedAccountIds([]);
+    setSelectedGroupIds([]);
   };
 
   const applyTemplate = (localId: string, templateId: string) => {
@@ -510,18 +529,45 @@ export function ManualUploadModal({
           {/* Target Accounts & Scheduling */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
             <div className="p-4 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 space-y-3">
-              <div className="flex items-center justify-between">
-                <h3 className="text-sm font-semibold">Target Akun & Grup Akun</h3>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onClose();
-                    onNavigate('accounts');
-                  }}
-                  className="text-xs text-amber-700 dark:text-yellow-400 hover:underline"
-                >
-                  Kelola Akun
-                </button>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <h3 className="text-sm font-semibold">Target Akun &amp; Account Groups</h3>
+                  <span className="px-2 py-0.5 text-[11px] font-semibold rounded-full bg-yellow-400/20 text-amber-800 dark:text-yellow-300 font-mono-tabular">
+                    {effectiveDestinationIds.length} akun tujuan
+                  </span>
+                </div>
+                <div className="flex items-center gap-2 text-xs">
+                  {accounts.length > 0 && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={selectAllAccounts}
+                        className="text-amber-700 dark:text-yellow-400 hover:underline"
+                      >
+                        Pilih Semua
+                      </button>
+                      <span className="text-zinc-300 dark:text-zinc-700">|</span>
+                      <button
+                        type="button"
+                        onClick={clearAccountSelection}
+                        className="text-zinc-500 hover:underline"
+                      >
+                        Bersihkan
+                      </button>
+                      <span className="text-zinc-300 dark:text-zinc-700">|</span>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onNavigate('accounts');
+                    }}
+                    className="text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:underline"
+                  >
+                    Kelola Akun
+                  </button>
+                </div>
               </div>
 
               {accounts.length === 0 ? (
@@ -544,7 +590,7 @@ export function ManualUploadModal({
                 <div className="space-y-3">
                   {groups.length > 0 && (
                     <div className="space-y-1.5">
-                      <p className="text-xs font-medium text-zinc-500">Grup Akun</p>
+                      <p className="text-xs font-medium text-zinc-500">Pilih Account Group (multi-grup dideduplikasi otomatis)</p>
                       <div className="flex flex-wrap gap-2">
                         {groups.map((g) => {
                           const active = selectedGroupIds.includes(g.id);
@@ -568,26 +614,52 @@ export function ManualUploadModal({
                   )}
 
                   <div className="space-y-1.5">
-                    <p className="text-xs font-medium text-zinc-500">Akun Individual</p>
-                    <div className="divide-y divide-zinc-200 dark:divide-zinc-800 border border-zinc-200 dark:border-zinc-800 rounded-lg max-h-48 overflow-y-auto">
-                      {accounts.map((acc) => (
-                        <label
-                          key={acc.id}
-                          className="px-3 py-2 flex items-center justify-between gap-3 cursor-pointer hover:bg-zinc-50 dark:hover:bg-zinc-800/40"
-                        >
-                          <span className="flex items-center gap-2.5 min-w-0">
-                            <input
-                              type="checkbox"
-                              checked={selectedAccountIds.includes(acc.id)}
-                              onChange={() => toggleAccount(acc.id)}
-                              className="rounded border-zinc-300"
-                            />
-                            <PlatformIcon platform={acc.platform} className="w-4 h-4 shrink-0" />
-                            <span className="text-xs font-medium truncate">{acc.display_name}</span>
-                          </span>
-                          <span className="text-[11px] text-zinc-500 truncate">{acc.connection_status}</span>
-                        </label>
-                      ))}
+                    <p className="text-xs font-medium text-zinc-500">Akun Media Sosial Individual</p>
+                    <div className="divide-y divide-zinc-200 dark:divide-zinc-800 border border-zinc-200 dark:border-zinc-800 rounded-lg max-h-56 overflow-y-auto">
+                      {accounts.map((acc) => {
+                        const includedViaGroup = groups.some(
+                          (g) => selectedGroupIds.includes(g.id) && (g.memberIds || []).includes(acc.id)
+                        );
+                        const checked = selectedAccountIds.includes(acc.id) || includedViaGroup;
+                        return (
+                          <label
+                            key={acc.id}
+                            className={`px-3 py-2 flex items-center justify-between gap-3 cursor-pointer hover:bg-zinc-50 dark:hover:bg-zinc-800/40 ${
+                              checked ? 'bg-yellow-400/5' : ''
+                            }`}
+                          >
+                            <span className="flex items-start gap-2.5 min-w-0">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => toggleAccount(acc.id)}
+                                className="rounded border-zinc-300 mt-0.5"
+                              />
+                              <PlatformIcon platform={acc.platform} className="w-4 h-4 shrink-0 mt-0.5" />
+                              <span className="min-w-0">
+                                <span className="block text-xs font-medium truncate">
+                                  {acc.display_name}
+                                  {acc.username ? <span className="text-zinc-500"> · @{acc.username}</span> : null}
+                                </span>
+                                <span className="flex flex-wrap items-center gap-1 mt-0.5">
+                                  {(acc.groupNames || []).map((gn, gi) => (
+                                    <span
+                                      key={`${acc.id}-gn-${gi}`}
+                                      className="px-1.5 py-0.5 text-[10px] rounded bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-400"
+                                    >
+                                      {gn}
+                                    </span>
+                                  ))}
+                                  {includedViaGroup && (
+                                    <span className="text-[10px] text-amber-700 dark:text-yellow-400">via grup</span>
+                                  )}
+                                </span>
+                              </span>
+                            </span>
+                            <StatusIndicator status={acc.connection_status} />
+                          </label>
+                        );
+                      })}
                     </div>
                   </div>
                 </div>
