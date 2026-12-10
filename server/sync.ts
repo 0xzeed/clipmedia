@@ -3596,3 +3596,201 @@ export async function refreshAgentsFromSupabase(workspaceId: string): Promise<vo
   }
 }
 
+export function hydrateTelegramRouterConfigLocally(
+  row: Record<string, unknown>,
+  fallbackTs = new Date().toISOString()
+): void {
+  const toJsonArr = (val: unknown): string => {
+    if (Array.isArray(val)) return JSON.stringify(val.map((v) => String(v)));
+    if (typeof val === 'string') {
+      try {
+        const p = JSON.parse(val);
+        if (Array.isArray(p)) return JSON.stringify(p.map((v) => String(v)));
+      } catch {
+        // ignore
+      }
+    }
+    return '[]';
+  };
+  db.prepare(
+    `INSERT OR REPLACE INTO telegram_router_configs (
+      workspace_id, is_enabled, webhook_secret_encrypted, webhook_secret_masked, webhook_secret_hash,
+      webhook_url, webhook_registered, webhook_registered_at,
+      allowed_chat_ids_json, allowed_user_ids_json, default_agent_id,
+      context_message_limit, approval_ttl_minutes, task_lease_seconds, max_task_attempts,
+      last_update_id, last_update_at, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    String(row.workspace_id),
+    row.is_enabled === true || row.is_enabled === 1 ? 1 : 0,
+    (row.webhook_secret_encrypted as string) ?? null,
+    (row.webhook_secret_masked as string) ?? null,
+    (row.webhook_secret_hash as string) ?? null,
+    (row.webhook_url as string) ?? null,
+    row.webhook_registered === true || row.webhook_registered === 1 ? 1 : 0,
+    normalizeUtcIso(row.webhook_registered_at),
+    toJsonArr(row.allowed_chat_ids ?? row.allowed_chat_ids_json),
+    toJsonArr(row.allowed_user_ids ?? row.allowed_user_ids_json),
+    (row.default_agent_id as string) ?? null,
+    Number(row.context_message_limit ?? 12),
+    Number(row.approval_ttl_minutes ?? 60),
+    Number(row.task_lease_seconds ?? 300),
+    Number(row.max_task_attempts ?? 3),
+    row.last_update_id !== null && row.last_update_id !== undefined ? Number(row.last_update_id) : null,
+    normalizeUtcIso(row.last_update_at),
+    normalizeUtcIso(row.created_at) || fallbackTs,
+    normalizeUtcIso(row.updated_at) || fallbackTs
+  );
+}
+
+export function hydrateAgentTaskLocally(
+  row: Record<string, unknown>,
+  fallbackTs = new Date().toISOString()
+): void {
+  const toJson = (val: unknown, def: string): string => {
+    if (typeof val === 'string') return val;
+    if (val !== undefined && val !== null) return JSON.stringify(val);
+    return def;
+  };
+  db.prepare(
+    `INSERT OR REPLACE INTO agent_tasks (
+      id, workspace_id, agent_id, session_id, source, task_type,
+      telegram_chat_id, telegram_user_id, telegram_message_id, telegram_progress_message_id,
+      instruction, attachments_json, context_snapshot_json,
+      status, priority, attempt_count, max_attempts,
+      claimed_by, claimed_at, lease_expires_at,
+      progress_pct, progress_message, result_text, result_payload_json,
+      error_code, error_message, idempotency_key,
+      started_at, completed_at, cancelled_at, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    String(row.id),
+    String(row.workspace_id),
+    String(row.agent_id),
+    (row.session_id as string) ?? null,
+    String(row.source || 'telegram'),
+    String(row.task_type || 'chat'),
+    (row.telegram_chat_id as string) ?? null,
+    (row.telegram_user_id as string) ?? null,
+    row.telegram_message_id !== null && row.telegram_message_id !== undefined ? Number(row.telegram_message_id) : null,
+    row.telegram_progress_message_id !== null && row.telegram_progress_message_id !== undefined
+      ? Number(row.telegram_progress_message_id)
+      : null,
+    String(row.instruction || ''),
+    toJson(row.attachments ?? row.attachments_json, '[]'),
+    toJson(row.context_snapshot ?? row.context_snapshot_json, '[]'),
+    String(row.status || 'pending'),
+    Number(row.priority ?? 50),
+    Number(row.attempt_count ?? 0),
+    Number(row.max_attempts ?? 3),
+    (row.claimed_by as string) ?? null,
+    normalizeUtcIso(row.claimed_at),
+    normalizeUtcIso(row.lease_expires_at),
+    Number(row.progress_pct ?? 0),
+    (row.progress_message as string) ?? null,
+    (row.result_text as string) ?? null,
+    toJson(row.result_payload ?? row.result_payload_json, '{}'),
+    (row.error_code as string) ?? null,
+    (row.error_message as string) ?? null,
+    (row.idempotency_key as string) ?? null,
+    normalizeUtcIso(row.started_at),
+    normalizeUtcIso(row.completed_at),
+    normalizeUtcIso(row.cancelled_at),
+    normalizeUtcIso(row.created_at) || fallbackTs,
+    normalizeUtcIso(row.updated_at) || fallbackTs
+  );
+}
+
+export function hydrateTelegramSessionLocally(
+  row: Record<string, unknown>,
+  fallbackTs = new Date().toISOString()
+): void {
+  const toJson = (val: unknown, def: string): string => {
+    if (typeof val === 'string') return val;
+    if (val !== undefined && val !== null) return JSON.stringify(val);
+    return def;
+  };
+  db.prepare(
+    `INSERT OR REPLACE INTO telegram_conversation_sessions (
+      id, workspace_id, telegram_chat_id, telegram_user_id, agent_id,
+      status, summary, message_count, last_message_at, metadata_json, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    String(row.id),
+    String(row.workspace_id),
+    String(row.telegram_chat_id),
+    String(row.telegram_user_id),
+    String(row.agent_id),
+    String(row.status || 'active'),
+    String(row.summary || ''),
+    Number(row.message_count ?? 0),
+    normalizeUtcIso(row.last_message_at),
+    toJson(row.metadata ?? row.metadata_json, '{}'),
+    normalizeUtcIso(row.created_at) || fallbackTs,
+    normalizeUtcIso(row.updated_at) || fallbackTs
+  );
+}
+
+export async function refreshTelegramRouterFromSupabase(workspaceId: string): Promise<void> {
+  const admin = createSupabaseAdminClient();
+  if (!admin) return;
+  try {
+    const { data, error } = await admin
+      .from('telegram_router_configs')
+      .select('*')
+      .eq('workspace_id', workspaceId)
+      .maybeSingle();
+    if (error || !data) return;
+    db.exec('PRAGMA foreign_keys = OFF;');
+    try {
+      hydrateTelegramRouterConfigLocally(data as Record<string, unknown>);
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON;');
+    }
+  } catch {
+    // Graceful before Migration 008
+  }
+}
+
+export async function refreshAgentTasksFromSupabase(workspaceId: string, agentId?: string): Promise<void> {
+  const admin = createSupabaseAdminClient();
+  if (!admin) return;
+  try {
+    let tasksQ = admin
+      .from('agent_tasks')
+      .select('*')
+      .eq('workspace_id', workspaceId)
+      .order('created_at', { ascending: false })
+      .limit(200);
+    if (agentId) tasksQ = tasksQ.eq('agent_id', agentId);
+
+    let sessionsQ = admin
+      .from('telegram_conversation_sessions')
+      .select('*')
+      .eq('workspace_id', workspaceId)
+      .order('updated_at', { ascending: false })
+      .limit(100);
+    if (agentId) sessionsQ = sessionsQ.eq('agent_id', agentId);
+
+    const [tasksRes, sessionsRes] = await Promise.all([tasksQ, sessionsQ]);
+    db.exec('PRAGMA foreign_keys = OFF;');
+    try {
+      if (!tasksRes.error && Array.isArray(tasksRes.data)) {
+        for (const t of tasksRes.data as Array<Record<string, unknown>>) {
+          hydrateAgentTaskLocally(t);
+        }
+      }
+      if (!sessionsRes.error && Array.isArray(sessionsRes.data)) {
+        for (const s of sessionsRes.data as Array<Record<string, unknown>>) {
+          hydrateTelegramSessionLocally(s);
+        }
+      }
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON;');
+    }
+  } catch {
+    // Graceful before Migration 008
+  }
+}
+
+

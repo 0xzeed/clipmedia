@@ -22,6 +22,7 @@ import {
 import { apiRequest, formatDateId } from '../api';
 import { ApiKeyManager } from '../components/ApiKeyManager';
 import { PlatformIcon, StatusIndicator } from '../components/PlatformIcons';
+import { TelegramRouterSettingsCard } from '../components/TelegramRouterSettingsCard';
 import type {
   AccountGroup,
   IntegrationItem,
@@ -1749,6 +1750,9 @@ curl -X POST "${activeApiBaseUrl}/jobs/JOB_UUID/retry" \\
             </div>
           </div>
         </div>
+
+        {/* Telegram Multi-Agent Router (Phase 3 — Inactive by default until controlled migration) */}
+        <TelegramRouterSettingsCard timezone={timezone} />
       </section>
 
       {/* Section 4: Outbound Signed Webhooks */}

@@ -405,6 +405,35 @@ export function getLocalAgentById(workspaceId: string, agentId: string): AiAgent
   return row ? normalizeAgentRow(row) : null;
 }
 
+export function getWorkspaceAgent(workspaceId: string, agentId: string): AiAgentRecord | null {
+  return getLocalAgentById(workspaceId, agentId);
+}
+
+export function listLocalWorkspaceAgents(
+  workspaceId: string,
+  options?: { includeArchived?: boolean }
+): AiAgentRecord[] {
+  const rows = db
+    .prepare(
+      `SELECT * FROM ai_agents
+       WHERE workspace_id = ? ${options?.includeArchived ? '' : 'AND archived_at IS NULL'}
+       ORDER BY archived_at IS NOT NULL ASC, is_enabled DESC, created_at ASC`
+    )
+    .all(workspaceId) as Array<Record<string, unknown>>;
+  return rows.map(normalizeAgentRow);
+}
+
+export function resolveAgentAllowedAccounts(
+  workspaceId: string,
+  agent: Pick<AiAgentRecord, 'allowed_group_ids' | 'allowed_account_ids'>
+): string[] {
+  return resolveEffectiveAccountsForScope(
+    workspaceId,
+    agent.allowed_group_ids,
+    agent.allowed_account_ids
+  ).map((a) => a.id);
+}
+
 export async function resolveAgentAuthContext(params: {
   workspaceId: string;
   apiKeyRow: {
@@ -1046,6 +1075,167 @@ curl -s -X POST "${base}/schedule" \\
 `;
 }
 
+export function generateMuseConnectorGuide(params: {
+  agent: AiAgentSummaryDTO;
+  apiBaseUrl: string;
+}): string {
+  const { agent } = params;
+  const base = params.apiBaseUrl.replace(/\/+$/, '');
+  const keyHint =
+    agent.apiKeys.find((k) => k.status === 'active')?.key_prefix || 'cf_live_...';
+
+  const groupLines =
+    agent.allowedGroups.length > 0
+      ? agent.allowedGroups.map((g) => `- ${g.name} (\`${g.id}\`) — ${g.accountCount} akun`).join('\n')
+      : '- (Belum ada grup akun ditetapkan)';
+
+  const accountLines =
+    agent.effectiveAccounts.length > 0
+      ? agent.effectiveAccounts
+          .map(
+            (a) =>
+              `- [${a.platform.toUpperCase()}] ${a.display_name}${a.username ? ` (${a.username})` : ''} — \`${a.id}\` (${a.connection_status})`
+          )
+          .join('\n')
+      : '- (Belum ada akun sosial diizinkan — tetapkan di ClipMedia > AI Agents)';
+
+  const keyStr = `${agent.slug} ${agent.name}`.toLowerCase();
+  const is3d = keyStr.includes('3d') || keyStr.includes('studio');
+  const isClipping = !is3d && (keyStr.includes('clip') || keyStr.includes('klip'));
+
+  const roleNotes = is3d
+    ? `### Peran Khusus — Muse 3D Studio
+- Pertahankan seluruh knowledge & skill riset konten, storytelling orisinal, creative direction, storyboard, prompt produksi, dan delegasi produksi video 3D ke Google Antigravity.
+- Fokus melayani tugas bertipe \`chat\`, \`content_research\`, \`create_story\`, \`create_storyboard\`, \`produce_3d\`, dan \`publish_video\` yang datang dari antrean tugas ClipMedia.
+- Setelah video 3D selesai dan diverifikasi, unggah ke ClipMedia (\`/media/presign\` -> R2 PUT -> \`/media/complete\`), lalu minta persetujuan publikasi Telegram melalui \`POST /tasks/<TASK_ID>/approval\`.`
+    : isClipping
+      ? `### Peran Khusus — Muse Clipping
+- Pertahankan seluruh knowledge & skill analisis YouTube, seleksi highlight, video clipping vertikal, subtitle, caption, dan hashtag.
+- **PENTING MIGRASI TELEGRAM**: JANGAN memanggil Telegram \`getUpdates\` secara langsung dan JANGAN membutuhkan Bot Token Telegram lagi setelah ClipMedia Telegram Router diaktifkan. Semua pesan Telegram untuk Muse Clipping kini masuk melalui ClipMedia Agent Task Queue.
+- Fokus melayani tugas bertipe \`chat\`, \`analyze_youtube\`, \`create_clip\`, dan \`publish_video\` dari ClipMedia.`
+      : `### Peran Khusus — ${agent.name}
+- Layani seluruh instruksi pengguna dari antrean tugas ClipMedia sesuai spesialisasi agen ini tanpa membutuhkan Bot Token Telegram secara langsung.`;
+
+  return `# Panduan Connector ClipMedia Telegram Router — ${agent.name}
+
+> **Penting Keamanan & Arsitektur**:
+> 1. Agen ini **TIDAK** boleh memanggil Telegram \`getUpdates\` dan **TIDAK** membutuhkan Bot Token Telegram.
+> 2. ClipMedia menjadi satu-satunya penerima pesan Telegram dan menyalurkan instruksi ke agen ini melalui **Persistent Agent Task Queue** berbasis REST API.
+> 3. Gunakan API Key khusus agen ini (\`${keyHint}...\`). Jangan pernah mencetak atau membagikan API Key penuh di dalam balasan chat.
+
+## 1. Identitas & Cakupan Agen
+- **Nama Agen**: ${agent.name}
+- **Slug**: \`${agent.slug}\`
+- **Agent ID**: \`${agent.id}\`
+- **Base URL REST API**: \`${base}\`
+- **Header Autentikasi**: \`Authorization: Bearer <CLIPMEDIA_AGENT_API_KEY>\`
+- **Persetujuan Publikasi Telegram**: ${agent.approval_required ? '**WAJIB** (gunakan \`POST /tasks/<TASK_ID>/approval\` sebelum publish)' : 'Opsional sesuai instruksi pengguna'}
+
+### Grup Akun Diizinkan
+${groupLines}
+
+### Akun Tujuan Diizinkan
+${accountLines}
+
+${roleNotes}
+
+## 2. Siklus Kerja Polling & Eksekusi Tugas (Outbound REST)
+
+### Langkah 1 — Verifikasi Identitas Agen (\`GET /agent/me\`)
+\`\`\`bash
+curl -s "${base}/agent/me" \\
+  -H "Authorization: Bearer <CLIPMEDIA_AGENT_API_KEY>"
+\`\`\`
+
+### Langkah 2 — Klaim Tugas Berikutnya Secara Atomik (\`POST /tasks/claim\`)
+Panggil secara berkala (misalnya setiap 15–30 detik pada scheduled/background task Muse). Jika tidak ada tugas baru, respons berisi \`{"task": null}\` (hemat token, tidak perlu menjalankan penalaran AI).
+\`\`\`bash
+curl -s -X POST "${base}/tasks/claim" \\
+  -H "Authorization: Bearer <CLIPMEDIA_AGENT_API_KEY>" \\
+  -H "Content-Type: application/json" \\
+  -d '{
+    "workerId": "${agent.slug}-worker-1",
+    "leaseSeconds": 300
+  }'
+\`\`\`
+Respons jika ada tugas berisi \`task.id\`, \`task.instruction\`, \`task.task_type\`, \`task.attachments\`, dan \`task.context_snapshot\` (riwayat percakapan terisolasi milik agen ini saja).
+
+### Langkah 3 — Perbarui Progres & Perpanjang Lease (Tugas Panjang)
+- Laporkan progres (akan mengedit 1 pesan progres Telegram secara *in-place* tanpa spam):
+\`\`\`bash
+curl -s -X POST "${base}/tasks/<TASK_ID>/progress" \\
+  -H "Authorization: Bearer <CLIPMEDIA_AGENT_API_KEY>" \\
+  -H "Content-Type: application/json" \\
+  -d '{
+    "progressPct": 45,
+    "progressMessage": "Sedang memproses video dan menyusun subtitle...",
+    "leaseSeconds": 300
+  }'
+\`\`\`
+- Perpanjang lease (heartbeat) jika proses berlangsung > 3 menit:
+\`\`\`bash
+curl -s -X POST "${base}/tasks/<TASK_ID>/lease" \\
+  -H "Authorization: Bearer <CLIPMEDIA_AGENT_API_KEY>" \\
+  -H "Content-Type: application/json" \\
+  -d '{"leaseSeconds": 300}'
+\`\`\`
+- Cek apakah tugas dibatalkan oleh pengguna (\`GET /tasks/<TASK_ID>\`): jika \`task.status === "cancelled"\`, segera hentikan pemrosesan.
+
+### Langkah 4 — Minta Masukan Tambahan Pengguna (Opsional)
+\`\`\`bash
+curl -s -X POST "${base}/tasks/<TASK_ID>/request-input" \\
+  -H "Authorization: Bearer <CLIPMEDIA_AGENT_API_KEY>" \\
+  -H "Content-Type: application/json" \\
+  -d '{
+    "question": "Durasi klip yang Anda inginkan 30 detik atau 60 detik?"
+  }'
+\`\`\`
+
+### Langkah 5 — Kirim Hasil Akhir ke Telegram (\`POST /tasks/<TASK_ID>/complete\`)
+\`\`\`bash
+curl -s -X POST "${base}/tasks/<TASK_ID>/complete" \\
+  -H "Authorization: Bearer <CLIPMEDIA_AGENT_API_KEY>" \\
+  -H "Content-Type: application/json" \\
+  -d '{
+    "resultText": "Ringkasan hasil lengkap untuk pengguna dalam Bahasa Indonesia.",
+    "resultPayload": {
+      "mediaAssetId": "<OPSIONAL_MEDIA_ASSET_ID>",
+      "publishedUrls": []
+    }
+  }'
+\`\`\`
+
+### Langkah 6 — Laporkan Kegagalan (\`POST /tasks/<TASK_ID>/fail\`)
+\`\`\`bash
+curl -s -X POST "${base}/tasks/<TASK_ID>/fail" \\
+  -H "Authorization: Bearer <CLIPMEDIA_AGENT_API_KEY>" \\
+  -H "Content-Type: application/json" \\
+  -d '{
+    "errorCode": "PROCESSING_FAILED",
+    "errorMessage": "Penjelasan kendala yang jelas untuk pengguna.",
+    "retryable": false
+  }'
+\`\`\`
+
+## 3. Alur Publikasi & Persetujuan Telegram
+1. Unggah video menggunakan \`POST ${base}/media/presign\` -> PUT ke Cloudflare R2 -> \`POST ${base}/media/complete\`.
+2. **Jangan menerbitkan langsung tanpa persetujuan** — kirim kartu persetujuan interaktif ke Telegram pengguna:
+\`\`\`bash
+curl -s -X POST "${base}/tasks/<TASK_ID>/approval" \\
+  -H "Authorization: Bearer <CLIPMEDIA_AGENT_API_KEY>" \\
+  -H "Content-Type: application/json" \\
+  -d '{
+    "mediaAssetId": "<MEDIA_ASSET_ID>",
+    "caption": "Caption publikasi (tanpa judul manual wajib)",
+    "hashtags": "#shorts #clipmedia",
+    "accountIds": [],
+    "scheduleMode": "now"
+  }'
+\`\`\`
+3. Pengguna akan melihat tombol **✅ Setujui Publikasi** dan **❌ Tolak** di Telegram. Ketika disetujui, ClipMedia secara otomatis memvalidasi integritas payload dan memasukkan job publikasi ke antrean untuk seluruh akun yang disetujui.
+`;
+}
+
 export async function getWorkspaceAgentDetail(params: {
   workspaceId: string;
   agentId: string;
@@ -1059,6 +1249,7 @@ export async function getWorkspaceAgentDetail(params: {
     failedJobs: Array<Record<string, unknown>>;
     recentActivityLogs: Array<Record<string, unknown>>;
     setupGuide: string;
+    connectorGuide: string;
   }>
 > {
   await Promise.all([
@@ -1125,6 +1316,7 @@ export async function getWorkspaceAgentDetail(params: {
     .all(params.workspaceId, params.agentId) as Array<Record<string, unknown>>;
 
   const setupGuide = generateAgentSetupGuide({ agent, apiBaseUrl: params.apiBaseUrl });
+  const connectorGuide = generateMuseConnectorGuide({ agent, apiBaseUrl: params.apiBaseUrl });
 
   return {
     ok: true,
@@ -1135,6 +1327,7 @@ export async function getWorkspaceAgentDetail(params: {
     failedJobs,
     recentActivityLogs,
     setupGuide,
+    connectorGuide,
   };
 }
 

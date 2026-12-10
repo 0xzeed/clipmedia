@@ -182,6 +182,7 @@ export interface AiAgentSummary {
   approval_required: boolean;
   last_activity_at: string | null;
   last_heartbeat_at: string | null;
+  telegram_routing_metadata?: Record<string, unknown>;
   archived_at: string | null;
   created_at: string;
   updated_at: string;
@@ -263,6 +264,95 @@ export interface AiAgentDetailResponse {
     key_prefix: string | null;
   }>;
   setupGuide: string;
+  connectorGuide?: string;
+}
+
+export interface TelegramRouterConfig {
+  workspaceId: string;
+  isEnabled: boolean;
+  hasWebhookSecret: boolean;
+  webhookSecretMasked: string;
+  webhookUrl: string;
+  recommendedWebhookUrl: string;
+  webhookRegistered: boolean;
+  webhookRegisteredAt: string | null;
+  allowedChatIds: string[];
+  allowedUserIds: string[];
+  defaultAgentId: string | null;
+  contextMessageLimit: number;
+  approvalTtlMinutes: number;
+  taskLeaseSeconds: number;
+  maxTaskAttempts: number;
+  lastUpdateId: number | null;
+  lastUpdateAt: string | null;
+  botConfigured: boolean;
+  botUsername: string | null;
+  defaultNotificationChatId: string | null;
+  updatedAt: string | null;
+}
+
+export interface AgentTaskCounts {
+  pending: number;
+  processing: number;
+  waiting: number;
+  completed: number;
+  failed: number;
+  cancelled: number;
+  total: number;
+}
+
+export interface AgentTaskItem {
+  id: string;
+  workspace_id: string;
+  agent_id: string;
+  agent_name?: string;
+  session_id: string | null;
+  source: 'telegram' | 'admin_ui' | 'api' | 'system';
+  task_type: string;
+  telegram_chat_id: string | null;
+  telegram_user_id: string | null;
+  instruction: string;
+  status:
+    | 'pending'
+    | 'claimed'
+    | 'processing'
+    | 'waiting_for_input'
+    | 'waiting_for_approval'
+    | 'completed'
+    | 'failed'
+    | 'cancelled';
+  priority: number;
+  attempt_count: number;
+  max_attempts: number;
+  claimed_by: string | null;
+  lease_expires_at: string | null;
+  progress_pct: number;
+  progress_message: string | null;
+  result_text: string | null;
+  error_code: string | null;
+  error_message: string | null;
+  created_at: string;
+  updated_at: string;
+  completed_at: string | null;
+}
+
+export interface TelegramConversationSessionItem {
+  id: string;
+  telegram_chat_id: string;
+  telegram_user_id: string;
+  agent_id: string;
+  agent_name?: string;
+  status: 'active' | 'reset' | 'archived';
+  summary: string;
+  message_count: number;
+  last_message_at: string | null;
+  created_at: string;
+  updated_at: string;
+  recentMessages: Array<{
+    role: 'user' | 'agent' | 'system';
+    content: string;
+    created_at: string;
+  }>;
 }
 
 export interface PublishJob {

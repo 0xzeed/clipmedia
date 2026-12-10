@@ -49,6 +49,25 @@ import {
   touchAgentActivity,
   type AiAgentRecord,
 } from '../agents.ts';
+import {
+  claimNextAgentTask,
+  completeAgentTask,
+  createTelegramPublishingApproval,
+  failAgentTask,
+  getAgentTaskForAgent,
+  listAgentTasks,
+  renewAgentTaskLease,
+  requestAgentTaskInput,
+  updateAgentTaskProgress,
+} from '../agentTasks.ts';
+import {
+  deliverAgentErrorToTelegram,
+  deliverAgentInputRequestToTelegram,
+  deliverAgentProgressToTelegram,
+  deliverAgentResultToTelegram,
+  deliverPublishingApprovalToTelegram,
+  getTelegramRouterConfigRow,
+} from '../telegramRouter.ts';
 
 interface ApiKeyRow {
   id: string;
@@ -814,6 +833,92 @@ export function createV1Router(): express.Router {
           get: {
             summary: 'Riwayat publikasi',
             responses: { '200': { description: 'Daftar riwayat publikasi' } },
+          },
+        },
+        '/tasks': {
+          get: {
+            summary: 'Daftar tugas AI Agent yang masuk dari Telegram Router (terisolasi per agen)',
+            parameters: [
+              { name: 'status', in: 'query', schema: { type: 'string' } },
+              { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 100 } },
+            ],
+            responses: {
+              '200': { description: 'Daftar tugas milik agen terautentikasi' },
+              '403': { description: 'API Key belum terikat ke AI Agent' },
+            },
+          },
+        },
+        '/tasks/claim': {
+          post: {
+            summary: 'Klaim tugas tertunda berikutnya secara atomik (FOR UPDATE SKIP LOCKED)',
+            requestBody: {
+              content: {
+                'application/json': {
+                  schema: {
+                    type: 'object',
+                    properties: {
+                      workerId: { type: 'string', maxLength: 100 },
+                      leaseSeconds: { type: 'integer', minimum: 30, maximum: 3600, default: 300 },
+                    },
+                  },
+                },
+              },
+            },
+            responses: {
+              '200': { description: 'Objek tugas yang berhasil diklaim atau null jika antrean kosong' },
+            },
+          },
+        },
+        '/tasks/{id}': {
+          get: {
+            summary: 'Detail tugas agen dan status pembatalan (terisolasi per agen)',
+            parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+            responses: {
+              '200': { description: 'Detail tugas & flag cancelled' },
+              '404': { description: 'Tugas tidak ditemukan atau bukan milik agen ini' },
+            },
+          },
+        },
+        '/tasks/{id}/progress': {
+          post: {
+            summary: 'Laporkan progres tugas dan perbarui pesan progres Telegram secara in-place',
+            parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+            responses: { '200': { description: 'Progres tersimpan' }, '409': { description: 'Tugas sudah dibatalkan/selesai' } },
+          },
+        },
+        '/tasks/{id}/lease': {
+          post: {
+            summary: 'Perpanjang lease eksekusi tugas panjang dan catat heartbeat',
+            parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+            responses: { '200': { description: 'Lease diperpanjang' } },
+          },
+        },
+        '/tasks/{id}/request-input': {
+          post: {
+            summary: 'Minta masukan tambahan dari pengguna melalui Telegram',
+            parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+            responses: { '200': { description: 'Pertanyaan dikirim ke Telegram' } },
+          },
+        },
+        '/tasks/{id}/complete': {
+          post: {
+            summary: 'Selesaikan tugas dan kirim hasil akhir (+ pratinjau media/tautan publikasi opsional) ke Telegram',
+            parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+            responses: { '200': { description: 'Tugas selesai dan hasil dikirim' } },
+          },
+        },
+        '/tasks/{id}/fail': {
+          post: {
+            summary: 'Laporkan kegagalan tugas (dengan opsi retry otomatis jika retryable=true)',
+            parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+            responses: { '200': { description: 'Kegagalan dicatat' } },
+          },
+        },
+        '/tasks/{id}/approval': {
+          post: {
+            summary: 'Kirim kartu persetujuan publikasi terikat hash kriptografis ke Telegram pengguna',
+            parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+            responses: { '201': { description: 'Kartu persetujuan dibuat & dikirim ke Telegram' }, '403': { description: 'Akun target tidak diizinkan untuk agen' } },
           },
         },
       },
@@ -2318,6 +2423,327 @@ export function createV1Router(): express.Router {
       )
       .all(...params);
     res.json({ history: rows });
+  });
+
+  // =========================================================================
+  // PHASE 3: PERSISTENT AGENT TASK QUEUE & TELEGRAM ROUTER CONNECTOR API
+  // Strictly isolated per authenticated req.agent (zero cross-agent access)
+  // =========================================================================
+
+  const requireBoundAgent = (req: AuthedApiRequest, res: Response): AiAgentRecord | null => {
+    if (!req.agent) {
+      res.status(403).json({
+        error: 'Endpoint tugas agen memerlukan API Key yang terikat pada AI Agent terdaftar.',
+        code: 'AGENT_BINDING_REQUIRED',
+      });
+      return null;
+    }
+    return req.agent;
+  };
+
+  router.get('/tasks', requireApiKey(), (req: AuthedApiRequest, res) => {
+    const agent = requireBoundAgent(req, res);
+    if (!agent) return;
+    const status = typeof req.query.status === 'string' ? req.query.status.trim() : undefined;
+    const limit = Math.max(1, Math.min(100, Number(req.query.limit) || 30));
+    const tasks = listAgentTasks({
+      workspaceId: req.apiKey!.workspace_id,
+      agentId: agent.id,
+      status,
+      limit,
+    });
+    res.json({ agentId: agent.id, tasks });
+  });
+
+  router.post('/tasks/claim', requireApiKey(), async (req: AuthedApiRequest, res) => {
+    const agent = requireBoundAgent(req, res);
+    if (!agent) return;
+    const schema = z.object({
+      workerId: z.string().max(120).optional(),
+      leaseSeconds: z.number().int().min(30).max(3600).optional(),
+    });
+    const parsed = schema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Payload klaim tugas tidak valid.', details: parsed.error.flatten() });
+      return;
+    }
+    const routerCfg = getTelegramRouterConfigRow(req.apiKey!.workspace_id);
+    const leaseSeconds = parsed.data.leaseSeconds ?? routerCfg?.task_lease_seconds ?? 300;
+    const task = await claimNextAgentTask({
+      workspaceId: req.apiKey!.workspace_id,
+      agentId: agent.id,
+      workerId: parsed.data.workerId || `${agent.slug}-worker`,
+      leaseSeconds,
+    });
+    res.json({
+      claimed: Boolean(task),
+      agentId: agent.id,
+      task,
+    });
+  });
+
+  router.get('/tasks/:id', requireApiKey(), async (req: AuthedApiRequest, res) => {
+    const agent = requireBoundAgent(req, res);
+    if (!agent) return;
+    const task = await getAgentTaskForAgent(req.apiKey!.workspace_id, agent.id, req.params.id);
+    if (!task) {
+      res.status(404).json({
+        error: 'Tugas tidak ditemukan atau bukan milik agen ini.',
+        code: 'TASK_NOT_FOUND_OR_FORBIDDEN',
+      });
+      return;
+    }
+    res.json({
+      task,
+      cancelled: task.status === 'cancelled',
+      cancellationReason: task.status === 'cancelled' ? task.error_message : null,
+    });
+  });
+
+  router.post('/tasks/:id/progress', requireApiKey(), async (req: AuthedApiRequest, res) => {
+    const agent = requireBoundAgent(req, res);
+    if (!agent) return;
+    const schema = z.object({
+      progressPct: z.number().min(0).max(100),
+      progressMessage: z.string().min(1).max(1000),
+      leaseSeconds: z.number().int().min(30).max(3600).optional(),
+      notifyTelegram: z.boolean().optional().default(true),
+    });
+    const parsed = schema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Payload progres tugas tidak valid.', details: parsed.error.flatten() });
+      return;
+    }
+    const result = await updateAgentTaskProgress({
+      workspaceId: req.apiKey!.workspace_id,
+      agentId: agent.id,
+      taskId: req.params.id,
+      progressPct: parsed.data.progressPct,
+      progressMessage: parsed.data.progressMessage,
+      leaseSeconds: parsed.data.leaseSeconds,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error, code: result.code });
+      return;
+    }
+    if (parsed.data.notifyTelegram) {
+      await deliverAgentProgressToTelegram({
+        workspaceId: req.apiKey!.workspace_id,
+        agent,
+        task: result.task,
+        progressPct: result.task.progress_pct,
+        progressMessage: result.task.progress_message || parsed.data.progressMessage,
+      });
+    }
+    res.json({ ok: true, task: result.task });
+  });
+
+  router.post('/tasks/:id/lease', requireApiKey(), async (req: AuthedApiRequest, res) => {
+    const agent = requireBoundAgent(req, res);
+    if (!agent) return;
+    const schema = z.object({
+      leaseSeconds: z.number().int().min(30).max(3600).optional().default(300),
+    });
+    const parsed = schema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'leaseSeconds harus antara 30 dan 3600 detik.' });
+      return;
+    }
+    const result = await renewAgentTaskLease({
+      workspaceId: req.apiKey!.workspace_id,
+      agentId: agent.id,
+      taskId: req.params.id,
+      leaseSeconds: parsed.data.leaseSeconds,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error, code: result.code });
+      return;
+    }
+    res.json({ ok: true, leaseExpiresAt: result.task.lease_expires_at, task: result.task });
+  });
+
+  router.post('/tasks/:id/request-input', requireApiKey(), async (req: AuthedApiRequest, res) => {
+    const agent = requireBoundAgent(req, res);
+    if (!agent) return;
+    const schema = z.object({
+      question: z.string().min(1).max(3500),
+      metadata: z.record(z.string(), z.unknown()).optional(),
+    });
+    const parsed = schema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Pertanyaan untuk pengguna wajib diisi.' });
+      return;
+    }
+    const result = await requestAgentTaskInput({
+      workspaceId: req.apiKey!.workspace_id,
+      agentId: agent.id,
+      taskId: req.params.id,
+      question: parsed.data.question,
+      metadata: parsed.data.metadata,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error, code: result.code });
+      return;
+    }
+    await deliverAgentInputRequestToTelegram({
+      workspaceId: req.apiKey!.workspace_id,
+      agent,
+      task: result.task,
+      question: parsed.data.question,
+    });
+    res.json({ ok: true, task: result.task });
+  });
+
+  router.post('/tasks/:id/complete', requireApiKey(), async (req: AuthedApiRequest, res) => {
+    const agent = requireBoundAgent(req, res);
+    if (!agent) return;
+    const schema = z.object({
+      resultText: z.string().min(1).max(12000),
+      resultPayload: z.record(z.string(), z.unknown()).optional().default({}),
+      notifyTelegram: z.boolean().optional().default(true),
+    });
+    const parsed = schema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'resultText wajib diisi saat menyelesaikan tugas.' });
+      return;
+    }
+    const result = await completeAgentTask({
+      workspaceId: req.apiKey!.workspace_id,
+      agentId: agent.id,
+      taskId: req.params.id,
+      resultText: parsed.data.resultText,
+      resultPayload: parsed.data.resultPayload,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error, code: result.code });
+      return;
+    }
+    if (parsed.data.notifyTelegram && !result.alreadyCompleted) {
+      await deliverAgentResultToTelegram({
+        workspaceId: req.apiKey!.workspace_id,
+        agent,
+        task: result.task,
+        resultText: parsed.data.resultText,
+        resultPayload: parsed.data.resultPayload,
+      });
+    }
+    res.json({ ok: true, task: result.task, idempotentReplay: Boolean(result.alreadyCompleted) });
+  });
+
+  router.post('/tasks/:id/fail', requireApiKey(), async (req: AuthedApiRequest, res) => {
+    const agent = requireBoundAgent(req, res);
+    if (!agent) return;
+    const schema = z.object({
+      errorCode: z.string().max(120).optional(),
+      errorMessage: z.string().min(1).max(2000),
+      retryable: z.boolean().optional().default(false),
+      notifyTelegram: z.boolean().optional().default(true),
+    });
+    const parsed = schema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'errorMessage wajib diisi saat melaporkan kegagalan tugas.' });
+      return;
+    }
+    const result = await failAgentTask({
+      workspaceId: req.apiKey!.workspace_id,
+      agentId: agent.id,
+      taskId: req.params.id,
+      errorCode: parsed.data.errorCode,
+      errorMessage: parsed.data.errorMessage,
+      retryable: parsed.data.retryable,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error, code: result.code });
+      return;
+    }
+    if (parsed.data.notifyTelegram) {
+      await deliverAgentErrorToTelegram({
+        workspaceId: req.apiKey!.workspace_id,
+        agent,
+        task: result.task,
+        errorMessage: parsed.data.errorMessage,
+        requeued: result.requeued,
+      });
+    }
+    res.json({ ok: true, requeued: result.requeued, task: result.task });
+  });
+
+  router.post('/tasks/:id/approval', requireApiKey('publish:write'), async (req: AuthedApiRequest, res) => {
+    const agent = requireBoundAgent(req, res);
+    if (!agent) return;
+    const task = await getAgentTaskForAgent(req.apiKey!.workspace_id, agent.id, req.params.id);
+    if (!task) {
+      res.status(404).json({
+        error: 'Tugas tidak ditemukan atau bukan milik agen ini.',
+        code: 'TASK_NOT_FOUND_OR_FORBIDDEN',
+      });
+      return;
+    }
+    const schema = z.object({
+      mediaAssetId: z.string().uuid(),
+      caption: z.string().max(5000).optional().default(''),
+      hashtags: hashtagsSchema,
+      accountIds: z.array(z.string().uuid()).optional().default([]),
+      accountGroupIds: z.array(z.string().uuid()).optional().default([]),
+      scheduleMode: z.enum(['now', 'scheduled']).optional().default('now'),
+      scheduledAt: z.string().datetime({ offset: true }).nullable().optional(),
+      privacyStatus: z.enum(['public', 'unlisted', 'private', 'followers_only']).optional().default('public'),
+      telegramChatId: z.string().max(64).optional(),
+    });
+    const parsed = schema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Payload persetujuan publikasi tidak valid.', details: parsed.error.flatten() });
+      return;
+    }
+
+    const routerCfg = getTelegramRouterConfigRow(req.apiKey!.workspace_id);
+    const tgCfg = db
+      .prepare(`SELECT chat_id FROM telegram_configs WHERE workspace_id = ?`)
+      .get(req.apiKey!.workspace_id) as { chat_id: string | null } | undefined;
+    const targetChatId = parsed.data.telegramChatId || task.telegram_chat_id || tgCfg?.chat_id;
+    if (!targetChatId) {
+      res.status(400).json({
+        error: 'Chat ID Telegram tujuan tidak tersedia untuk mengirim kartu persetujuan.',
+        code: 'TELEGRAM_CHAT_REQUIRED',
+      });
+      return;
+    }
+
+    const created = await createTelegramPublishingApproval({
+      workspaceId: req.apiKey!.workspace_id,
+      agentId: agent.id,
+      taskId: task.id,
+      mediaAssetId: parsed.data.mediaAssetId,
+      telegramChatId: targetChatId,
+      telegramUserId: task.telegram_user_id,
+      caption: parsed.data.caption,
+      hashtags: normalizeHashtags(parsed.data.hashtags),
+      accountIds: parsed.data.accountIds,
+      accountGroupIds: parsed.data.accountGroupIds,
+      scheduleMode: parsed.data.scheduleMode,
+      scheduledAt: parsed.data.scheduledAt ?? null,
+      privacyStatus: parsed.data.privacyStatus,
+      ttlMinutes: routerCfg?.approval_ttl_minutes ?? 60,
+    });
+
+    if (!created.ok) {
+      res.status(created.status).json({ error: created.error, code: created.code });
+      return;
+    }
+
+    await deliverPublishingApprovalToTelegram({
+      workspaceId: req.apiKey!.workspace_id,
+      agent,
+      approval: created.approval,
+      mediaFilename: created.media.original_filename,
+      accounts: created.accounts,
+    });
+
+    res.status(201).json({
+      ok: true,
+      approval: created.approval,
+      accounts: created.accounts,
+    });
   });
 
   return router;

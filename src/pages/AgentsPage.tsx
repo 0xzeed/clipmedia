@@ -15,11 +15,14 @@ import {
   FolderOpen,
   KeyRound,
   Link2,
+  ListTodo,
   Loader2,
+  MessageSquare,
   Plus,
   Power,
   RefreshCw,
   RotateCcw,
+  Send,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
@@ -33,11 +36,14 @@ import { PlatformIcon, platformLabel, StatusIndicator } from '../components/Plat
 import type {
   AccountGroup,
   AgentConnectionStatus,
+  AgentTaskCounts,
+  AgentTaskItem,
   AiAgentDetailResponse,
   AiAgentSummary,
   AiAgentType,
   PageId,
   SocialAccount,
+  TelegramConversationSessionItem,
   UnassignedApiKeySummary,
 } from '../types';
 
@@ -140,13 +146,21 @@ export function AgentsPage({
   const [formGroupIds, setFormGroupIds] = useState<string[]>([]);
   const [formAccountIds, setFormAccountIds] = useState<string[]>([]);
   const [formPermissions, setFormPermissions] = useState<string[]>(ALL_SCOPES.map((s) => s.id));
+  const [formTgEmoji, setFormTgEmoji] = useState('');
+  const [formTgPreset, setFormTgPreset] = useState<'auto' | 'clipping' | 'studio_3d' | 'generic'>('auto');
   const [saving, setSaving] = useState(false);
 
   // Selected agent detail & monitoring
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
   const [detail, setDetail] = useState<AiAgentDetailResponse | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
-  const [detailTab, setDetailTab] = useState<'activity' | 'media' | 'history' | 'scheduled' | 'failed' | 'guide'>('activity');
+  const [detailTab, setDetailTab] = useState<
+    'tasks' | 'sessions' | 'activity' | 'media' | 'history' | 'scheduled' | 'failed' | 'guide'
+  >('tasks');
+  const [agentTasks, setAgentTasks] = useState<AgentTaskItem[]>([]);
+  const [agentTaskCounts, setAgentTaskCounts] = useState<AgentTaskCounts | null>(null);
+  const [agentSessions, setAgentSessions] = useState<TelegramConversationSessionItem[]>([]);
+  const [copiedConnectorId, setCopiedConnectorId] = useState<string | null>(null);
 
   // Key generation / linking
   const [newKeyName, setNewKeyName] = useState('');
@@ -182,8 +196,19 @@ export function AgentsPage({
   const loadDetail = async (agentId: string) => {
     setDetailLoading(true);
     try {
-      const res = await apiRequest<AiAgentDetailResponse>(`/api/agents/${agentId}`);
+      const [res, tasksRes, sessionsRes] = await Promise.all([
+        apiRequest<AiAgentDetailResponse>(`/api/agents/${agentId}`),
+        apiRequest<{ tasks: AgentTaskItem[]; counts: AgentTaskCounts }>(`/api/agents/${agentId}/tasks`).catch(
+          () => ({ tasks: [], counts: { pending: 0, processing: 0, waiting: 0, completed: 0, failed: 0, cancelled: 0, total: 0 } })
+        ),
+        apiRequest<{ sessions: TelegramConversationSessionItem[] }>(`/api/agents/${agentId}/sessions`).catch(
+          () => ({ sessions: [] })
+        ),
+      ]);
       setDetail(res);
+      setAgentTasks(Array.isArray(tasksRes.tasks) ? tasksRes.tasks : []);
+      setAgentTaskCounts(tasksRes.counts || null);
+      setAgentSessions(Array.isArray(sessionsRes.sessions) ? sessionsRes.sessions : []);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal memuat detail AI Agent.');
     } finally {
@@ -200,6 +225,9 @@ export function AgentsPage({
       void loadDetail(selectedAgentId);
     } else {
       setDetail(null);
+      setAgentTasks([]);
+      setAgentTaskCounts(null);
+      setAgentSessions([]);
     }
   }, [selectedAgentId]);
 
@@ -211,6 +239,8 @@ export function AgentsPage({
       setFormDesc('Agen klip video YouTube, subtitle vertikal, caption & hashtags (Grup Alam Bercerita).');
       setFormType('muse_ai');
       setFormIcon('clapperboard');
+      setFormTgEmoji('✂️');
+      setFormTgPreset('clipping');
       const alamGroup = groups.find((g) => g.name.toLowerCase().includes('alam bercerita'));
       setFormGroupIds(alamGroup ? [alamGroup.id] : []);
     } else if (preset === 'muse_3d') {
@@ -219,6 +249,8 @@ export function AgentsPage({
       setFormDesc('Agen riset cerita original, storyboard, arahan kreatif & distribusi video 3D.');
       setFormType('muse_ai');
       setFormIcon('film');
+      setFormTgEmoji('🎬');
+      setFormTgPreset('studio_3d');
       setFormGroupIds([]);
     } else {
       setFormName('');
@@ -226,6 +258,8 @@ export function AgentsPage({
       setFormDesc('');
       setFormType('muse_ai');
       setFormIcon('bot');
+      setFormTgEmoji('🤖');
+      setFormTgPreset('auto');
       setFormGroupIds([]);
     }
     setFormAccountIds([]);
@@ -247,6 +281,14 @@ export function AgentsPage({
     setFormGroupIds(ag.allowed_group_ids || []);
     setFormAccountIds(ag.allowed_account_ids || []);
     setFormPermissions(ag.permissions.length ? ag.permissions : ALL_SCOPES.map((s) => s.id));
+    const tgMeta = (ag.telegram_routing_metadata || {}) as Record<string, unknown>;
+    setFormTgEmoji(typeof tgMeta.emoji === 'string' ? tgMeta.emoji : '');
+    const presetRaw = String(tgMeta.menu_preset || 'auto');
+    setFormTgPreset(
+      presetRaw === 'clipping' || presetRaw === 'studio_3d' || presetRaw === 'generic'
+        ? presetRaw
+        : 'auto'
+    );
     setModalOpen(true);
   };
 
@@ -257,6 +299,14 @@ export function AgentsPage({
     setError(null);
     setNotice(null);
     try {
+      const telegramRoutingMetadata: Record<string, unknown> = {
+        ...((editingAgent?.telegram_routing_metadata || {}) as Record<string, unknown>),
+      };
+      if (formTgEmoji.trim()) telegramRoutingMetadata.emoji = formTgEmoji.trim();
+      else delete telegramRoutingMetadata.emoji;
+      if (formTgPreset !== 'auto') telegramRoutingMetadata.menu_preset = formTgPreset;
+      else delete telegramRoutingMetadata.menu_preset;
+
       const payload = {
         name: formName.trim(),
         slug: formSlug.trim() || undefined,
@@ -268,6 +318,7 @@ export function AgentsPage({
         allowedGroupIds: formGroupIds,
         allowedAccountIds: formAccountIds,
         permissions: formPermissions,
+        telegramRoutingMetadata,
       };
       if (editingAgent) {
         await apiRequest(`/api/agents/${editingAgent.id}`, {
@@ -339,6 +390,55 @@ export function AgentsPage({
       setTimeout(() => setCopiedGuideAgentId((prev) => (prev === agentId ? null : prev)), 2500);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal menyalin panduan setup.');
+    }
+  };
+
+  const handleCopyConnectorGuide = async (agentId: string) => {
+    setError(null);
+    try {
+      const res = await apiRequest<{ connectorGuide: string }>(`/api/agents/${agentId}/connector-guide`);
+      await navigator.clipboard.writeText(res.connectorGuide);
+      setCopiedConnectorId(agentId);
+      setNotice('Panduan Muse Connector (Telegram Router) berhasil disalin ke clipboard.');
+      setTimeout(() => setCopiedConnectorId((prev) => (prev === agentId ? null : prev)), 2500);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Gagal menyalin panduan Muse Connector.');
+    }
+  };
+
+  const handleRetryTask = async (agentId: string, taskId: string) => {
+    setError(null);
+    try {
+      await apiRequest(`/api/agents/${agentId}/tasks/${taskId}/retry`, { method: 'POST' });
+      setNotice('Tugas AI berhasil diantrekan ulang.');
+      await loadDetail(agentId);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Gagal mengulang tugas AI.');
+    }
+  };
+
+  const handleCancelTask = async (agentId: string, taskId: string) => {
+    setError(null);
+    try {
+      await apiRequest(`/api/agents/${agentId}/tasks/${taskId}/cancel`, {
+        method: 'POST',
+        body: JSON.stringify({ reason: 'Dibatalkan oleh Super Admin melalui dashboard' }),
+      });
+      setNotice('Tugas AI berhasil dibatalkan.');
+      await loadDetail(agentId);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Gagal membatalkan tugas AI.');
+    }
+  };
+
+  const handleResetSession = async (agentId: string, sessionId: string) => {
+    setError(null);
+    try {
+      await apiRequest(`/api/agents/${agentId}/sessions/${sessionId}/reset`, { method: 'POST' });
+      setNotice('Sesi percakapan Telegram untuk agen ini berhasil direset.');
+      await loadDetail(agentId);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Gagal mereset sesi percakapan.');
     }
   };
 
@@ -906,12 +1006,14 @@ export function AgentsPage({
               <div className="space-y-3">
                 <div className="flex flex-wrap gap-1.5 border-b border-zinc-200 dark:border-zinc-800 pb-2">
                   {[
+                    { id: 'tasks', label: `Antrean Tugas AI (${agentTasks.length})`, Icon: ListTodo },
+                    { id: 'sessions', label: `Sesi Telegram (${agentSessions.length})`, Icon: MessageSquare },
                     { id: 'activity', label: `Aktivitas API (${detail.recentActivityLogs.length})`, Icon: Terminal },
                     { id: 'media', label: `Media Agent (${detail.recentMedia.length})`, Icon: FolderOpen },
                     { id: 'history', label: `Riwayat Job (${detail.recentJobs.length})`, Icon: CheckCircle2 },
                     { id: 'scheduled', label: `Terjadwal (${detail.scheduledJobs.length})`, Icon: Clock },
                     { id: 'failed', label: `Gagal (${detail.failedJobs.length})`, Icon: XCircle },
-                    { id: 'guide', label: 'Panduan Setup', Icon: Copy },
+                    { id: 'guide', label: 'Panduan & Connector', Icon: Send },
                   ].map((t) => (
                     <button
                       key={t.id}
@@ -928,6 +1030,160 @@ export function AgentsPage({
                     </button>
                   ))}
                 </div>
+
+                {detailTab === 'tasks' && (
+                  <div className="space-y-3">
+                    {agentTaskCounts && (
+                      <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-xs">
+                        {[
+                          { label: 'Menunggu', value: agentTaskCounts.pending },
+                          { label: 'Diproses', value: agentTaskCounts.processing },
+                          { label: 'Tunggu Input/Izin', value: agentTaskCounts.waiting },
+                          { label: 'Selesai', value: agentTaskCounts.completed },
+                          { label: 'Gagal', value: agentTaskCounts.failed },
+                        ].map((c) => (
+                          <div
+                            key={c.label}
+                            className="p-2.5 rounded-lg bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800"
+                          >
+                            <p className="text-[11px] text-zinc-500">{c.label}</p>
+                            <p className="text-base font-bold font-mono">{c.value}</p>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    {agentTasks.length === 0 ? (
+                      <p className="text-xs text-zinc-500 py-6 text-center">
+                        Belum ada tugas AI yang masuk dari Telegram Router untuk agen ini.
+                      </p>
+                    ) : (
+                      <div className="space-y-2">
+                        {agentTasks.map((t) => (
+                          <div
+                            key={t.id}
+                            className="p-3 rounded-lg bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 space-y-2 text-xs"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-mono text-[11px] text-zinc-500">#{t.id.slice(0, 8)}</span>
+                                <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-zinc-200/70 dark:bg-zinc-800">
+                                  {t.status}
+                                </span>
+                                <span className="text-[11px] text-zinc-500">
+                                  {t.task_type} · percobaan {t.attempt_count}/{t.max_attempts}
+                                </span>
+                                {t.progress_pct > 0 && t.progress_pct < 100 && (
+                                  <span className="text-[11px] font-mono text-amber-600 dark:text-yellow-400">
+                                    {t.progress_pct}%
+                                  </span>
+                                )}
+                              </div>
+                              <div className="flex items-center gap-1.5">
+                                {['failed', 'cancelled', 'waiting_for_input'].includes(t.status) && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleRetryTask(detail.agent.id, t.id)}
+                                    className="px-2.5 py-1 text-[11px] font-medium rounded border border-zinc-300 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                                  >
+                                    Ulangi
+                                  </button>
+                                )}
+                                {!['completed', 'cancelled', 'failed'].includes(t.status) && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleCancelTask(detail.agent.id, t.id)}
+                                    className="px-2.5 py-1 text-[11px] font-medium rounded border border-red-200 dark:border-red-900 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30"
+                                  >
+                                    Batalkan
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                            <p className="font-medium whitespace-pre-wrap">{t.instruction}</p>
+                            {t.progress_message && (
+                              <p className="text-[11px] text-zinc-500">Progres: {t.progress_message}</p>
+                            )}
+                            {t.result_text && (
+                              <div className="p-2.5 rounded bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-[11px] whitespace-pre-wrap">
+                                <span className="font-semibold text-emerald-600 dark:text-emerald-400 block mb-0.5">
+                                  Respon Agen:
+                                </span>
+                                {t.result_text}
+                              </div>
+                            )}
+                            {t.error_message && (
+                              <p className="text-[11px] text-red-600 dark:text-red-400">
+                                Error{t.error_code ? ` (${t.error_code})` : ''}: {t.error_message}
+                              </p>
+                            )}
+                            <p className="text-[10px] text-zinc-500">
+                              Dibuat: {formatDateId(t.created_at, timezone)}
+                              {t.completed_at ? ` · Selesai: ${formatDateId(t.completed_at, timezone)}` : ''}
+                            </p>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {detailTab === 'sessions' && (
+                  <div className="space-y-2.5">
+                    {agentSessions.length === 0 ? (
+                      <p className="text-xs text-zinc-500 py-6 text-center">
+                        Belum ada sesi percakapan Telegram untuk agen ini.
+                      </p>
+                    ) : (
+                      agentSessions.map((s) => (
+                        <div
+                          key={s.id}
+                          className="p-3 rounded-lg bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 space-y-2 text-xs"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-mono text-[11px]">
+                                Chat {s.telegram_chat_id} · User {s.telegram_user_id}
+                              </span>
+                              <span
+                                className={`px-2 py-0.5 rounded-full text-[11px] font-semibold ${
+                                  s.status === 'active'
+                                    ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300'
+                                    : 'bg-zinc-200 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-400'
+                                }`}
+                              >
+                                {s.status}
+                              </span>
+                              <span className="text-[11px] text-zinc-500">{s.message_count} pesan</span>
+                            </div>
+                            {s.status === 'active' && (
+                              <button
+                                type="button"
+                                onClick={() => void handleResetSession(detail.agent.id, s.id)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded border border-zinc-300 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                              >
+                                <RotateCcw className="w-3 h-3" />
+                                <span>Reset Sesi</span>
+                              </button>
+                            )}
+                          </div>
+                          {s.summary && (
+                            <p className="text-[11px] text-zinc-500 italic">Ringkasan: {s.summary}</p>
+                          )}
+                          {s.recentMessages.length > 0 && (
+                            <div className="space-y-1 pt-1 border-t border-zinc-200 dark:border-zinc-800">
+                              {s.recentMessages.map((m, idx) => (
+                                <p key={idx} className="text-[11px] text-zinc-700 dark:text-zinc-300 truncate">
+                                  <strong className="uppercase text-[10px] mr-1.5 text-zinc-500">{m.role}:</strong>
+                                  {m.content}
+                                </p>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      ))
+                    )}
+                  </div>
+                )}
 
                 {detailTab === 'activity' && (
                   <div className="overflow-x-auto">
@@ -1062,23 +1318,58 @@ export function AgentsPage({
                 )}
 
                 {detailTab === 'guide' && (
-                  <div className="space-y-2">
-                    <div className="flex items-center justify-between">
-                      <p className="text-xs text-zinc-500">
-                        Salin panduan ini dan tempel langsung ke percakapan Muse AI / konfigurasi agen Anda.
-                      </p>
-                      <button
-                        type="button"
-                        onClick={() => void handleCopyGuide(detail.agent.id)}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-yellow-400 hover:bg-yellow-300 text-zinc-950"
-                      >
-                        <Copy className="w-3.5 h-3.5" />
-                        <span>Salin Panduan</span>
-                      </button>
+                  <div className="space-y-4">
+                    <div className="space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <p className="text-xs font-semibold">Panduan Muse Connector (Telegram Multi-Agent Router)</p>
+                          <p className="text-[11px] text-zinc-500">
+                            Salin prompt ini untuk menghubungkan agen ke ClipMedia Task Queue (tanpa Bot Token Telegram).
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyConnectorGuide(detail.agent.id)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-yellow-400 hover:bg-yellow-300 text-zinc-950"
+                        >
+                          {copiedConnectorId === detail.agent.id ? (
+                            <Check className="w-3.5 h-3.5" />
+                          ) : (
+                            <Send className="w-3.5 h-3.5" />
+                          )}
+                          <span>
+                            {copiedConnectorId === detail.agent.id
+                              ? 'Panduan Connector Tersalin'
+                              : 'Salin Panduan Connector Muse'}
+                          </span>
+                        </button>
+                      </div>
+                      <pre className="p-4 rounded-xl bg-zinc-950 text-zinc-100 text-[11px] font-mono overflow-x-auto max-h-80 whitespace-pre-wrap border border-zinc-800">
+                        {detail.connectorGuide || 'Memuat panduan connector...'}
+                      </pre>
                     </div>
-                    <pre className="p-4 rounded-xl bg-zinc-950 text-zinc-100 text-[11px] font-mono overflow-x-auto max-h-96 whitespace-pre-wrap border border-zinc-800">
-                      {detail.setupGuide}
-                    </pre>
+
+                    <div className="space-y-2 pt-3 border-t border-zinc-200 dark:border-zinc-800">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <p className="text-xs font-semibold">Panduan REST API Publikasi (Upload & Publish)</p>
+                          <p className="text-[11px] text-zinc-500">
+                            Referensi endpoint upload R2, publish, schedule, dan monitoring job.
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyGuide(detail.agent.id)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-zinc-300 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                        >
+                          <Copy className="w-3.5 h-3.5" />
+                          <span>Salin Panduan REST API</span>
+                        </button>
+                      </div>
+                      <pre className="p-4 rounded-xl bg-zinc-950 text-zinc-100 text-[11px] font-mono overflow-x-auto max-h-80 whitespace-pre-wrap border border-zinc-800">
+                        {detail.setupGuide}
+                      </pre>
+                    </div>
                   </div>
                 )}
               </div>
@@ -1182,6 +1473,33 @@ export function AgentsPage({
                 placeholder="Peran dan tanggung jawab agent ini..."
                 className="w-full px-3 py-2 text-xs rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950"
               />
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-3 rounded-lg bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800">
+              <div>
+                <label className="block text-xs font-medium mb-1">Emoji Identitas Telegram</label>
+                <input
+                  type="text"
+                  maxLength={8}
+                  value={formTgEmoji}
+                  onChange={(e) => setFormTgEmoji(e.target.value)}
+                  placeholder="Contoh: ✂️ atau 🎬 atau 🤖"
+                  className="w-full px-3 py-1.5 text-xs rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium mb-1">Preset Submenu Telegram</label>
+                <select
+                  value={formTgPreset}
+                  onChange={(e) => setFormTgPreset(e.target.value as typeof formTgPreset)}
+                  className="w-full px-3 py-1.5 text-xs rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900"
+                >
+                  <option value="auto">Otomatis dari Nama/Slug</option>
+                  <option value="clipping">Muse Clipping (YouTube & Klip)</option>
+                  <option value="studio_3d">Muse 3D Studio (Cerita, Storyboard & 3D)</option>
+                  <option value="generic">Umum (Custom Agent)</option>
+                </select>
+              </div>
             </div>
 
             <div className="flex flex-wrap gap-4 text-xs">

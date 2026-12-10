@@ -369,3 +369,264 @@ paths:
       responses:
         '200':
           description: Daftar riwayat publikasi
+  /tasks:
+    get:
+      summary: Daftar tugas AI Agent dari Telegram Multi-Agent Router (terisolasi per agen)
+      parameters:
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [pending, claimed, processing, waiting_for_input, waiting_for_approval, completed, failed, cancelled]
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+      responses:
+        '200':
+          description: Daftar tugas milik agen terautentikasi
+        '403':
+          description: API Key belum terikat pada AI Agent
+  /tasks/claim:
+    post:
+      summary: Klaim tugas tertunda berikutnya secara atomik (FOR UPDATE SKIP LOCKED)
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                workerId:
+                  type: string
+                  maxLength: 120
+                leaseSeconds:
+                  type: integer
+                  minimum: 30
+                  maximum: 3600
+                  default: 300
+      responses:
+        '200':
+          description: Tugas yang berhasil diklaim atau task null jika antrean kosong
+  /tasks/{id}:
+    get:
+      summary: Detail tugas AI Agent & status pembatalan (terisolasi per agen)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Detail tugas dan flag cancelled
+        '404':
+          description: Tugas tidak ditemukan atau bukan milik agen ini
+  /tasks/{id}/progress:
+    post:
+      summary: Laporkan progres tugas dan edit pesan progres Telegram secara in-place
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [progressPct, progressMessage]
+              properties:
+                progressPct:
+                  type: number
+                  minimum: 0
+                  maximum: 100
+                progressMessage:
+                  type: string
+                  maxLength: 1000
+                leaseSeconds:
+                  type: integer
+                  minimum: 30
+                  maximum: 3600
+                notifyTelegram:
+                  type: boolean
+                  default: true
+      responses:
+        '200':
+          description: Progres diperbarui
+        '409':
+          description: Tugas sudah dibatalkan atau terminal
+  /tasks/{id}/lease:
+    post:
+      summary: Perpanjang masa sewa (lease) tugas panjang dan catat heartbeat agen
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                leaseSeconds:
+                  type: integer
+                  minimum: 30
+                  maximum: 3600
+                  default: 300
+      responses:
+        '200':
+          description: Lease berhasil diperpanjang
+  /tasks/{id}/request-input:
+    post:
+      summary: Minta masukan tambahan dari pengguna Telegram (status waiting_for_input)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [question]
+              properties:
+                question:
+                  type: string
+                  maxLength: 3500
+      responses:
+        '200':
+          description: Pertanyaan dikirim ke percakapan Telegram pengguna
+  /tasks/{id}/complete:
+    post:
+      summary: Selesaikan tugas dan kirim hasil akhir (+ pratinjau media/tautan publikasi opsional) ke Telegram
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [resultText]
+              properties:
+                resultText:
+                  type: string
+                  maxLength: 12000
+                resultPayload:
+                  type: object
+                  additionalProperties: true
+                notifyTelegram:
+                  type: boolean
+                  default: true
+      responses:
+        '200':
+          description: Tugas selesai dan hasil dikirim ke Telegram
+  /tasks/{id}/fail:
+    post:
+      summary: Laporkan kegagalan tugas (dengan opsi retry otomatis jika retryable=true)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [errorMessage]
+              properties:
+                errorCode:
+                  type: string
+                  maxLength: 120
+                errorMessage:
+                  type: string
+                  maxLength: 2000
+                retryable:
+                  type: boolean
+                  default: false
+                notifyTelegram:
+                  type: boolean
+                  default: true
+      responses:
+        '200':
+          description: Kegagalan dicatat dan notifikasi dikirim ke Telegram
+  /tasks/{id}/approval:
+    post:
+      summary: Kirim kartu persetujuan publikasi terikat hash SHA-256 ke Telegram pengguna
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [mediaAssetId]
+              properties:
+                mediaAssetId:
+                  type: string
+                  format: uuid
+                caption:
+                  type: string
+                  maxLength: 5000
+                hashtags:
+                  oneOf:
+                    - type: string
+                    - type: array
+                      items:
+                        type: string
+                accountIds:
+                  type: array
+                  items:
+                    type: string
+                    format: uuid
+                accountGroupIds:
+                  type: array
+                  items:
+                    type: string
+                    format: uuid
+                scheduleMode:
+                  type: string
+                  enum: [now, scheduled]
+                  default: now
+                scheduledAt:
+                  type: string
+                  format: date-time
+                privacyStatus:
+                  type: string
+                  enum: [public, unlisted, private, followers_only]
+                  default: public
+      responses:
+        '201':
+          description: Kartu persetujuan dibuat dan dikirim ke Telegram
+        '403':
+          description: Media atau akun tujuan berada di luar izin agen

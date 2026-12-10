@@ -64,11 +64,29 @@ import {
   archiveWorkspaceAgent,
   createWorkspaceAgent,
   generateAgentSetupGuide,
+  generateMuseConnectorGuide,
   getWorkspaceAgentDetail,
   listWorkspaceAgents,
   sanitizeAgentError,
   updateWorkspaceAgent,
 } from '../agents.ts';
+import {
+  cancelAgentTask,
+  getAgentTaskSummaryCounts,
+  listAgentConversationSessions,
+  listAgentTasks,
+  resetConversationSession,
+  retryAgentTaskAdmin,
+} from '../agentTasks.ts';
+import {
+  activateTelegramRouterWebhook,
+  deactivateTelegramRouterWebhook,
+  generateTelegramWebhookSecret,
+  getTelegramRouterPublicConfig,
+  getTelegramWebhookInfo,
+  handleIncomingTelegramWebhookUpdate,
+  saveTelegramRouterConfig,
+} from '../telegramRouter.ts';
 import {
   deriveInternalTitle,
   normalizeAndDeduplicateHashtags,
@@ -109,6 +127,7 @@ import {
   persistNewPostAndJobsAuthoritative,
   refreshAccountGroupsFromSupabase,
   refreshAgentsFromSupabase,
+  refreshAgentTasksFromSupabase,
   refreshMediaAssetsFromSupabase,
   refreshPublishJobsFromSupabase,
   refreshSingleMediaAssetFromSupabase,
@@ -1322,6 +1341,47 @@ export function createAppRouter(): express.Router {
     res.setHeader('Content-Length', String(totalSize));
     fs.createReadStream(localPath).pipe(res);
   });
+
+  // =========================================================================
+  // PUBLIC TELEGRAM MULTI-AGENT ROUTER WEBHOOK (AUTHENTICATED VIA SECRET TOKEN)
+  // Inactive by default until explicitly activated by Super Admin.
+  // =========================================================================
+  const handleTelegramWebhookRoute = async (req: Request, res: Response) => {
+    const requestedWsId = typeof req.params.workspaceId === 'string' ? req.params.workspaceId.trim() : '';
+    let workspaceId = requestedWsId;
+    if (!workspaceId) {
+      const primary = db
+        .prepare(`SELECT id FROM workspaces WHERE archived_at IS NULL ORDER BY is_primary DESC, created_at ASC LIMIT 1`)
+        .get() as { id: string } | undefined;
+      workspaceId = primary?.id || '';
+    }
+    if (!workspaceId) {
+      res.status(404).json({ ok: false, error: 'Workspace tidak ditemukan.' });
+      return;
+    }
+
+    const secretHeader =
+      typeof req.headers['x-telegram-bot-api-secret-token'] === 'string'
+        ? req.headers['x-telegram-bot-api-secret-token']
+        : undefined;
+
+    try {
+      const result = await handleIncomingTelegramWebhookUpdate({
+        workspaceId,
+        secretTokenHeader: secretHeader,
+        update: req.body,
+      });
+      res.status(result.httpStatus).json(result);
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Gagal memproses pembaruan webhook Telegram.',
+      });
+    }
+  };
+
+  router.post('/telegram/webhook/:workspaceId', handleTelegramWebhookRoute);
+  router.post('/telegram/webhook', handleTelegramWebhookRoute);
 
   // =========================================================================
   // PROTECTED WORKSPACE ROUTES
@@ -5073,6 +5133,7 @@ export function createAppRouter(): express.Router {
     allowedAccountIds: z.array(z.string().uuid()).optional().default([]),
     permissions: z.array(z.enum(ALLOWED_API_KEY_SCOPES)).min(1).optional(),
     approvalRequired: z.boolean().optional().default(true),
+    telegramRoutingMetadata: z.record(z.string(), z.unknown()).optional(),
   });
 
   const agentUpdateSchema = z.object({
@@ -5086,6 +5147,7 @@ export function createAppRouter(): express.Router {
     allowedAccountIds: z.array(z.string().uuid()).optional(),
     permissions: z.array(z.enum(ALLOWED_API_KEY_SCOPES)).min(1).optional(),
     approvalRequired: z.boolean().optional(),
+    telegramRoutingMetadata: z.record(z.string(), z.unknown()).optional(),
   });
 
   router.get('/agents', async (req: AuthedRequest, res) => {
@@ -5136,6 +5198,7 @@ export function createAppRouter(): express.Router {
         allowedAccountIds: parsed.data.allowedAccountIds,
         permissions: parsed.data.permissions,
         approvalRequired: parsed.data.approvalRequired,
+        telegramRoutingMetadata: parsed.data.telegramRoutingMetadata,
       });
       if (!result.ok) {
         res.status(result.httpStatus).json({ error: result.error, errorCode: result.errorCode });
@@ -5194,6 +5257,7 @@ export function createAppRouter(): express.Router {
         allowedAccountIds: parsed.data.allowedAccountIds,
         permissions: parsed.data.permissions,
         approvalRequired: parsed.data.approvalRequired,
+        telegramRoutingMetadata: parsed.data.telegramRoutingMetadata,
       });
       if (!result.ok) {
         res.status(result.httpStatus).json({ error: result.error, errorCode: result.errorCode });
@@ -5886,6 +5950,158 @@ export function createAppRouter(): express.Router {
     } catch (err) {
       sendRouteError(res, err, 'Gagal menghapus template caption di Supabase.');
     }
+  });
+
+  // =========================================================================
+  // PHASE 3: TELEGRAM MULTI-AGENT ROUTER & AGENT TASK QUEUE ADMIN ROUTES
+  // =========================================================================
+
+  router.get('/telegram/router', async (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    const config = await getTelegramRouterPublicConfig(wsId, getPreviewOrigin(req));
+    const taskCounts = getAgentTaskSummaryCounts(wsId);
+    res.json({ config, taskCounts });
+  });
+
+  router.put('/telegram/router', async (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    const schema = z.object({
+      isEnabled: z.boolean().optional(),
+      allowedChatIds: z.array(z.string().max(64)).optional(),
+      allowedUserIds: z.array(z.string().max(64)).optional(),
+      defaultAgentId: z.string().uuid().nullable().optional(),
+      contextMessageLimit: z.number().int().min(2).max(50).optional(),
+      approvalTtlMinutes: z.number().int().min(5).max(1440).optional(),
+      taskLeaseSeconds: z.number().int().min(30).max(3600).optional(),
+      maxTaskAttempts: z.number().int().min(1).max(10).optional(),
+      webhookUrl: z.string().max(400).nullable().optional(),
+    });
+    const parsed = schema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Konfigurasi Telegram Router tidak valid.', details: parsed.error.flatten() });
+      return;
+    }
+    const config = await saveTelegramRouterConfig(wsId, parsed.data);
+    res.json({ ok: true, config });
+  });
+
+  router.post('/telegram/router/generate-secret', async (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    const out = await generateTelegramWebhookSecret(wsId);
+    res.json({ ok: true, webhookSecretMasked: out.webhookSecretMasked, config: out.config });
+  });
+
+  router.get('/telegram/router/webhook-info', async (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    const info = await getTelegramWebhookInfo(wsId);
+    if (!info.ok) {
+      res.status(400).json({ ok: false, error: info.error });
+      return;
+    }
+    res.json({ ok: true, info: info.info });
+  });
+
+  router.post('/telegram/router/activate-webhook', async (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    const out = await activateTelegramRouterWebhook(wsId, getPreviewOrigin(req));
+    if (!out.ok) {
+      res.status(400).json({ ok: false, error: out.error });
+      return;
+    }
+    res.json({ ok: true, webhookUrl: out.webhookUrl, config: out.config });
+  });
+
+  router.post('/telegram/router/deactivate-webhook', async (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    const deleteRemoteWebhook = req.body?.deleteRemoteWebhook !== false;
+    const out = await deactivateTelegramRouterWebhook(wsId, { deleteRemoteWebhook });
+    if (!out.ok) {
+      res.status(400).json({ ok: false, error: out.error });
+      return;
+    }
+    res.json({ ok: true, config: out.config });
+  });
+
+  router.post('/telegram/router/simulate-update', async (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    const result = await handleIncomingTelegramWebhookUpdate({
+      workspaceId: wsId,
+      secretTokenHeader: undefined,
+      update: req.body,
+      skipSecretCheck: true,
+    });
+    res.status(result.httpStatus).json(result);
+  });
+
+  router.get('/agents/:id/tasks', async (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    const agentId = req.params.id;
+    await refreshAgentTasksFromSupabase(wsId, agentId);
+    const status = typeof req.query.status === 'string' ? req.query.status : undefined;
+    const limit = Math.max(1, Math.min(200, Number(req.query.limit) || 50));
+    const tasks = listAgentTasks({ workspaceId: wsId, agentId, status, limit });
+    const counts = getAgentTaskSummaryCounts(wsId, agentId);
+    res.json({ tasks, counts });
+  });
+
+  router.post('/agents/:id/tasks/:taskId/retry', async (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    const result = await retryAgentTaskAdmin({ workspaceId: wsId, taskId: req.params.taskId });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({ ok: true, task: result.task });
+  });
+
+  router.post('/agents/:id/tasks/:taskId/cancel', async (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    const reason = typeof req.body?.reason === 'string' ? req.body.reason : 'Dibatalkan oleh Super Admin';
+    const result = await cancelAgentTask({
+      workspaceId: wsId,
+      taskId: req.params.taskId,
+      agentId: req.params.id,
+      reason,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({ ok: true, task: result.task });
+  });
+
+  router.get('/agents/:id/sessions', async (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    const agentId = req.params.id;
+    await refreshAgentTasksFromSupabase(wsId, agentId);
+    const sessions = await listAgentConversationSessions(wsId, agentId, 50);
+    res.json({ sessions });
+  });
+
+  router.post('/agents/:id/sessions/:sessionId/reset', async (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    const out = await resetConversationSession({
+      workspaceId: wsId,
+      sessionId: req.params.sessionId,
+      agentId: req.params.id,
+    });
+    res.json({ ok: true, resetCount: out.resetCount, newSession: out.newSession });
+  });
+
+  router.get('/agents/:id/connector-guide', async (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    const apiBaseUrl = `${getTrustedProductionUrl(wsId) || getPreviewOrigin(req)}/api/v1`;
+    const detail = await getWorkspaceAgentDetail({
+      workspaceId: wsId,
+      agentId: req.params.id,
+      apiBaseUrl,
+    });
+    if (!detail.ok) {
+      res.status(detail.httpStatus).json({ error: detail.error });
+      return;
+    }
+    const connectorGuide = generateMuseConnectorGuide({ agent: detail.agent, apiBaseUrl });
+    res.json({ ok: true, agentName: detail.agent.name, connectorGuide });
   });
 
   return router;

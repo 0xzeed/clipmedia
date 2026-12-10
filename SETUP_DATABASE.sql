@@ -1128,7 +1128,282 @@ create policy "Workspace scoped ai_agents" on public.ai_agents
   with check (public.is_super_admin() and workspace_id = public.current_workspace_id());
 
 -- ----------------------------------------------------------------------------
--- 14. OPSIONAL: PENJADWALAN CRON OTOMATIS (pg_cron / pg_net)
+-- 14. PHASE 3: TELEGRAM MULTI-AGENT ROUTER & PERSISTENT AGENT TASK QUEUE
+-- ----------------------------------------------------------------------------
+create table if not exists public.telegram_router_configs (
+  workspace_id uuid primary key references public.workspaces(id) on delete cascade,
+  is_enabled boolean not null default false,
+  webhook_secret_encrypted text,
+  webhook_secret_masked text,
+  webhook_secret_hash text,
+  webhook_url text,
+  webhook_registered boolean not null default false,
+  webhook_registered_at timestamptz,
+  allowed_chat_ids text[] not null default '{}',
+  allowed_user_ids text[] not null default '{}',
+  default_agent_id uuid references public.ai_agents(id) on delete set null,
+  context_message_limit integer not null default 12 check (context_message_limit between 2 and 50),
+  approval_ttl_minutes integer not null default 60 check (approval_ttl_minutes between 5 and 1440),
+  task_lease_seconds integer not null default 300 check (task_lease_seconds between 30 and 3600),
+  max_task_attempts integer not null default 3 check (max_task_attempts between 1 and 10),
+  last_update_id bigint,
+  last_update_at timestamptz,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+drop trigger if exists trg_telegram_router_configs_updated_at on public.telegram_router_configs;
+create trigger trg_telegram_router_configs_updated_at
+  before update on public.telegram_router_configs
+  for each row execute function public.set_updated_at();
+
+create table if not exists public.telegram_update_dedup (
+  workspace_id uuid not null references public.workspaces(id) on delete cascade,
+  update_id bigint not null,
+  chat_id text,
+  telegram_user_id text,
+  update_type text not null default 'message',
+  processed_at timestamptz not null default now(),
+  primary key (workspace_id, update_id)
+);
+
+create index if not exists idx_telegram_update_dedup_processed
+  on public.telegram_update_dedup (workspace_id, processed_at desc);
+
+create table if not exists public.telegram_conversation_sessions (
+  id uuid primary key default gen_random_uuid(),
+  workspace_id uuid not null references public.workspaces(id) on delete cascade,
+  telegram_chat_id text not null,
+  telegram_user_id text not null,
+  agent_id uuid not null references public.ai_agents(id) on delete cascade,
+  status text not null default 'active' check (status in ('active', 'reset', 'archived')),
+  summary text not null default '',
+  message_count integer not null default 0,
+  last_message_at timestamptz,
+  metadata jsonb not null default '{}'::jsonb,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create unique index if not exists uq_tg_conv_session_active
+  on public.telegram_conversation_sessions (workspace_id, telegram_chat_id, telegram_user_id, agent_id)
+  where status = 'active';
+
+create index if not exists idx_tg_conv_sessions_agent
+  on public.telegram_conversation_sessions (workspace_id, agent_id, status, updated_at desc);
+
+drop trigger if exists trg_tg_conv_sessions_updated_at on public.telegram_conversation_sessions;
+create trigger trg_tg_conv_sessions_updated_at
+  before update on public.telegram_conversation_sessions
+  for each row execute function public.set_updated_at();
+
+create table if not exists public.telegram_chat_states (
+  workspace_id uuid not null references public.workspaces(id) on delete cascade,
+  telegram_chat_id text not null,
+  telegram_user_id text not null,
+  active_agent_id uuid references public.ai_agents(id) on delete set null,
+  active_session_id uuid references public.telegram_conversation_sessions(id) on delete set null,
+  pending_action text,
+  last_menu_message_id bigint,
+  updated_at timestamptz not null default now(),
+  primary key (workspace_id, telegram_chat_id, telegram_user_id)
+);
+
+create table if not exists public.telegram_conversation_messages (
+  id uuid primary key default gen_random_uuid(),
+  workspace_id uuid not null references public.workspaces(id) on delete cascade,
+  session_id uuid not null references public.telegram_conversation_sessions(id) on delete cascade,
+  agent_id uuid not null references public.ai_agents(id) on delete cascade,
+  role text not null check (role in ('user', 'agent', 'system')),
+  content text not null default '',
+  telegram_chat_id text,
+  telegram_message_id bigint,
+  reply_to_message_id bigint,
+  task_id uuid,
+  attachments jsonb not null default '[]'::jsonb,
+  metadata jsonb not null default '{}'::jsonb,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists idx_tg_conv_msgs_session
+  on public.telegram_conversation_messages (session_id, created_at desc);
+
+create index if not exists idx_tg_conv_msgs_reply_lookup
+  on public.telegram_conversation_messages (workspace_id, telegram_chat_id, telegram_message_id)
+  where telegram_message_id is not null;
+
+create table if not exists public.agent_tasks (
+  id uuid primary key default gen_random_uuid(),
+  workspace_id uuid not null references public.workspaces(id) on delete cascade,
+  agent_id uuid not null references public.ai_agents(id) on delete cascade,
+  session_id uuid references public.telegram_conversation_sessions(id) on delete set null,
+  source text not null default 'telegram' check (source in ('telegram', 'admin_ui', 'api', 'system')),
+  task_type text not null default 'chat',
+  telegram_chat_id text,
+  telegram_user_id text,
+  telegram_message_id bigint,
+  telegram_progress_message_id bigint,
+  instruction text not null,
+  attachments jsonb not null default '[]'::jsonb,
+  context_snapshot jsonb not null default '[]'::jsonb,
+  status text not null default 'pending' check (
+    status in ('pending', 'claimed', 'processing', 'waiting_for_input', 'waiting_for_approval', 'completed', 'failed', 'cancelled')
+  ),
+  priority integer not null default 50 check (priority between 1 and 100),
+  attempt_count integer not null default 0,
+  max_attempts integer not null default 3 check (max_attempts between 1 and 10),
+  claimed_by text,
+  claimed_at timestamptz,
+  lease_expires_at timestamptz,
+  progress_pct integer not null default 0 check (progress_pct between 0 and 100),
+  progress_message text,
+  result_text text,
+  result_payload jsonb not null default '{}'::jsonb,
+  error_code text,
+  error_message text,
+  idempotency_key text,
+  started_at timestamptz,
+  completed_at timestamptz,
+  cancelled_at timestamptz,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create unique index if not exists uq_agent_tasks_idempotency
+  on public.agent_tasks (workspace_id, idempotency_key)
+  where idempotency_key is not null;
+
+create index if not exists idx_agent_tasks_claim_queue
+  on public.agent_tasks (workspace_id, agent_id, status, priority desc, created_at asc);
+
+create index if not exists idx_agent_tasks_lease_expiry
+  on public.agent_tasks (workspace_id, agent_id, lease_expires_at)
+  where status in ('claimed', 'processing');
+
+drop trigger if exists trg_agent_tasks_updated_at on public.agent_tasks;
+create trigger trg_agent_tasks_updated_at
+  before update on public.agent_tasks
+  for each row execute function public.set_updated_at();
+
+create table if not exists public.telegram_publishing_approvals (
+  id uuid primary key default gen_random_uuid(),
+  workspace_id uuid not null references public.workspaces(id) on delete cascade,
+  agent_id uuid not null references public.ai_agents(id) on delete cascade,
+  task_id uuid references public.agent_tasks(id) on delete set null,
+  media_asset_id uuid not null references public.media_assets(id) on delete restrict,
+  telegram_chat_id text not null,
+  telegram_user_id text,
+  telegram_message_id bigint,
+  caption text not null default '',
+  hashtags text not null default '',
+  account_ids uuid[] not null default '{}',
+  schedule_mode text not null default 'now' check (schedule_mode in ('now', 'scheduled')),
+  scheduled_at timestamptz,
+  privacy_status text not null default 'public',
+  payload_hash text not null,
+  status text not null default 'pending' check (status in ('pending', 'approved', 'rejected', 'expired', 'failed')),
+  expires_at timestamptz not null,
+  decided_by_telegram_user_id text,
+  decided_at timestamptz,
+  post_id uuid references public.posts(id) on delete set null,
+  error_message text,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists idx_tg_approvals_ws_status
+  on public.telegram_publishing_approvals (workspace_id, status, expires_at);
+
+drop trigger if exists trg_tg_approvals_updated_at on public.telegram_publishing_approvals;
+create trigger trg_tg_approvals_updated_at
+  before update on public.telegram_publishing_approvals
+  for each row execute function public.set_updated_at();
+
+create or replace function public.claim_next_agent_task(
+  p_workspace_id uuid,
+  p_agent_id uuid,
+  p_worker_id text,
+  p_lease_seconds integer default 300
+)
+returns setof public.agent_tasks
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_task_id uuid;
+  v_lease_secs integer := greatest(30, least(coalesce(p_lease_seconds, 300), 3600));
+begin
+  select t.id into v_task_id
+  from public.agent_tasks t
+  where t.workspace_id = p_workspace_id
+    and t.agent_id = p_agent_id
+    and (
+      t.status = 'pending'
+      or (
+        t.status in ('claimed', 'processing')
+        and t.lease_expires_at is not null
+        and t.lease_expires_at <= now()
+        and t.attempt_count < t.max_attempts
+      )
+    )
+  order by t.priority desc, t.created_at asc
+  for update skip locked
+  limit 1;
+
+  if v_task_id is null then
+    return;
+  end if;
+
+  return query
+  update public.agent_tasks
+  set
+    status = 'claimed',
+    claimed_by = coalesce(nullif(btrim(p_worker_id), ''), 'agent-worker'),
+    claimed_at = now(),
+    started_at = coalesce(started_at, now()),
+    lease_expires_at = now() + make_interval(secs => v_lease_secs),
+    attempt_count = attempt_count + 1,
+    updated_at = now()
+  where id = v_task_id
+  returning *;
+end;
+$$;
+
+do $$
+declare
+  tbl text;
+begin
+  for tbl in
+    select unnest(array[
+      'telegram_router_configs',
+      'telegram_update_dedup',
+      'telegram_conversation_sessions',
+      'telegram_chat_states',
+      'telegram_conversation_messages',
+      'agent_tasks',
+      'telegram_publishing_approvals'
+    ])
+  loop
+    execute format('revoke all on table public.%I from public, anon, authenticated', tbl);
+    execute format('grant all on table public.%I to service_role', tbl);
+    execute format('grant select, insert, update, delete on table public.%I to authenticated', tbl);
+    execute format('alter table public.%I enable row level security', tbl);
+    execute format('drop policy if exists "Workspace scoped %s" on public.%I', tbl, tbl);
+    execute format(
+      'create policy "Workspace scoped %s" on public.%I for all to authenticated ' ||
+      'using (public.is_super_admin() and workspace_id = public.current_workspace_id()) ' ||
+      'with check (public.is_super_admin() and workspace_id = public.current_workspace_id())',
+      tbl, tbl
+    );
+  end loop;
+end $$;
+
+revoke all on function public.claim_next_agent_task(uuid, uuid, text, integer) from public, anon, authenticated;
+grant execute on function public.claim_next_agent_task(uuid, uuid, text, integer) to service_role;
+
+-- ----------------------------------------------------------------------------
+-- 15. OPSIONAL: PENJADWALAN CRON OTOMATIS (pg_cron / pg_net)
 -- ----------------------------------------------------------------------------
 -- Jika Anda mengaktifkan ekstensi pg_cron di Supabase Dashboard:
 --   select cron.schedule(

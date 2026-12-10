@@ -517,6 +517,176 @@ export function initDatabase(): void {
     );
 
     CREATE INDEX IF NOT EXISTS idx_telegram_logs_ws_created ON telegram_notification_logs (workspace_id, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS telegram_router_configs (
+      workspace_id TEXT PRIMARY KEY,
+      is_enabled INTEGER NOT NULL DEFAULT 0,
+      webhook_secret_encrypted TEXT,
+      webhook_secret_masked TEXT,
+      webhook_secret_hash TEXT,
+      webhook_url TEXT,
+      webhook_registered INTEGER NOT NULL DEFAULT 0,
+      webhook_registered_at TEXT,
+      allowed_chat_ids_json TEXT NOT NULL DEFAULT '[]',
+      allowed_user_ids_json TEXT NOT NULL DEFAULT '[]',
+      default_agent_id TEXT,
+      context_message_limit INTEGER NOT NULL DEFAULT 12,
+      approval_ttl_minutes INTEGER NOT NULL DEFAULT 60,
+      task_lease_seconds INTEGER NOT NULL DEFAULT 300,
+      max_task_attempts INTEGER NOT NULL DEFAULT 3,
+      last_update_id INTEGER,
+      last_update_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS telegram_update_dedup (
+      workspace_id TEXT NOT NULL,
+      update_id INTEGER NOT NULL,
+      chat_id TEXT,
+      telegram_user_id TEXT,
+      update_type TEXT NOT NULL DEFAULT 'message',
+      processed_at TEXT NOT NULL,
+      PRIMARY KEY (workspace_id, update_id),
+      FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS telegram_conversation_sessions (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      telegram_chat_id TEXT NOT NULL,
+      telegram_user_id TEXT NOT NULL,
+      agent_id TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'active',
+      summary TEXT NOT NULL DEFAULT '',
+      message_count INTEGER NOT NULL DEFAULT 0,
+      last_message_at TEXT,
+      metadata_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE,
+      FOREIGN KEY (agent_id) REFERENCES ai_agents(id) ON DELETE CASCADE
+    );
+
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_tg_conv_session_active
+      ON telegram_conversation_sessions (workspace_id, telegram_chat_id, telegram_user_id, agent_id)
+      WHERE status = 'active';
+    CREATE INDEX IF NOT EXISTS idx_tg_conv_sessions_agent
+      ON telegram_conversation_sessions (workspace_id, agent_id, status, updated_at DESC);
+
+    CREATE TABLE IF NOT EXISTS telegram_chat_states (
+      workspace_id TEXT NOT NULL,
+      telegram_chat_id TEXT NOT NULL,
+      telegram_user_id TEXT NOT NULL,
+      active_agent_id TEXT,
+      active_session_id TEXT,
+      pending_action TEXT,
+      last_menu_message_id INTEGER,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (workspace_id, telegram_chat_id, telegram_user_id),
+      FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS telegram_conversation_messages (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      session_id TEXT NOT NULL,
+      agent_id TEXT NOT NULL,
+      role TEXT NOT NULL,
+      content TEXT NOT NULL DEFAULT '',
+      telegram_chat_id TEXT,
+      telegram_message_id INTEGER,
+      reply_to_message_id INTEGER,
+      task_id TEXT,
+      attachments_json TEXT NOT NULL DEFAULT '[]',
+      metadata_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE,
+      FOREIGN KEY (session_id) REFERENCES telegram_conversation_sessions(id) ON DELETE CASCADE,
+      FOREIGN KEY (agent_id) REFERENCES ai_agents(id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_tg_conv_msgs_session
+      ON telegram_conversation_messages (session_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_tg_conv_msgs_reply_lookup
+      ON telegram_conversation_messages (workspace_id, telegram_chat_id, telegram_message_id);
+
+    CREATE TABLE IF NOT EXISTS agent_tasks (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      agent_id TEXT NOT NULL,
+      session_id TEXT,
+      source TEXT NOT NULL DEFAULT 'telegram',
+      task_type TEXT NOT NULL DEFAULT 'chat',
+      telegram_chat_id TEXT,
+      telegram_user_id TEXT,
+      telegram_message_id INTEGER,
+      telegram_progress_message_id INTEGER,
+      instruction TEXT NOT NULL,
+      attachments_json TEXT NOT NULL DEFAULT '[]',
+      context_snapshot_json TEXT NOT NULL DEFAULT '[]',
+      status TEXT NOT NULL DEFAULT 'pending',
+      priority INTEGER NOT NULL DEFAULT 50,
+      attempt_count INTEGER NOT NULL DEFAULT 0,
+      max_attempts INTEGER NOT NULL DEFAULT 3,
+      claimed_by TEXT,
+      claimed_at TEXT,
+      lease_expires_at TEXT,
+      progress_pct INTEGER NOT NULL DEFAULT 0,
+      progress_message TEXT,
+      result_text TEXT,
+      result_payload_json TEXT NOT NULL DEFAULT '{}',
+      error_code TEXT,
+      error_message TEXT,
+      idempotency_key TEXT,
+      started_at TEXT,
+      completed_at TEXT,
+      cancelled_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE,
+      FOREIGN KEY (agent_id) REFERENCES ai_agents(id) ON DELETE CASCADE
+    );
+
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_agent_tasks_idempotency
+      ON agent_tasks (workspace_id, idempotency_key)
+      WHERE idempotency_key IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_agent_tasks_claim_queue
+      ON agent_tasks (workspace_id, agent_id, status, priority DESC, created_at ASC);
+    CREATE INDEX IF NOT EXISTS idx_agent_tasks_session
+      ON agent_tasks (session_id, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS telegram_publishing_approvals (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      agent_id TEXT NOT NULL,
+      task_id TEXT,
+      media_asset_id TEXT NOT NULL,
+      telegram_chat_id TEXT NOT NULL,
+      telegram_user_id TEXT,
+      telegram_message_id INTEGER,
+      caption TEXT NOT NULL DEFAULT '',
+      hashtags TEXT NOT NULL DEFAULT '',
+      account_ids_json TEXT NOT NULL DEFAULT '[]',
+      schedule_mode TEXT NOT NULL DEFAULT 'now',
+      scheduled_at TEXT,
+      privacy_status TEXT NOT NULL DEFAULT 'public',
+      payload_hash TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending',
+      expires_at TEXT NOT NULL,
+      decided_by_telegram_user_id TEXT,
+      decided_at TEXT,
+      post_id TEXT,
+      error_message TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE,
+      FOREIGN KEY (agent_id) REFERENCES ai_agents(id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_tg_approvals_ws_status
+      ON telegram_publishing_approvals (workspace_id, status, expires_at);
   `);
 
   const appSettingsCols = db.prepare(`PRAGMA table_info(app_settings)`).all() as Array<{ name: string }>;
