@@ -2,9 +2,17 @@ import crypto from 'node:crypto';
 import { db, newId, nowIso, normalizeUtcIso } from './db.ts';
 import { createSupabaseAdminClient, sanitizeSupabaseErrorMessage } from './supabase.ts';
 import {
+  ensureApiKeyRuntimeHydrated,
+  ensureApprovalContextHydrated,
+  ensureWorkspaceBaselineHydrated,
   hydrateAgentTaskLocally,
+  hydrateTelegramConversationMessageLocally,
+  hydrateTelegramPublishingApprovalLocally,
   hydrateTelegramSessionLocally,
   persistNewPostAndJobsAuthoritative,
+  refreshAgentsFromSupabase,
+  refreshAgentTasksFromSupabase,
+  refreshSingleMediaAssetFromSupabase,
 } from './sync.ts';
 import {
   getWorkspaceAgent,
@@ -236,18 +244,20 @@ function mapApprovalRow(raw: Record<string, unknown>): TelegramPublishingApprova
   };
 }
 
-async function mirrorRowToSupabase(
-  table: string,
-  payload: Record<string, unknown>,
-  onConflict = 'id'
-): Promise<void> {
-  const admin = createSupabaseAdminClient();
-  if (!admin) return;
+function mirrorLocallyWithoutFk(fn: () => void): void {
+  db.exec('PRAGMA foreign_keys = OFF;');
   try {
-    await admin.from(table).upsert([payload], { onConflict });
-  } catch {
-    // Graceful when Migration 008 is not yet applied
+    fn();
+  } finally {
+    db.exec('PRAGMA foreign_keys = ON;');
   }
+}
+
+function timingSafeTokenEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
 }
 
 // ============================================================================
@@ -262,22 +272,73 @@ export async function getOrCreateConversationSession(params: {
 }): Promise<TelegramConversationSessionRecord> {
   const admin = createSupabaseAdminClient();
   if (admin) {
-    try {
-      const { data } = await admin
-        .from('telegram_conversation_sessions')
-        .select('*')
-        .eq('workspace_id', params.workspaceId)
-        .eq('telegram_chat_id', params.chatId)
-        .eq('telegram_user_id', params.userId)
-        .eq('agent_id', params.agentId)
-        .eq('status', 'active')
-        .maybeSingle();
-      if (data) {
-        hydrateTelegramSessionLocally(data as Record<string, unknown>);
-        return mapSessionRow(data as Record<string, unknown>);
+    const { data, error } = await admin
+      .from('telegram_conversation_sessions')
+      .select('*')
+      .eq('workspace_id', params.workspaceId)
+      .eq('telegram_chat_id', params.chatId)
+      .eq('telegram_user_id', params.userId)
+      .eq('agent_id', params.agentId)
+      .eq('status', 'active')
+      .order('updated_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    if (error && (error as { code?: string }).code !== '42P01') {
+      throw new Error(`Gagal membaca sesi percakapan dari Supabase: ${sanitizeSupabaseErrorMessage(error.message)}`);
+    }
+    if (data) {
+      mirrorLocallyWithoutFk(() => hydrateTelegramSessionLocally(data as Record<string, unknown>));
+      return mapSessionRow(data as Record<string, unknown>);
+    }
+
+    const id = newId();
+    const ts = nowIso();
+    const remotePayload = {
+      id,
+      workspace_id: params.workspaceId,
+      telegram_chat_id: params.chatId,
+      telegram_user_id: params.userId,
+      agent_id: params.agentId,
+      status: 'active',
+      summary: '',
+      message_count: 0,
+      last_message_at: ts,
+      metadata: {},
+      created_at: ts,
+      updated_at: ts,
+    };
+
+    const { data: inserted, error: insertErr } = await admin
+      .from('telegram_conversation_sessions')
+      .insert(remotePayload)
+      .select('*')
+      .single();
+
+    if (insertErr) {
+      // Handle concurrent session creation across serverless instances (unique active session constraint)
+      if ((insertErr as { code?: string }).code === '23505') {
+        const { data: raced } = await admin
+          .from('telegram_conversation_sessions')
+          .select('*')
+          .eq('workspace_id', params.workspaceId)
+          .eq('telegram_chat_id', params.chatId)
+          .eq('telegram_user_id', params.userId)
+          .eq('agent_id', params.agentId)
+          .eq('status', 'active')
+          .order('updated_at', { ascending: false })
+          .limit(1)
+          .maybeSingle();
+        if (raced) {
+          mirrorLocallyWithoutFk(() => hydrateTelegramSessionLocally(raced as Record<string, unknown>));
+          return mapSessionRow(raced as Record<string, unknown>);
+        }
       }
-    } catch {
-      // fallback to local
+      if ((insertErr as { code?: string }).code !== '42P01') {
+        throw new Error(`Gagal menyimpan sesi percakapan baru ke Supabase: ${sanitizeSupabaseErrorMessage(insertErr.message)}`);
+      }
+    } else if (inserted) {
+      mirrorLocallyWithoutFk(() => hydrateTelegramSessionLocally(inserted as Record<string, unknown>));
+      return mapSessionRow(inserted as Record<string, unknown>);
     }
   }
 
@@ -297,26 +358,13 @@ export async function getOrCreateConversationSession(params: {
 
   const id = newId();
   const ts = nowIso();
-  db.prepare(
-    `INSERT INTO telegram_conversation_sessions (
-      id, workspace_id, telegram_chat_id, telegram_user_id, agent_id,
-      status, summary, message_count, last_message_at, metadata_json, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, 'active', '', 0, ?, '{}', ?, ?)`
-  ).run(id, params.workspaceId, params.chatId, params.userId, params.agentId, ts, ts, ts);
-
-  await mirrorRowToSupabase('telegram_conversation_sessions', {
-    id,
-    workspace_id: params.workspaceId,
-    telegram_chat_id: params.chatId,
-    telegram_user_id: params.userId,
-    agent_id: params.agentId,
-    status: 'active',
-    summary: '',
-    message_count: 0,
-    last_message_at: ts,
-    metadata: {},
-    created_at: ts,
-    updated_at: ts,
+  mirrorLocallyWithoutFk(() => {
+    db.prepare(
+      `INSERT INTO telegram_conversation_sessions (
+        id, workspace_id, telegram_chat_id, telegram_user_id, agent_id,
+        status, summary, message_count, last_message_at, metadata_json, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, 'active', '', 0, ?, '{}', ?, ?)`
+    ).run(id, params.workspaceId, params.chatId, params.userId, params.agentId, ts, ts, ts);
   });
 
   return {
@@ -353,97 +401,127 @@ export async function appendConversationMessage(params: {
   const ts = nowIso();
   const attachments = params.attachments || [];
   const metadata = params.metadata || {};
-
-  db.prepare(
-    `INSERT INTO telegram_conversation_messages (
-      id, workspace_id, session_id, agent_id, role, content,
-      telegram_chat_id, telegram_message_id, reply_to_message_id, task_id,
-      attachments_json, metadata_json, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    id,
-    params.workspaceId,
-    params.sessionId,
-    params.agentId,
-    params.role,
-    params.content,
-    params.chatId ?? null,
-    params.telegramMessageId ?? null,
-    params.replyToMessageId ?? null,
-    params.taskId ?? null,
-    JSON.stringify(attachments),
-    JSON.stringify(metadata),
-    ts
-  );
-
-  // Update session counters & rolling summary if message_count exceeds contextLimit (token efficiency)
   const limit = Math.max(2, Math.min(50, params.contextLimit ?? 12));
-  const sessionRow = db
-    .prepare(`SELECT message_count, summary FROM telegram_conversation_sessions WHERE id = ?`)
-    .get(params.sessionId) as { message_count: number; summary: string } | undefined;
-
-  const nextCount = (sessionRow?.message_count ?? 0) + 1;
-  let nextSummary = sessionRow?.summary || '';
-  if (nextCount > limit) {
-    const olderMsgs = db
-      .prepare(
-        `SELECT role, content FROM telegram_conversation_messages
-         WHERE session_id = ?
-         ORDER BY created_at ASC
-         LIMIT ?`
-      )
-      .all(params.sessionId, Math.max(1, nextCount - limit)) as Array<{ role: string; content: string }>;
-    const condensed = olderMsgs
-      .slice(-6)
-      .map((m) => `${m.role === 'user' ? 'User' : 'Agen'}: ${m.content.replace(/\s+/g, ' ').slice(0, 120)}`)
-      .join(' | ');
-    nextSummary = condensed.slice(0, 900);
-  }
-
-  db.prepare(
-    `UPDATE telegram_conversation_sessions
-     SET message_count = ?, summary = ?, last_message_at = ?, updated_at = ?
-     WHERE id = ?`
-  ).run(nextCount, nextSummary, ts, ts, params.sessionId);
 
   const admin = createSupabaseAdminClient();
+  let nextCount = 1;
+  let nextSummary = '';
+
   if (admin) {
-    try {
-      await Promise.all([
-        admin.from('telegram_conversation_messages').upsert(
-          [
-            {
-              id,
-              workspace_id: params.workspaceId,
-              session_id: params.sessionId,
-              agent_id: params.agentId,
-              role: params.role,
-              content: params.content,
-              telegram_chat_id: params.chatId ?? null,
-              telegram_message_id: params.telegramMessageId ?? null,
-              reply_to_message_id: params.replyToMessageId ?? null,
-              task_id: params.taskId ?? null,
-              attachments,
-              metadata,
-              created_at: ts,
-            },
-          ],
-          { onConflict: 'id' }
-        ),
-        admin
-          .from('telegram_conversation_sessions')
-          .update({
-            message_count: nextCount,
-            summary: nextSummary,
-            last_message_at: ts,
-            updated_at: ts,
-          })
-          .eq('id', params.sessionId),
-      ]);
-    } catch {
-      // non-blocking before Migration 008
+    const { data: remoteSess } = await admin
+      .from('telegram_conversation_sessions')
+      .select('message_count, summary')
+      .eq('id', params.sessionId)
+      .maybeSingle();
+
+    const prevCount = Number((remoteSess as { message_count?: number } | null)?.message_count ?? 0);
+    nextCount = prevCount + 1;
+    nextSummary = String((remoteSess as { summary?: string } | null)?.summary || '');
+
+    const { error: msgErr } = await admin.from('telegram_conversation_messages').upsert(
+      [
+        {
+          id,
+          workspace_id: params.workspaceId,
+          session_id: params.sessionId,
+          agent_id: params.agentId,
+          role: params.role,
+          content: params.content,
+          telegram_chat_id: params.chatId ?? null,
+          telegram_message_id: params.telegramMessageId ?? null,
+          reply_to_message_id: params.replyToMessageId ?? null,
+          task_id: params.taskId ?? null,
+          attachments,
+          metadata,
+          created_at: ts,
+        },
+      ],
+      { onConflict: 'id' }
+    );
+    if (msgErr && (msgErr as { code?: string }).code !== '42P01') {
+      throw new Error(`Gagal menyimpan pesan percakapan ke Supabase: ${sanitizeSupabaseErrorMessage(msgErr.message)}`);
+    }
+
+    if (nextCount > limit) {
+      const { data: olderMsgs } = await admin
+        .from('telegram_conversation_messages')
+        .select('role, content')
+        .eq('session_id', params.sessionId)
+        .order('created_at', { ascending: true })
+        .limit(Math.max(1, nextCount - limit));
+      if (Array.isArray(olderMsgs) && olderMsgs.length > 0) {
+        const condensed = (olderMsgs as Array<{ role: string; content: string }>)
+          .slice(-6)
+          .map((m) => `${m.role === 'user' ? 'User' : 'Agen'}: ${String(m.content || '').replace(/\s+/g, ' ').slice(0, 120)}`)
+          .join(' | ');
+        nextSummary = condensed.slice(0, 900);
+      }
+    }
+
+    const { error: sessErr } = await admin
+      .from('telegram_conversation_sessions')
+      .update({
+        message_count: nextCount,
+        summary: nextSummary,
+        last_message_at: ts,
+        updated_at: ts,
+      })
+      .eq('id', params.sessionId);
+    if (sessErr && (sessErr as { code?: string }).code !== '42P01') {
+      throw new Error(`Gagal memperbarui counter sesi percakapan di Supabase: ${sanitizeSupabaseErrorMessage(sessErr.message)}`);
+    }
+  } else {
+    const sessionRow = db
+      .prepare(`SELECT message_count, summary FROM telegram_conversation_sessions WHERE id = ?`)
+      .get(params.sessionId) as { message_count: number; summary: string } | undefined;
+    nextCount = (sessionRow?.message_count ?? 0) + 1;
+    nextSummary = sessionRow?.summary || '';
+    if (nextCount > limit) {
+      const olderMsgs = db
+        .prepare(
+          `SELECT role, content FROM telegram_conversation_messages
+           WHERE session_id = ?
+           ORDER BY created_at ASC
+           LIMIT ?`
+        )
+        .all(params.sessionId, Math.max(1, nextCount - limit)) as Array<{ role: string; content: string }>;
+      const condensed = olderMsgs
+        .slice(-6)
+        .map((m) => `${m.role === 'user' ? 'User' : 'Agen'}: ${m.content.replace(/\s+/g, ' ').slice(0, 120)}`)
+        .join(' | ');
+      nextSummary = condensed.slice(0, 900);
     }
   }
+
+  mirrorLocallyWithoutFk(() => {
+    db.prepare(
+      `INSERT OR REPLACE INTO telegram_conversation_messages (
+        id, workspace_id, session_id, agent_id, role, content,
+        telegram_chat_id, telegram_message_id, reply_to_message_id, task_id,
+        attachments_json, metadata_json, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      id,
+      params.workspaceId,
+      params.sessionId,
+      params.agentId,
+      params.role,
+      params.content,
+      params.chatId ?? null,
+      params.telegramMessageId ?? null,
+      params.replyToMessageId ?? null,
+      params.taskId ?? null,
+      JSON.stringify(attachments),
+      JSON.stringify(metadata),
+      ts
+    );
+
+    db.prepare(
+      `UPDATE telegram_conversation_sessions
+       SET message_count = ?, summary = ?, last_message_at = ?, updated_at = ?
+       WHERE id = ?`
+    ).run(nextCount, nextSummary, ts, ts, params.sessionId);
+  });
 
   return { id, created_at: ts };
 }
@@ -464,23 +542,26 @@ export async function getSessionContextSnapshot(
           .maybeSingle(),
         admin
           .from('telegram_conversation_messages')
-          .select('role, content, created_at')
+          .select('*')
           .eq('session_id', sessionId)
           .order('created_at', { ascending: false })
           .limit(safeLimit),
       ]);
       if (!msgRes.error && Array.isArray(msgRes.data)) {
-        const msgs = (msgRes.data as Array<{ role: string; content: string; created_at: string }>)
+        const rawMsgs = msgRes.data as Array<Record<string, unknown>>;
+        mirrorLocallyWithoutFk(() => {
+          for (const m of rawMsgs) hydrateTelegramConversationMessageLocally(m);
+        });
+        const msgs = rawMsgs
+          .slice()
           .reverse()
           .map((m) => ({
-            role: m.role as ContextMessageItem['role'],
+            role: String(m.role || 'user') as ContextMessageItem['role'],
             content: String(m.content || ''),
             created_at: normalizeUtcIso(m.created_at) || nowIso(),
           }));
         const summary = String((sessRes.data as { summary?: string } | null)?.summary || '');
-        if (msgs.length > 0 || summary) {
-          return { summary, messages: msgs };
-        }
+        return { summary, messages: msgs };
       }
     } catch {
       // fallback to local
@@ -559,47 +640,79 @@ export async function resetConversationSession(params: {
   agentId?: string;
 }): Promise<{ resetCount: number; newSession: TelegramConversationSessionRecord | null }> {
   const ts = nowIso();
+  const admin = createSupabaseAdminClient();
   let targetSessions: Array<{ id: string; telegram_chat_id: string; telegram_user_id: string; agent_id: string }> = [];
 
-  if (params.sessionId) {
-    const s = db
-      .prepare(
-        `SELECT id, telegram_chat_id, telegram_user_id, agent_id FROM telegram_conversation_sessions
-         WHERE workspace_id = ? AND id = ? AND status = 'active'`
-      )
-      .get(params.workspaceId, params.sessionId) as
-      | { id: string; telegram_chat_id: string; telegram_user_id: string; agent_id: string }
-      | undefined;
-    if (s) targetSessions = [s];
-  } else if (params.chatId && params.userId && params.agentId) {
-    targetSessions = db
-      .prepare(
-        `SELECT id, telegram_chat_id, telegram_user_id, agent_id FROM telegram_conversation_sessions
-         WHERE workspace_id = ? AND telegram_chat_id = ? AND telegram_user_id = ? AND agent_id = ? AND status = 'active'`
-      )
-      .all(params.workspaceId, params.chatId, params.userId, params.agentId) as Array<{
-      id: string;
-      telegram_chat_id: string;
-      telegram_user_id: string;
-      agent_id: string;
-    }>;
+  if (admin) {
+    let q = admin
+      .from('telegram_conversation_sessions')
+      .select('id, telegram_chat_id, telegram_user_id, agent_id')
+      .eq('workspace_id', params.workspaceId)
+      .eq('status', 'active');
+    if (params.sessionId) {
+      q = q.eq('id', params.sessionId);
+    } else if (params.chatId && params.userId && params.agentId) {
+      q = q
+        .eq('telegram_chat_id', params.chatId)
+        .eq('telegram_user_id', params.userId)
+        .eq('agent_id', params.agentId);
+    } else {
+      targetSessions = [];
+    }
+    if (params.sessionId || (params.chatId && params.userId && params.agentId)) {
+      const { data, error } = await q;
+      if (error && (error as { code?: string }).code !== '42P01') {
+        throw new Error(`Gagal memuat sesi untuk reset di Supabase: ${sanitizeSupabaseErrorMessage(error.message)}`);
+      }
+      if (Array.isArray(data)) {
+        targetSessions = (data as Array<Record<string, unknown>>).map((r) => ({
+          id: String(r.id),
+          telegram_chat_id: String(r.telegram_chat_id),
+          telegram_user_id: String(r.telegram_user_id),
+          agent_id: String(r.agent_id),
+        }));
+      }
+    }
+
+    for (const s of targetSessions) {
+      const { error: updErr } = await admin
+        .from('telegram_conversation_sessions')
+        .update({ status: 'reset', updated_at: ts })
+        .eq('id', s.id);
+      if (updErr && (updErr as { code?: string }).code !== '42P01') {
+        throw new Error(`Gagal mereset sesi di Supabase: ${sanitizeSupabaseErrorMessage(updErr.message)}`);
+      }
+    }
+  } else {
+    if (params.sessionId) {
+      const s = db
+        .prepare(
+          `SELECT id, telegram_chat_id, telegram_user_id, agent_id FROM telegram_conversation_sessions
+           WHERE workspace_id = ? AND id = ? AND status = 'active'`
+        )
+        .get(params.workspaceId, params.sessionId) as
+        | { id: string; telegram_chat_id: string; telegram_user_id: string; agent_id: string }
+        | undefined;
+      if (s) targetSessions = [s];
+    } else if (params.chatId && params.userId && params.agentId) {
+      targetSessions = db
+        .prepare(
+          `SELECT id, telegram_chat_id, telegram_user_id, agent_id FROM telegram_conversation_sessions
+           WHERE workspace_id = ? AND telegram_chat_id = ? AND telegram_user_id = ? AND agent_id = ? AND status = 'active'`
+        )
+        .all(params.workspaceId, params.chatId, params.userId, params.agentId) as Array<{
+        id: string;
+        telegram_chat_id: string;
+        telegram_user_id: string;
+        agent_id: string;
+      }>;
+    }
   }
 
-  const admin = createSupabaseAdminClient();
   for (const s of targetSessions) {
     db.prepare(
       `UPDATE telegram_conversation_sessions SET status = 'reset', updated_at = ? WHERE id = ?`
     ).run(ts, s.id);
-    if (admin) {
-      try {
-        await admin
-          .from('telegram_conversation_sessions')
-          .update({ status: 'reset', updated_at: ts })
-          .eq('id', s.id);
-      } catch {
-        // non-blocking
-      }
-    }
   }
 
   let newSession: TelegramConversationSessionRecord | null = null;
@@ -614,24 +727,23 @@ export async function resetConversationSession(params: {
       userId,
       agentId,
     });
+    if (admin) {
+      const { error: csErr } = await admin
+        .from('telegram_chat_states')
+        .update({ active_session_id: newSession.id, updated_at: ts })
+        .eq('workspace_id', params.workspaceId)
+        .eq('telegram_chat_id', chatId)
+        .eq('telegram_user_id', userId)
+        .eq('active_agent_id', agentId);
+      if (csErr && (csErr as { code?: string }).code !== '42P01') {
+        throw new Error(`Gagal memperbarui sesi aktif chat di Supabase: ${sanitizeSupabaseErrorMessage(csErr.message)}`);
+      }
+    }
     db.prepare(
       `UPDATE telegram_chat_states
        SET active_session_id = ?, updated_at = ?
        WHERE workspace_id = ? AND telegram_chat_id = ? AND telegram_user_id = ? AND active_agent_id = ?`
     ).run(newSession.id, ts, params.workspaceId, chatId, userId, agentId);
-    if (admin) {
-      try {
-        await admin
-          .from('telegram_chat_states')
-          .update({ active_session_id: newSession.id, updated_at: ts })
-          .eq('workspace_id', params.workspaceId)
-          .eq('telegram_chat_id', chatId)
-          .eq('telegram_user_id', userId)
-          .eq('active_agent_id', agentId);
-      } catch {
-        // non-blocking
-      }
-    }
   }
 
   return { resetCount: targetSessions.length, newSession };
@@ -643,6 +755,43 @@ export async function listAgentConversationSessions(
   limit = 50
 ): Promise<Array<TelegramConversationSessionRecord & { recentMessages: ContextMessageItem[] }>> {
   const safeLimit = Math.max(1, Math.min(100, limit));
+  const admin = createSupabaseAdminClient();
+  if (admin) {
+    try {
+      let sq = admin
+        .from('telegram_conversation_sessions')
+        .select('*')
+        .eq('workspace_id', workspaceId)
+        .order('updated_at', { ascending: false })
+        .limit(safeLimit);
+      if (agentId) sq = sq.eq('agent_id', agentId);
+      const { data: remoteSessions, error } = await sq;
+      if (!error && Array.isArray(remoteSessions)) {
+        const sIds = (remoteSessions as Array<Record<string, unknown>>).map((r) => String(r.id)).filter(Boolean);
+        let remoteMsgs: Array<Record<string, unknown>> = [];
+        if (sIds.length > 0) {
+          const { data: mData } = await admin
+            .from('telegram_conversation_messages')
+            .select('*')
+            .in('session_id', sIds)
+            .order('created_at', { ascending: false })
+            .limit(Math.min(300, sIds.length * 6));
+          if (Array.isArray(mData)) remoteMsgs = mData as Array<Record<string, unknown>>;
+        }
+        mirrorLocallyWithoutFk(() => {
+          for (const s of remoteSessions as Array<Record<string, unknown>>) {
+            hydrateTelegramSessionLocally(s);
+          }
+          for (const m of remoteMsgs) {
+            hydrateTelegramConversationMessageLocally(m);
+          }
+        });
+      }
+    } catch {
+      // fallback to local
+    }
+  }
+
   const where: string[] = ['s.workspace_id = ?'];
   const bind: Array<string | number | null> = [workspaceId];
   if (agentId) {
@@ -699,14 +848,28 @@ export async function createAgentTask(params: {
   instruction: string;
   attachments?: TaskAttachment[];
   contextSnapshot?: ContextMessageItem[];
+  resultPayload?: Record<string, unknown>;
   priority?: number;
   maxAttempts?: number;
   idempotencyKey?: string | null;
   strictPersistence?: boolean;
 }): Promise<{ task: AgentTaskRecord; deduplicated: boolean }> {
   const idempKey = params.idempotencyKey?.trim() || null;
+  const strict = params.strictPersistence !== false;
+  const admin = createSupabaseAdminClient();
 
-  if (idempKey) {
+  if (idempKey && admin) {
+    const { data: remoteExisting } = await admin
+      .from('agent_tasks')
+      .select('*')
+      .eq('workspace_id', params.workspaceId)
+      .eq('idempotency_key', idempKey)
+      .maybeSingle();
+    if (remoteExisting) {
+      mirrorLocallyWithoutFk(() => hydrateAgentTaskLocally(remoteExisting as Record<string, unknown>));
+      return { task: mapTaskRow(remoteExisting as Record<string, unknown>), deduplicated: true };
+    }
+  } else if (idempKey) {
     const existing = db
       .prepare(`SELECT * FROM agent_tasks WHERE workspace_id = ? AND idempotency_key = ? LIMIT 1`)
       .get(params.workspaceId, idempKey) as Record<string, unknown> | undefined;
@@ -723,25 +886,13 @@ export async function createAgentTask(params: {
   const maxAttempts = Math.max(1, Math.min(10, params.maxAttempts ?? 3));
   const attachments = params.attachments || [];
   const contextSnapshot = params.contextSnapshot || [];
+  const resultPayload = params.resultPayload || {};
 
-  // Authoritative Supabase persistence BEFORE returning (Vercel webhook safety!)
-  const admin = createSupabaseAdminClient();
+  // Authoritative Supabase persistence BEFORE returning (Vercel Serverless safety!)
   if (admin) {
-    try {
-      if (idempKey) {
-        const { data: remoteExisting } = await admin
-          .from('agent_tasks')
-          .select('*')
-          .eq('workspace_id', params.workspaceId)
-          .eq('idempotency_key', idempKey)
-          .maybeSingle();
-        if (remoteExisting) {
-          hydrateAgentTaskLocally(remoteExisting as Record<string, unknown>);
-          return { task: mapTaskRow(remoteExisting as Record<string, unknown>), deduplicated: true };
-        }
-      }
-
-      const { error } = await admin.from('agent_tasks').insert({
+    const { data: inserted, error } = await admin
+      .from('agent_tasks')
+      .insert({
         id,
         workspace_id: params.workspaceId,
         agent_id: params.agentId,
@@ -759,52 +910,72 @@ export async function createAgentTask(params: {
         attempt_count: 0,
         max_attempts: maxAttempts,
         progress_pct: 0,
-        result_payload: {},
+        result_payload: resultPayload,
         idempotency_key: idempKey,
         created_at: ts,
         updated_at: ts,
-      });
-      if (error && (error as { code?: string }).code !== '42P01') {
+      })
+      .select('*')
+      .single();
+
+    if (error) {
+      // Handle idempotency race condition gracefully
+      if (idempKey && (error as { code?: string }).code === '23505') {
+        const { data: raced } = await admin
+          .from('agent_tasks')
+          .select('*')
+          .eq('workspace_id', params.workspaceId)
+          .eq('idempotency_key', idempKey)
+          .maybeSingle();
+        if (raced) {
+          mirrorLocallyWithoutFk(() => hydrateAgentTaskLocally(raced as Record<string, unknown>));
+          return { task: mapTaskRow(raced as Record<string, unknown>), deduplicated: true };
+        }
+      }
+      if ((error as { code?: string }).code !== '42P01') {
         const msg = sanitizeSupabaseErrorMessage(error.message);
-        if (params.strictPersistence) {
+        if (strict) {
           throw new Error(`Gagal menyimpan tugas agen ke Supabase: ${msg}`);
         }
         console.warn('[AgentTasks] Supabase insert warning:', msg);
       }
-    } catch (err) {
-      if (params.strictPersistence) throw err;
-      // Graceful fallback to local SQLite when Migration 008 isn't applied yet
+    } else if (inserted) {
+      mirrorLocallyWithoutFk(() => hydrateAgentTaskLocally(inserted as Record<string, unknown>));
+      return { task: mapTaskRow(inserted as Record<string, unknown>), deduplicated: false };
     }
   }
 
-  db.prepare(
-    `INSERT INTO agent_tasks (
-      id, workspace_id, agent_id, session_id, source, task_type,
-      telegram_chat_id, telegram_user_id, telegram_message_id, telegram_progress_message_id,
-      instruction, attachments_json, context_snapshot_json,
-      status, priority, attempt_count, max_attempts,
-      progress_pct, result_payload_json, idempotency_key,
-      created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 'pending', ?, 0, ?, 0, '{}', ?, ?, ?)`
-  ).run(
-    id,
-    params.workspaceId,
-    params.agentId,
-    params.sessionId ?? null,
-    source,
-    taskType,
-    params.telegramChatId ?? null,
-    params.telegramUserId ?? null,
-    params.telegramMessageId ?? null,
-    params.instruction,
-    JSON.stringify(attachments),
-    JSON.stringify(contextSnapshot),
-    priority,
-    maxAttempts,
-    idempKey,
-    ts,
-    ts
-  );
+  mirrorLocallyWithoutFk(() => {
+    db.prepare(
+      `INSERT OR REPLACE INTO agent_tasks (
+        id, workspace_id, agent_id, session_id, source, task_type,
+        telegram_chat_id, telegram_user_id, telegram_message_id, telegram_progress_message_id,
+        instruction, attachments_json, context_snapshot_json,
+        status, priority, attempt_count, max_attempts,
+        progress_pct, result_payload_json, idempotency_key,
+        created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 'pending', ?, 0, ?, 0, ?, ?, ?, ?)`
+    ).run(
+      id,
+      params.workspaceId,
+      params.agentId,
+      params.sessionId ?? null,
+      source,
+      taskType,
+      params.telegramChatId ?? null,
+      params.telegramUserId ?? null,
+      params.telegramMessageId ?? null,
+      params.instruction,
+      JSON.stringify(attachments),
+      JSON.stringify(contextSnapshot),
+      priority,
+      maxAttempts,
+      JSON.stringify(resultPayload),
+      idempKey,
+      ts,
+      ts
+    );
+  });
 
   const row = db.prepare(`SELECT * FROM agent_tasks WHERE id = ?`).get(id) as Record<string, unknown>;
   return { task: mapTaskRow(row), deduplicated: false };
@@ -818,21 +989,73 @@ export async function resumeWaitingTaskWithUserInput(params: {
   attachments?: TaskAttachment[];
   contextSnapshot?: ContextMessageItem[];
 }): Promise<AgentTaskRecord | null> {
-  const waiting = db
-    .prepare(
-      `SELECT * FROM agent_tasks
-       WHERE workspace_id = ? AND session_id = ? AND agent_id = ? AND status = 'waiting_for_input'
-       ORDER BY updated_at DESC LIMIT 1`
-    )
-    .get(params.workspaceId, params.sessionId, params.agentId) as Record<string, unknown> | undefined;
+  const admin = createSupabaseAdminClient();
+  let waiting: AgentTaskRecord | null = null;
+
+  if (admin) {
+    const { data, error } = await admin
+      .from('agent_tasks')
+      .select('*')
+      .eq('workspace_id', params.workspaceId)
+      .eq('session_id', params.sessionId)
+      .eq('agent_id', params.agentId)
+      .eq('status', 'waiting_for_input')
+      .order('updated_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    if (error && (error as { code?: string }).code !== '42P01') {
+      throw new Error(`Gagal memeriksa tugas waiting_for_input di Supabase: ${sanitizeSupabaseErrorMessage(error.message)}`);
+    }
+    if (data) {
+      mirrorLocallyWithoutFk(() => hydrateAgentTaskLocally(data as Record<string, unknown>));
+      waiting = mapTaskRow(data as Record<string, unknown>);
+    }
+  } else {
+    const localWaiting = db
+      .prepare(
+        `SELECT * FROM agent_tasks
+         WHERE workspace_id = ? AND session_id = ? AND agent_id = ? AND status = 'waiting_for_input'
+         ORDER BY updated_at DESC LIMIT 1`
+      )
+      .get(params.workspaceId, params.sessionId, params.agentId) as Record<string, unknown> | undefined;
+    if (localWaiting) waiting = mapTaskRow(localWaiting);
+  }
 
   if (!waiting) return null;
 
   const ts = nowIso();
-  const prevAttachments = safeJsonParse<TaskAttachment[]>(waiting.attachments_json, []);
-  const mergedAttachments = [...prevAttachments, ...(params.attachments || [])];
-  const updatedInstruction = `${String(waiting.instruction)}\n\n[Balasan Pengguna]: ${params.userReply}`;
-  const nextContext = params.contextSnapshot || safeJsonParse<ContextMessageItem[]>(waiting.context_snapshot_json, []);
+  const mergedAttachments = [...waiting.attachments, ...(params.attachments || [])];
+  const updatedInstruction = `${waiting.instruction}\n\n[Balasan Pengguna]: ${params.userReply}`;
+  const nextContext = params.contextSnapshot || waiting.context_snapshot;
+
+  if (admin) {
+    const { data: updatedRemote, error: updErr } = await admin
+      .from('agent_tasks')
+      .update({
+        status: 'pending',
+        instruction: updatedInstruction,
+        attachments: mergedAttachments,
+        context_snapshot: nextContext,
+        claimed_by: null,
+        claimed_at: null,
+        lease_expires_at: null,
+        lease_token: null,
+        lease_version: waiting.lease_version + 1,
+        progress_message: 'Masukan pengguna diterima, menunggu agen melanjutkan',
+        updated_at: ts,
+      })
+      .eq('id', waiting.id)
+      .eq('workspace_id', params.workspaceId)
+      .eq('status', 'waiting_for_input')
+      .select('*')
+      .maybeSingle();
+    if (updErr && (updErr as { code?: string }).code !== '42P01') {
+      throw new Error(`Gagal melanjutkan tugas waiting_for_input di Supabase: ${sanitizeSupabaseErrorMessage(updErr.message)}`);
+    }
+    if (!updatedRemote) return null;
+    mirrorLocallyWithoutFk(() => hydrateAgentTaskLocally(updatedRemote as Record<string, unknown>));
+    return mapTaskRow(updatedRemote as Record<string, unknown>);
+  }
 
   db.prepare(
     `UPDATE agent_tasks
@@ -843,42 +1066,22 @@ export async function resumeWaitingTaskWithUserInput(params: {
          claimed_by = NULL,
          claimed_at = NULL,
          lease_expires_at = NULL,
+         lease_token = NULL,
+         lease_version = COALESCE(lease_version, 0) + 1,
          progress_message = 'Masukan pengguna diterima, menunggu agen melanjutkan',
          updated_at = ?
-     WHERE id = ?`
+     WHERE id = ? AND status = 'waiting_for_input'`
   ).run(
     updatedInstruction,
     JSON.stringify(mergedAttachments),
     JSON.stringify(nextContext),
     ts,
-    String(waiting.id)
+    waiting.id
   );
-
-  const admin = createSupabaseAdminClient();
-  if (admin) {
-    try {
-      await admin
-        .from('agent_tasks')
-        .update({
-          status: 'pending',
-          instruction: updatedInstruction,
-          attachments: mergedAttachments,
-          context_snapshot: nextContext,
-          claimed_by: null,
-          claimed_at: null,
-          lease_expires_at: null,
-          progress_message: 'Masukan pengguna diterima, menunggu agen melanjutkan',
-          updated_at: ts,
-        })
-        .eq('id', String(waiting.id));
-    } catch {
-      // non-blocking
-    }
-  }
 
   const refreshed = db
     .prepare(`SELECT * FROM agent_tasks WHERE id = ?`)
-    .get(String(waiting.id)) as Record<string, unknown>;
+    .get(waiting.id) as Record<string, unknown>;
   return mapTaskRow(refreshed);
 }
 
@@ -900,25 +1103,26 @@ export async function claimNextAgentTask(params: {
   // 1. Authoritative Supabase atomic RPC (FOR UPDATE SKIP LOCKED)
   const admin = createSupabaseAdminClient();
   if (admin) {
-    try {
-      const { data, error } = await admin.rpc('claim_next_agent_task', {
-        p_workspace_id: params.workspaceId,
-        p_agent_id: params.agentId,
-        p_worker_id: workerId,
-        p_lease_seconds: safeLease,
-      });
-      if (!error && Array.isArray(data)) {
-        if (data.length === 0) return null;
-        const claimed = data[0] as Record<string, unknown>;
-        hydrateAgentTaskLocally(claimed);
-        return mapTaskRow(claimed);
-      }
-    } catch {
-      // fallback to local transactional SQLite claim
+    const { data, error } = await admin.rpc('claim_next_agent_task', {
+      p_workspace_id: params.workspaceId,
+      p_agent_id: params.agentId,
+      p_worker_id: workerId,
+      p_lease_seconds: safeLease,
+    });
+    if (!error) {
+      if (!Array.isArray(data) || data.length === 0) return null;
+      const claimed = data[0] as Record<string, unknown>;
+      mirrorLocallyWithoutFk(() => hydrateAgentTaskLocally(claimed));
+      return mapTaskRow(claimed);
+    }
+    const errCode = (error as { code?: string }).code || '';
+    // Only fall back to local SQLite if the RPC function is literally not installed yet
+    if (errCode !== '42883' && errCode !== 'PGRST202') {
+      throw new Error(`Gagal mengklaim tugas dari Supabase: ${sanitizeSupabaseErrorMessage(error.message)}`);
     }
   }
 
-  // 2. Local SQLite atomic CAS transaction (BEGIN IMMEDIATE)
+  // 2. Local SQLite atomic CAS transaction (BEGIN IMMEDIATE) — local dev only
   const ts = nowIso();
   const leaseExpiresAt = new Date(Date.now() + safeLease * 1000).toISOString();
 
@@ -1000,20 +1204,20 @@ export async function getAgentTaskForAgent(
 ): Promise<AgentTaskRecord | null> {
   const admin = createSupabaseAdminClient();
   if (admin) {
-    try {
-      const { data } = await admin
-        .from('agent_tasks')
-        .select('*')
-        .eq('workspace_id', workspaceId)
-        .eq('id', taskId)
-        .eq('agent_id', agentId)
-        .maybeSingle();
-      if (data) {
-        hydrateAgentTaskLocally(data as Record<string, unknown>);
-        return mapTaskRow(data as Record<string, unknown>);
-      }
-    } catch {
-      // fallback to local
+    const { data, error } = await admin
+      .from('agent_tasks')
+      .select('*')
+      .eq('workspace_id', workspaceId)
+      .eq('id', taskId)
+      .eq('agent_id', agentId)
+      .maybeSingle();
+    if (!error) {
+      if (!data) return null;
+      mirrorLocallyWithoutFk(() => hydrateAgentTaskLocally(data as Record<string, unknown>));
+      return mapTaskRow(data as Record<string, unknown>);
+    }
+    if ((error as { code?: string }).code !== '42P01') {
+      throw new Error(`Gagal membaca tugas agen dari Supabase: ${sanitizeSupabaseErrorMessage(error.message)}`);
     }
   }
 
@@ -1027,6 +1231,28 @@ export async function getAgentTaskByIdWorkspace(
   workspaceId: string,
   taskId: string
 ): Promise<AgentTaskRecord | null> {
+  const admin = createSupabaseAdminClient();
+  if (admin) {
+    const { data, error } = await admin
+      .from('agent_tasks')
+      .select('*')
+      .eq('workspace_id', workspaceId)
+      .eq('id', taskId)
+      .maybeSingle();
+    if (!error) {
+      if (!data) return null;
+      mirrorLocallyWithoutFk(() => hydrateAgentTaskLocally(data as Record<string, unknown>));
+      const ag = getWorkspaceAgent(workspaceId, String((data as Record<string, unknown>).agent_id || ''));
+      return mapTaskRow({
+        ...(data as Record<string, unknown>),
+        agent_name: ag?.name,
+      });
+    }
+    if ((error as { code?: string }).code !== '42P01') {
+      throw new Error(`Gagal membaca tugas dari Supabase: ${sanitizeSupabaseErrorMessage(error.message)}`);
+    }
+  }
+
   const row = db
     .prepare(
       `SELECT t.*, a.name AS agent_name
@@ -1072,6 +1298,16 @@ export function listAgentTasks(params: {
   return rows.map(mapTaskRow);
 }
 
+export async function listAgentTasksAsync(params: {
+  workspaceId: string;
+  agentId?: string;
+  status?: string;
+  limit?: number;
+}): Promise<AgentTaskRecord[]> {
+  await refreshAgentTasksFromSupabase(params.workspaceId, params.agentId);
+  return listAgentTasks(params);
+}
+
 export function getAgentTaskSummaryCounts(
   workspaceId: string,
   agentId?: string
@@ -1113,6 +1349,14 @@ export function getAgentTaskSummaryCounts(
   return counts;
 }
 
+export async function getAgentTaskSummaryCountsAsync(
+  workspaceId: string,
+  agentId?: string
+): Promise<ReturnType<typeof getAgentTaskSummaryCounts>> {
+  await refreshAgentTasksFromSupabase(workspaceId, agentId);
+  return getAgentTaskSummaryCounts(workspaceId, agentId);
+}
+
 export function verifyTaskLeaseOwnership(
   task: AgentTaskRecord,
   caller: { leaseToken?: string | null; workerId?: string | null }
@@ -1120,13 +1364,24 @@ export function verifyTaskLeaseOwnership(
   const providedToken = caller.leaseToken?.trim() || null;
   const providedWorker = caller.workerId?.trim() || null;
 
-  if (providedToken && task.lease_token && providedToken !== task.lease_token) {
-    return {
-      ok: false,
-      status: 409,
-      code: 'STALE_TASK_LEASE',
-      error: 'Lease token sudah kedaluwarsa atau tugas telah dialihkan ke worker lain.',
-    };
+  // Strict fencing token verification: never weaken lease security!
+  if (task.lease_token) {
+    if (!providedToken) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'STALE_TASK_LEASE',
+        error: 'Lease token wajib disertakan (body leaseToken/lease_token atau header X-Task-Lease-Token) untuk memodifikasi tugas yang diklaim.',
+      };
+    }
+    if (!timingSafeTokenEqual(providedToken, task.lease_token)) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'STALE_TASK_LEASE',
+        error: 'Lease token sudah kedaluwarsa atau tugas telah dialihkan ke worker lain.',
+      };
+    }
   }
   if (providedWorker && task.claimed_by && providedWorker !== task.claimed_by) {
     return {
@@ -1134,15 +1389,6 @@ export function verifyTaskLeaseOwnership(
       status: 409,
       code: 'STALE_TASK_LEASE',
       error: `Tugas ini sedang dimiliki oleh worker lain (${task.claimed_by}).`,
-    };
-  }
-  // If task has been reclaimed (lease_version > 1), require explicit matching leaseToken
-  if (task.lease_version > 1 && task.lease_token && !providedToken) {
-    return {
-      ok: false,
-      status: 409,
-      code: 'LEASE_TOKEN_REQUIRED',
-      error: 'Tugas telah dialihkan ulang; sertakan leaseToken terbaru dari POST /tasks/claim.',
     };
   }
   return { ok: true };
@@ -1169,6 +1415,9 @@ export async function updateAgentTaskProgress(params: {
   if (existing.status === 'completed' || existing.status === 'failed') {
     return { ok: false, status: 409, error: `Task sudah berstatus terminal (${existing.status}).`, code: 'TASK_TERMINAL' };
   }
+  if (existing.status === 'pending') {
+    return { ok: false, status: 409, error: 'Task belum diklaim oleh worker.', code: 'STALE_TASK_LEASE' };
+  }
   const leaseCheck = verifyTaskLeaseOwnership(existing, params);
   if (!leaseCheck.ok) return leaseCheck;
 
@@ -1181,35 +1430,79 @@ export async function updateAgentTaskProgress(params: {
       ? params.telegramProgressMessageId
       : existing.telegram_progress_message_id;
 
-  db.prepare(
-    `UPDATE agent_tasks
-     SET status = 'processing',
-         progress_pct = ?,
-         progress_message = ?,
-         lease_expires_at = ?,
-         telegram_progress_message_id = ?,
-         updated_at = ?
-     WHERE id = ? AND agent_id = ?`
-  ).run(safePct, params.progressMessage, nextLease, progressMsgId, ts, existing.id, params.agentId);
-
   const admin = createSupabaseAdminClient();
   if (admin) {
-    try {
-      await admin
-        .from('agent_tasks')
-        .update({
-          status: 'processing',
-          progress_pct: safePct,
-          progress_message: params.progressMessage,
-          lease_expires_at: nextLease,
-          telegram_progress_message_id: progressMsgId,
-          updated_at: ts,
-        })
-        .eq('id', existing.id)
-        .eq('agent_id', params.agentId);
-    } catch {
-      // non-blocking
+    let q = admin
+      .from('agent_tasks')
+      .update({
+        status: 'processing',
+        progress_pct: safePct,
+        progress_message: params.progressMessage,
+        lease_expires_at: nextLease,
+        telegram_progress_message_id: progressMsgId,
+        updated_at: ts,
+      })
+      .eq('id', existing.id)
+      .eq('workspace_id', params.workspaceId)
+      .eq('agent_id', params.agentId)
+      .in('status', ['claimed', 'processing', 'waiting_for_input', 'waiting_for_approval']);
+    if (existing.lease_token) {
+      q = q.eq('lease_token', existing.lease_token).eq('lease_version', existing.lease_version);
     }
+    const { data: updatedRemote, error } = await q.select('*').maybeSingle();
+    if (error && (error as { code?: string }).code !== '42P01') {
+      return {
+        ok: false,
+        status: 503,
+        code: 'SUPABASE_PERSISTENCE_ERROR',
+        error: `Gagal menyimpan progres tugas ke Supabase: ${sanitizeSupabaseErrorMessage(error.message)}`,
+      };
+    }
+    if (!error && !updatedRemote) {
+      const latest = await getAgentTaskForAgent(params.workspaceId, params.agentId, existing.id);
+      if (latest?.status === 'cancelled') {
+        return { ok: false, status: 409, error: 'Task telah dibatalkan.', code: 'TASK_CANCELLED' };
+      }
+      return {
+        ok: false,
+        status: 409,
+        code: 'STALE_TASK_LEASE',
+        error: 'Lease tugas telah berubah atau tugas tidak lagi dimiliki worker ini.',
+      };
+    }
+    if (updatedRemote) {
+      mirrorLocallyWithoutFk(() => hydrateAgentTaskLocally(updatedRemote as Record<string, unknown>));
+      await touchAgentActivity({ workspaceId: params.workspaceId, agentId: params.agentId, isHeartbeat: true });
+      return { ok: true, task: mapTaskRow(updatedRemote as Record<string, unknown>) };
+    }
+  }
+
+  const upd = db
+    .prepare(
+      `UPDATE agent_tasks
+       SET status = 'processing',
+           progress_pct = ?,
+           progress_message = ?,
+           lease_expires_at = ?,
+           telegram_progress_message_id = ?,
+           updated_at = ?
+       WHERE id = ? AND agent_id = ?
+         AND status IN ('claimed', 'processing', 'waiting_for_input', 'waiting_for_approval')
+         AND (? IS NULL OR lease_token = ?)`
+    )
+    .run(
+      safePct,
+      params.progressMessage,
+      nextLease,
+      progressMsgId,
+      ts,
+      existing.id,
+      params.agentId,
+      existing.lease_token,
+      existing.lease_token
+    );
+  if (Number(upd.changes) === 0) {
+    return { ok: false, status: 409, error: 'Lease tugas sudah kedaluwarsa atau berubah.', code: 'STALE_TASK_LEASE' };
   }
 
   await touchAgentActivity({ workspaceId: params.workspaceId, agentId: params.agentId, isHeartbeat: true });
@@ -1223,9 +1516,6 @@ export async function setTaskProgressMessageId(
   messageId: number
 ): Promise<void> {
   const ts = nowIso();
-  db.prepare(
-    `UPDATE agent_tasks SET telegram_progress_message_id = ?, updated_at = ? WHERE workspace_id = ? AND id = ?`
-  ).run(messageId, ts, workspaceId, taskId);
   const admin = createSupabaseAdminClient();
   if (admin) {
     try {
@@ -1235,9 +1525,12 @@ export async function setTaskProgressMessageId(
         .eq('workspace_id', workspaceId)
         .eq('id', taskId);
     } catch {
-      // non-blocking
+      // non-blocking metadata update
     }
   }
+  db.prepare(
+    `UPDATE agent_tasks SET telegram_progress_message_id = ?, updated_at = ? WHERE workspace_id = ? AND id = ?`
+  ).run(messageId, ts, workspaceId, taskId);
 }
 
 export async function renewAgentTaskLease(params: {
@@ -1265,21 +1558,51 @@ export async function renewAgentTaskLease(params: {
   const safeLease = Math.max(30, Math.min(3600, params.leaseSeconds ?? 300));
   const nextLease = new Date(Date.now() + safeLease * 1000).toISOString();
 
-  db.prepare(
-    `UPDATE agent_tasks SET lease_expires_at = ?, updated_at = ? WHERE id = ? AND agent_id = ?`
-  ).run(nextLease, ts, existing.id, params.agentId);
-
   const admin = createSupabaseAdminClient();
   if (admin) {
-    try {
-      await admin
-        .from('agent_tasks')
-        .update({ lease_expires_at: nextLease, updated_at: ts })
-        .eq('id', existing.id)
-        .eq('agent_id', params.agentId);
-    } catch {
-      // non-blocking
+    let q = admin
+      .from('agent_tasks')
+      .update({ lease_expires_at: nextLease, updated_at: ts })
+      .eq('id', existing.id)
+      .eq('workspace_id', params.workspaceId)
+      .eq('agent_id', params.agentId)
+      .in('status', ['claimed', 'processing', 'waiting_for_input', 'waiting_for_approval']);
+    if (existing.lease_token) {
+      q = q.eq('lease_token', existing.lease_token).eq('lease_version', existing.lease_version);
     }
+    const { data: updatedRemote, error } = await q.select('*').maybeSingle();
+    if (error && (error as { code?: string }).code !== '42P01') {
+      return {
+        ok: false,
+        status: 503,
+        code: 'SUPABASE_PERSISTENCE_ERROR',
+        error: `Gagal memperpanjang lease tugas di Supabase: ${sanitizeSupabaseErrorMessage(error.message)}`,
+      };
+    }
+    if (!error && !updatedRemote) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'STALE_TASK_LEASE',
+        error: 'Lease tugas telah berubah atau tugas sudah dialihkan ke worker lain.',
+      };
+    }
+    if (updatedRemote) {
+      mirrorLocallyWithoutFk(() => hydrateAgentTaskLocally(updatedRemote as Record<string, unknown>));
+      await touchAgentActivity({ workspaceId: params.workspaceId, agentId: params.agentId, isHeartbeat: true });
+      return { ok: true, task: mapTaskRow(updatedRemote as Record<string, unknown>) };
+    }
+  }
+
+  const upd = db
+    .prepare(
+      `UPDATE agent_tasks
+       SET lease_expires_at = ?, updated_at = ?
+       WHERE id = ? AND agent_id = ? AND (? IS NULL OR lease_token = ?)`
+    )
+    .run(nextLease, ts, existing.id, params.agentId, existing.lease_token, existing.lease_token);
+  if (Number(upd.changes) === 0) {
+    return { ok: false, status: 409, error: 'Lease tugas telah berubah.', code: 'STALE_TASK_LEASE' };
   }
 
   await touchAgentActivity({ workspaceId: params.workspaceId, agentId: params.agentId, isHeartbeat: true });
@@ -1303,6 +1626,9 @@ export async function requestAgentTaskInput(params: {
   if (existing.status === 'cancelled') {
     return { ok: false, status: 409, error: 'Task telah dibatalkan.', code: 'TASK_CANCELLED' };
   }
+  if (existing.status === 'completed' || existing.status === 'failed') {
+    return { ok: false, status: 409, error: `Task sudah berstatus terminal (${existing.status}).`, code: 'TASK_TERMINAL' };
+  }
   const leaseCheck = verifyTaskLeaseOwnership(existing, params);
   if (!leaseCheck.ok) return leaseCheck;
 
@@ -1313,6 +1639,43 @@ export async function requestAgentTaskInput(params: {
     ...(params.metadata || {}),
   };
 
+  const admin = createSupabaseAdminClient();
+  if (admin) {
+    let q = admin
+      .from('agent_tasks')
+      .update({
+        status: 'waiting_for_input',
+        progress_message: params.question,
+        result_payload: mergedPayload,
+        lease_expires_at: null,
+        updated_at: ts,
+      })
+      .eq('id', existing.id)
+      .eq('workspace_id', params.workspaceId)
+      .eq('agent_id', params.agentId)
+      .in('status', ['claimed', 'processing', 'waiting_for_input']);
+    if (existing.lease_token) {
+      q = q.eq('lease_token', existing.lease_token).eq('lease_version', existing.lease_version);
+    }
+    const { data: updatedRemote, error } = await q.select('*').maybeSingle();
+    if (error && (error as { code?: string }).code !== '42P01') {
+      return {
+        ok: false,
+        status: 503,
+        code: 'SUPABASE_PERSISTENCE_ERROR',
+        error: `Gagal menyimpan permintaan input di Supabase: ${sanitizeSupabaseErrorMessage(error.message)}`,
+      };
+    }
+    if (!error && !updatedRemote) {
+      return { ok: false, status: 409, error: 'Lease tugas telah berubah atau tugas dibatalkan.', code: 'STALE_TASK_LEASE' };
+    }
+    if (updatedRemote) {
+      mirrorLocallyWithoutFk(() => hydrateAgentTaskLocally(updatedRemote as Record<string, unknown>));
+      await touchAgentActivity({ workspaceId: params.workspaceId, agentId: params.agentId });
+      return { ok: true, task: mapTaskRow(updatedRemote as Record<string, unknown>) };
+    }
+  }
+
   db.prepare(
     `UPDATE agent_tasks
      SET status = 'waiting_for_input',
@@ -1322,25 +1685,6 @@ export async function requestAgentTaskInput(params: {
          updated_at = ?
      WHERE id = ? AND agent_id = ?`
   ).run(params.question, JSON.stringify(mergedPayload), ts, existing.id, params.agentId);
-
-  const admin = createSupabaseAdminClient();
-  if (admin) {
-    try {
-      await admin
-        .from('agent_tasks')
-        .update({
-          status: 'waiting_for_input',
-          progress_message: params.question,
-          result_payload: mergedPayload,
-          lease_expires_at: null,
-          updated_at: ts,
-        })
-        .eq('id', existing.id)
-        .eq('agent_id', params.agentId);
-    } catch {
-      // non-blocking
-    }
-  }
 
   await touchAgentActivity({ workspaceId: params.workspaceId, agentId: params.agentId });
   const updated = (await getAgentTaskForAgent(params.workspaceId, params.agentId, existing.id))!;
@@ -1361,50 +1705,114 @@ export async function completeAgentTask(params: {
     return { ok: false, status: 404, error: 'Task tidak ditemukan atau bukan milik agen ini.', code: 'TASK_NOT_FOUND' };
   }
   if (existing.status === 'completed') {
+    // Allow idempotent replay only for the owning worker/lease (reject stale worker with different lease token)
+    if (existing.lease_token && params.leaseToken && !timingSafeTokenEqual(params.leaseToken.trim(), existing.lease_token)) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'STALE_TASK_LEASE',
+        error: 'Tugas sudah diselesaikan oleh lease/worker lain.',
+      };
+    }
     return { ok: true, task: existing, alreadyCompleted: true };
   }
   if (existing.status === 'cancelled') {
     return { ok: false, status: 409, error: 'Task telah dibatalkan.', code: 'TASK_CANCELLED' };
   }
+  if (existing.status === 'pending') {
+    return { ok: false, status: 409, error: 'Task belum diklaim oleh worker.', code: 'STALE_TASK_LEASE' };
+  }
   const leaseCheck = verifyTaskLeaseOwnership(existing, params);
   if (!leaseCheck.ok) return leaseCheck;
 
   const ts = nowIso();
-  const payload = params.resultPayload || {};
-
-  db.prepare(
-    `UPDATE agent_tasks
-     SET status = 'completed',
-         progress_pct = 100,
-         progress_message = 'Selesai',
-         result_text = ?,
-         result_payload_json = ?,
-         lease_expires_at = NULL,
-         completed_at = ?,
-         updated_at = ?
-     WHERE id = ? AND agent_id = ?`
-  ).run(params.resultText, JSON.stringify(payload), ts, ts, existing.id, params.agentId);
+  const payload = {
+    ...existing.result_payload,
+    ...(params.resultPayload || {}),
+  };
 
   const admin = createSupabaseAdminClient();
   if (admin) {
-    try {
-      await admin
-        .from('agent_tasks')
-        .update({
-          status: 'completed',
-          progress_pct: 100,
-          progress_message: 'Selesai',
-          result_text: params.resultText,
-          result_payload: payload,
-          lease_expires_at: null,
-          completed_at: ts,
-          updated_at: ts,
-        })
-        .eq('id', existing.id)
-        .eq('agent_id', params.agentId);
-    } catch {
-      // non-blocking
+    let q = admin
+      .from('agent_tasks')
+      .update({
+        status: 'completed',
+        progress_pct: 100,
+        progress_message: 'Selesai',
+        result_text: params.resultText,
+        result_payload: payload,
+        lease_expires_at: null,
+        completed_at: ts,
+        updated_at: ts,
+      })
+      .eq('id', existing.id)
+      .eq('workspace_id', params.workspaceId)
+      .eq('agent_id', params.agentId)
+      .in('status', ['claimed', 'processing', 'waiting_for_input', 'waiting_for_approval']);
+    if (existing.lease_token) {
+      q = q.eq('lease_token', existing.lease_token).eq('lease_version', existing.lease_version);
     }
+    const { data: updatedRemote, error } = await q.select('*').maybeSingle();
+    if (error && (error as { code?: string }).code !== '42P01') {
+      return {
+        ok: false,
+        status: 503,
+        code: 'SUPABASE_PERSISTENCE_ERROR',
+        error: `Gagal menyimpan penyelesaian tugas ke Supabase: ${sanitizeSupabaseErrorMessage(error.message)}`,
+      };
+    }
+    if (!error && !updatedRemote) {
+      const latest = await getAgentTaskForAgent(params.workspaceId, params.agentId, existing.id);
+      if (latest?.status === 'completed') {
+        if (latest.lease_token && params.leaseToken && !timingSafeTokenEqual(params.leaseToken.trim(), latest.lease_token)) {
+          return { ok: false, status: 409, code: 'STALE_TASK_LEASE', error: 'Tugas sudah diselesaikan oleh worker lain.' };
+        }
+        return { ok: true, task: latest, alreadyCompleted: true };
+      }
+      if (latest?.status === 'cancelled') {
+        return { ok: false, status: 409, error: 'Task telah dibatalkan.', code: 'TASK_CANCELLED' };
+      }
+      return {
+        ok: false,
+        status: 409,
+        code: 'STALE_TASK_LEASE',
+        error: 'Lease tugas sudah kedaluwarsa atau diambil alih oleh worker lain.',
+      };
+    }
+    if (updatedRemote) {
+      mirrorLocallyWithoutFk(() => hydrateAgentTaskLocally(updatedRemote as Record<string, unknown>));
+      await touchAgentActivity({ workspaceId: params.workspaceId, agentId: params.agentId });
+      return { ok: true, task: mapTaskRow(updatedRemote as Record<string, unknown>) };
+    }
+  }
+
+  const upd = db
+    .prepare(
+      `UPDATE agent_tasks
+       SET status = 'completed',
+           progress_pct = 100,
+           progress_message = 'Selesai',
+           result_text = ?,
+           result_payload_json = ?,
+           lease_expires_at = NULL,
+           completed_at = ?,
+           updated_at = ?
+       WHERE id = ? AND agent_id = ?
+         AND status IN ('claimed', 'processing', 'waiting_for_input', 'waiting_for_approval')
+         AND (? IS NULL OR lease_token = ?)`
+    )
+    .run(
+      params.resultText,
+      JSON.stringify(payload),
+      ts,
+      ts,
+      existing.id,
+      params.agentId,
+      existing.lease_token,
+      existing.lease_token
+    );
+  if (Number(upd.changes) === 0) {
+    return { ok: false, status: 409, error: 'Lease tugas telah berubah atau sudah diselesaikan.', code: 'STALE_TASK_LEASE' };
   }
 
   await touchAgentActivity({ workspaceId: params.workspaceId, agentId: params.agentId });
@@ -1437,6 +1845,52 @@ export async function failAgentTask(params: {
   const nextStatus: AgentTaskStatus = shouldRequeue ? 'pending' : 'failed';
   const errCode = params.errorCode || 'AGENT_TASK_ERROR';
 
+  const admin = createSupabaseAdminClient();
+  if (admin) {
+    let q = admin
+      .from('agent_tasks')
+      .update({
+        status: nextStatus,
+        error_code: errCode,
+        error_message: params.errorMessage,
+        claimed_by: null,
+        lease_expires_at: null,
+        lease_token: null,
+        lease_version: existing.lease_version + 1,
+        completed_at: shouldRequeue ? null : ts,
+        updated_at: ts,
+      })
+      .eq('id', existing.id)
+      .eq('workspace_id', params.workspaceId)
+      .eq('agent_id', params.agentId)
+      .not('status', 'in', '("completed","cancelled")');
+    if (existing.lease_token) {
+      q = q.eq('lease_token', existing.lease_token).eq('lease_version', existing.lease_version);
+    }
+    const { data: updatedRemote, error } = await q.select('*').maybeSingle();
+    if (error && (error as { code?: string }).code !== '42P01') {
+      return {
+        ok: false,
+        status: 503,
+        code: 'SUPABASE_PERSISTENCE_ERROR',
+        error: `Gagal menyimpan status gagal tugas ke Supabase: ${sanitizeSupabaseErrorMessage(error.message)}`,
+      };
+    }
+    if (!error && !updatedRemote) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'STALE_TASK_LEASE',
+        error: 'Lease tugas telah berubah atau sudah diambil worker lain.',
+      };
+    }
+    if (updatedRemote) {
+      mirrorLocallyWithoutFk(() => hydrateAgentTaskLocally(updatedRemote as Record<string, unknown>));
+      await touchAgentActivity({ workspaceId: params.workspaceId, agentId: params.agentId });
+      return { ok: true, task: mapTaskRow(updatedRemote as Record<string, unknown>), requeued: shouldRequeue };
+    }
+  }
+
   db.prepare(
     `UPDATE agent_tasks
      SET status = ?,
@@ -1444,6 +1898,8 @@ export async function failAgentTask(params: {
          error_message = ?,
          claimed_by = NULL,
          lease_expires_at = NULL,
+         lease_token = NULL,
+         lease_version = COALESCE(lease_version, 0) + 1,
          completed_at = ?,
          updated_at = ?
      WHERE id = ? AND agent_id = ?`
@@ -1456,27 +1912,6 @@ export async function failAgentTask(params: {
     existing.id,
     params.agentId
   );
-
-  const admin = createSupabaseAdminClient();
-  if (admin) {
-    try {
-      await admin
-        .from('agent_tasks')
-        .update({
-          status: nextStatus,
-          error_code: errCode,
-          error_message: params.errorMessage,
-          claimed_by: null,
-          lease_expires_at: null,
-          completed_at: shouldRequeue ? null : ts,
-          updated_at: ts,
-        })
-        .eq('id', existing.id)
-        .eq('agent_id', params.agentId);
-    } catch {
-      // non-blocking
-    }
-  }
 
   await touchAgentActivity({ workspaceId: params.workspaceId, agentId: params.agentId });
   const updated = (await getAgentTaskForAgent(params.workspaceId, params.agentId, existing.id))!;
@@ -1502,6 +1937,41 @@ export async function cancelAgentTask(params: {
 
   const ts = nowIso();
   const reason = params.reason || 'Dibatalkan oleh administrator.';
+  const admin = createSupabaseAdminClient();
+
+  if (admin) {
+    const { data: updatedRemote, error } = await admin
+      .from('agent_tasks')
+      .update({
+        status: 'cancelled',
+        error_code: 'CANCELLED',
+        error_message: reason,
+        lease_expires_at: null,
+        lease_token: null,
+        lease_version: existing.lease_version + 1,
+        cancelled_at: ts,
+        updated_at: ts,
+      })
+      .eq('id', existing.id)
+      .eq('workspace_id', params.workspaceId)
+      .not('status', 'in', '("completed","cancelled")')
+      .select('*')
+      .maybeSingle();
+
+    if (error && (error as { code?: string }).code !== '42P01') {
+      return {
+        ok: false,
+        status: 503,
+        error: `Gagal membatalkan tugas di Supabase: ${sanitizeSupabaseErrorMessage(error.message)}`,
+      };
+    }
+    if (updatedRemote) {
+      mirrorLocallyWithoutFk(() => hydrateAgentTaskLocally(updatedRemote as Record<string, unknown>));
+      return { ok: true, task: mapTaskRow(updatedRemote as Record<string, unknown>) };
+    }
+    const latest = await getAgentTaskByIdWorkspace(params.workspaceId, existing.id);
+    if (latest) return { ok: true, task: latest };
+  }
 
   db.prepare(
     `UPDATE agent_tasks
@@ -1509,30 +1979,12 @@ export async function cancelAgentTask(params: {
          error_code = 'CANCELLED',
          error_message = ?,
          lease_expires_at = NULL,
+         lease_token = NULL,
+         lease_version = COALESCE(lease_version, 0) + 1,
          cancelled_at = ?,
          updated_at = ?
-     WHERE id = ? AND workspace_id = ?`
+     WHERE id = ? AND workspace_id = ? AND status NOT IN ('completed', 'cancelled')`
   ).run(reason, ts, ts, existing.id, params.workspaceId);
-
-  const admin = createSupabaseAdminClient();
-  if (admin) {
-    try {
-      await admin
-        .from('agent_tasks')
-        .update({
-          status: 'cancelled',
-          error_code: 'CANCELLED',
-          error_message: reason,
-          lease_expires_at: null,
-          cancelled_at: ts,
-          updated_at: ts,
-        })
-        .eq('id', existing.id)
-        .eq('workspace_id', params.workspaceId);
-    } catch {
-      // non-blocking
-    }
-  }
 
   const updated = (await getAgentTaskByIdWorkspace(params.workspaceId, existing.id))!;
   return { ok: true, task: updated };
@@ -1551,47 +2003,71 @@ export async function retryAgentTaskAdmin(params: {
   }
 
   const ts = nowIso();
-  db.prepare(
-    `UPDATE agent_tasks
-     SET status = 'pending',
-         attempt_count = 0,
-         claimed_by = NULL,
-         claimed_at = NULL,
-         lease_expires_at = NULL,
-         progress_pct = 0,
-         progress_message = 'Diantrekan ulang oleh admin',
-         error_code = NULL,
-         error_message = NULL,
-         completed_at = NULL,
-         cancelled_at = NULL,
-         updated_at = ?
-     WHERE id = ? AND workspace_id = ?`
-  ).run(ts, existing.id, params.workspaceId);
-
   const admin = createSupabaseAdminClient();
   if (admin) {
-    try {
-      await admin
-        .from('agent_tasks')
-        .update({
-          status: 'pending',
-          attempt_count: 0,
-          claimed_by: null,
-          claimed_at: null,
-          lease_expires_at: null,
-          progress_pct: 0,
-          progress_message: 'Diantrekan ulang oleh admin',
-          error_code: null,
-          error_message: null,
-          completed_at: null,
-          cancelled_at: null,
-          updated_at: ts,
-        })
-        .eq('id', existing.id)
-        .eq('workspace_id', params.workspaceId);
-    } catch {
-      // non-blocking
+    const { data: updatedRemote, error } = await admin
+      .from('agent_tasks')
+      .update({
+        status: 'pending',
+        attempt_count: 0,
+        claimed_by: null,
+        claimed_at: null,
+        lease_expires_at: null,
+        lease_token: null,
+        lease_version: existing.lease_version + 1,
+        progress_pct: 0,
+        progress_message: 'Diantrekan ulang oleh admin',
+        error_code: null,
+        error_message: null,
+        completed_at: null,
+        cancelled_at: null,
+        updated_at: ts,
+      })
+      .eq('id', existing.id)
+      .eq('workspace_id', params.workspaceId)
+      .in('status', ['failed', 'cancelled', 'waiting_for_input'])
+      .select('*')
+      .maybeSingle();
+
+    if (error && (error as { code?: string }).code !== '42P01') {
+      return {
+        ok: false,
+        status: 503,
+        error: `Gagal mengantrekan ulang tugas di Supabase: ${sanitizeSupabaseErrorMessage(error.message)}`,
+      };
     }
+    if (!error && !updatedRemote) {
+      return { ok: false, status: 409, error: 'Status tugas sudah berubah sehingga tidak dapat diulang bersamaan.' };
+    }
+    if (updatedRemote) {
+      mirrorLocallyWithoutFk(() => hydrateAgentTaskLocally(updatedRemote as Record<string, unknown>));
+      return { ok: true, task: mapTaskRow(updatedRemote as Record<string, unknown>) };
+    }
+  }
+
+  const upd = db
+    .prepare(
+      `UPDATE agent_tasks
+       SET status = 'pending',
+           attempt_count = 0,
+           claimed_by = NULL,
+           claimed_at = NULL,
+           lease_expires_at = NULL,
+           lease_token = NULL,
+           lease_version = COALESCE(lease_version, 0) + 1,
+           progress_pct = 0,
+           progress_message = 'Diantrekan ulang oleh admin',
+           error_code = NULL,
+           error_message = NULL,
+           completed_at = NULL,
+           cancelled_at = NULL,
+           updated_at = ?
+       WHERE id = ? AND workspace_id = ? AND status IN ('failed', 'cancelled', 'waiting_for_input')`
+    )
+    .run(ts, existing.id, params.workspaceId);
+
+  if (Number(upd.changes) === 0) {
+    return { ok: false, status: 409, error: 'Task tidak lagi dalam status yang dapat diulang.' };
   }
 
   const updated = (await getAgentTaskByIdWorkspace(params.workspaceId, existing.id))!;
@@ -1651,6 +2127,12 @@ export async function createTelegramPublishingApproval(params: {
     }
   | { ok: false; status: number; error: string; code: string }
 > {
+  // Authoritative cold-start hydration of workspace, agent, groups, accounts, OAuth creds, and target media asset
+  await Promise.all([
+    ensureApiKeyRuntimeHydrated(params.workspaceId),
+    refreshSingleMediaAssetFromSupabase(params.workspaceId, params.mediaAssetId).catch(() => undefined),
+  ]);
+
   const agent = getWorkspaceAgent(params.workspaceId, params.agentId);
   if (!agent || !agent.is_enabled || agent.archived_at) {
     return { ok: false, status: 403, error: 'Agen tidak aktif atau tidak ditemukan.', code: 'AGENT_INACTIVE' };
@@ -1764,34 +2246,7 @@ export async function createTelegramPublishingApproval(params: {
   const ttlMins = Math.max(5, Math.min(1440, params.ttlMinutes ?? 60));
   const expiresAt = new Date(Date.now() + ttlMins * 60 * 1000).toISOString();
 
-  db.prepare(
-    `INSERT INTO telegram_publishing_approvals (
-      id, workspace_id, agent_id, task_id, media_asset_id,
-      telegram_chat_id, telegram_user_id, telegram_message_id,
-      caption, hashtags, account_ids_json, schedule_mode, scheduled_at,
-      privacy_status, payload_hash, status, expires_at, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`
-  ).run(
-    id,
-    params.workspaceId,
-    params.agentId,
-    params.taskId ?? null,
-    asset.id,
-    params.telegramChatId,
-    params.telegramUserId ?? null,
-    caption,
-    hashtags,
-    JSON.stringify(dedupAccountIds),
-    scheduleMode,
-    normalizedScheduledAt,
-    privacyStatus,
-    payloadHash,
-    expiresAt,
-    ts,
-    ts
-  );
-
-  await mirrorRowToSupabase('telegram_publishing_approvals', {
+  const remotePayload = {
     id,
     workspace_id: params.workspaceId,
     agent_id: params.agentId,
@@ -1810,7 +2265,76 @@ export async function createTelegramPublishingApproval(params: {
     expires_at: expiresAt,
     created_at: ts,
     updated_at: ts,
-  });
+  };
+
+  // Persist authoritatively to Supabase BEFORE reporting success (works across Vercel instances)
+  const admin = createSupabaseAdminClient();
+  if (admin) {
+    const { data: insertedApproval, error: insErr } = await admin
+      .from('telegram_publishing_approvals')
+      .insert(remotePayload)
+      .select('*')
+      .single();
+    if (insErr && (insErr as { code?: string }).code !== '42P01') {
+      return {
+        ok: false,
+        status: 503,
+        code: 'SUPABASE_PERSISTENCE_ERROR',
+        error: `Gagal menyimpan permintaan persetujuan ke Supabase: ${sanitizeSupabaseErrorMessage(insErr.message)}`,
+      };
+    }
+    if (insertedApproval) {
+      mirrorLocallyWithoutFk(() =>
+        hydrateTelegramPublishingApprovalLocally(insertedApproval as Record<string, unknown>)
+      );
+    }
+
+    if (params.taskId) {
+      const { error: taskErr } = await admin
+        .from('agent_tasks')
+        .update({
+          status: 'waiting_for_approval',
+          progress_message: 'Menunggu persetujuan publikasi di Telegram',
+          lease_expires_at: null,
+          updated_at: ts,
+        })
+        .eq('id', params.taskId)
+        .eq('workspace_id', params.workspaceId)
+        .eq('agent_id', params.agentId);
+      if (taskErr && (taskErr as { code?: string }).code !== '42P01') {
+        console.warn('[AgentTasks] Failed to update task status to waiting_for_approval:', taskErr.message);
+      }
+    }
+  } else {
+    mirrorLocallyWithoutFk(() => {
+      db.prepare(
+        `INSERT INTO telegram_publishing_approvals (
+          id, workspace_id, agent_id, task_id, media_asset_id,
+          telegram_chat_id, telegram_user_id, telegram_message_id,
+          caption, hashtags, account_ids_json, schedule_mode, scheduled_at,
+          privacy_status, payload_hash, status, expires_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`
+      ).run(
+        id,
+        params.workspaceId,
+        params.agentId,
+        params.taskId ?? null,
+        asset.id,
+        params.telegramChatId,
+        params.telegramUserId ?? null,
+        caption,
+        hashtags,
+        JSON.stringify(dedupAccountIds),
+        scheduleMode,
+        normalizedScheduledAt,
+        privacyStatus,
+        payloadHash,
+        expiresAt,
+        ts,
+        ts
+      );
+    });
+  }
 
   if (params.taskId) {
     db.prepare(
@@ -1821,23 +2345,6 @@ export async function createTelegramPublishingApproval(params: {
            updated_at = ?
        WHERE id = ? AND agent_id = ?`
     ).run(ts, params.taskId, params.agentId);
-    const admin = createSupabaseAdminClient();
-    if (admin) {
-      try {
-        await admin
-          .from('agent_tasks')
-          .update({
-            status: 'waiting_for_approval',
-            progress_message: 'Menunggu persetujuan publikasi di Telegram',
-            lease_expires_at: null,
-            updated_at: ts,
-          })
-          .eq('id', params.taskId)
-          .eq('agent_id', params.agentId);
-      } catch {
-        // non-blocking
-      }
-    }
   }
 
   const row = db
@@ -1857,9 +2364,6 @@ export async function setApprovalTelegramMessageId(
   messageId: number
 ): Promise<void> {
   const ts = nowIso();
-  db.prepare(
-    `UPDATE telegram_publishing_approvals SET telegram_message_id = ?, updated_at = ? WHERE id = ?`
-  ).run(messageId, ts, approvalId);
   const admin = createSupabaseAdminClient();
   if (admin) {
     try {
@@ -1868,9 +2372,12 @@ export async function setApprovalTelegramMessageId(
         .update({ telegram_message_id: messageId, updated_at: ts })
         .eq('id', approvalId);
     } catch {
-      // non-blocking
+      // non-blocking metadata update
     }
   }
+  db.prepare(
+    `UPDATE telegram_publishing_approvals SET telegram_message_id = ?, updated_at = ? WHERE id = ?`
+  ).run(messageId, ts, approvalId);
 }
 
 export async function decideTelegramPublishingApproval(params: {
@@ -1890,6 +2397,20 @@ export async function decideTelegramPublishingApproval(params: {
     }
   | { ok: false; code: string; error: string }
 > {
+  // CRITICAL SERVERLESS FIX: Hydrate authoritative approval + all dependencies directly from Supabase
+  // so approval cards created on Instance A work reliably when clicked on Instance B!
+  const hydrated = await ensureApprovalContextHydrated(params.workspaceId, params.approvalId);
+  if (hydrated.fetchError) {
+    return {
+      ok: false,
+      code: 'SUPABASE_READ_ERROR',
+      error: `Gagal memuat permintaan persetujuan dari Supabase: ${hydrated.fetchError}`,
+    };
+  }
+  if (hydrated.checked && !hydrated.found) {
+    return { ok: false, code: 'APPROVAL_NOT_FOUND', error: 'Permintaan persetujuan tidak ditemukan.' };
+  }
+
   const row = db
     .prepare(`SELECT * FROM telegram_publishing_approvals WHERE workspace_id = ? AND id = ? LIMIT 1`)
     .get(params.workspaceId, params.approvalId) as Record<string, unknown> | undefined;
@@ -1900,6 +2421,7 @@ export async function decideTelegramPublishingApproval(params: {
 
   const approval = mapApprovalRow(row);
   const ts = nowIso();
+  const admin = createSupabaseAdminClient();
 
   // Ownership check: callback must come from the same Telegram chat (and user if bound)
   if (approval.telegram_chat_id !== params.telegramChatId) {
@@ -1919,20 +2441,17 @@ export async function decideTelegramPublishingApproval(params: {
 
   // Expiry check
   if (new Date(approval.expires_at).getTime() <= Date.now()) {
+    if (admin) {
+      await admin
+        .from('telegram_publishing_approvals')
+        .update({ status: 'expired', updated_at: ts })
+        .eq('id', approval.id)
+        .eq('workspace_id', params.workspaceId)
+        .eq('status', 'pending');
+    }
     db.prepare(
       `UPDATE telegram_publishing_approvals SET status = 'expired', updated_at = ? WHERE id = ?`
     ).run(ts, approval.id);
-    const admin = createSupabaseAdminClient();
-    if (admin) {
-      try {
-        await admin
-          .from('telegram_publishing_approvals')
-          .update({ status: 'expired', updated_at: ts })
-          .eq('id', approval.id);
-      } catch {
-        // non-blocking
-      }
-    }
     return { ok: false, code: 'APPROVAL_EXPIRED', error: 'Tombol persetujuan sudah kedaluwarsa. Minta agen membuat persetujuan baru.' };
   }
 
@@ -1949,9 +2468,7 @@ export async function decideTelegramPublishingApproval(params: {
     privacyStatus: approval.privacy_status,
   });
 
-  const aBuf = Buffer.from(approval.payload_hash, 'utf8');
-  const bBuf = Buffer.from(expectedHash, 'utf8');
-  if (aBuf.length !== bBuf.length || !crypto.timingSafeEqual(aBuf, bBuf)) {
+  if (!timingSafeTokenEqual(approval.payload_hash, expectedHash)) {
     return {
       ok: false,
       code: 'APPROVAL_PAYLOAD_TAMPERED',
@@ -1960,40 +2477,75 @@ export async function decideTelegramPublishingApproval(params: {
   }
 
   if (params.decision === 'reject') {
-    const rejUpd = db.prepare(
-      `UPDATE telegram_publishing_approvals
-       SET status = 'rejected', decided_by_telegram_user_id = ?, decided_at = ?, updated_at = ?
-       WHERE id = ? AND workspace_id = ? AND status = 'pending'`
-    ).run(params.telegramUserId, ts, ts, approval.id, params.workspaceId);
-    if (Number(rejUpd.changes) === 0) {
-      return {
-        ok: false,
-        code: 'APPROVAL_ALREADY_DECIDED',
-        error: 'Permintaan persetujuan ini sudah diproses sebelumnya.',
-      };
-    }
-
-    const admin = createSupabaseAdminClient();
     if (admin) {
-      try {
-        await admin
-          .from('telegram_publishing_approvals')
-          .update({
-            status: 'rejected',
-            decided_by_telegram_user_id: params.telegramUserId,
-            decided_at: ts,
-            updated_at: ts,
-          })
-          .eq('id', approval.id)
-          .eq('status', 'pending');
-      } catch {
-        // non-blocking
+      const { data: rejectedRemote, error: rejErr } = await admin
+        .from('telegram_publishing_approvals')
+        .update({
+          status: 'rejected',
+          decided_by_telegram_user_id: params.telegramUserId,
+          decided_at: ts,
+          updated_at: ts,
+        })
+        .eq('id', approval.id)
+        .eq('workspace_id', params.workspaceId)
+        .eq('status', 'pending')
+        .select('*')
+        .maybeSingle();
+
+      if (rejErr && (rejErr as { code?: string }).code !== '42P01') {
+        return {
+          ok: false,
+          code: 'SUPABASE_PERSISTENCE_ERROR',
+          error: `Gagal menyimpan penolakan persetujuan di Supabase: ${sanitizeSupabaseErrorMessage(rejErr.message)}`,
+        };
+      }
+      if (!rejErr && !rejectedRemote) {
+        return {
+          ok: false,
+          code: 'APPROVAL_ALREADY_DECIDED',
+          error: 'Permintaan persetujuan ini sudah diproses sebelumnya.',
+        };
+      }
+      if (rejectedRemote) {
+        mirrorLocallyWithoutFk(() =>
+          hydrateTelegramPublishingApprovalLocally(rejectedRemote as Record<string, unknown>)
+        );
+      }
+    } else {
+      const rejUpd = db
+        .prepare(
+          `UPDATE telegram_publishing_approvals
+           SET status = 'rejected', decided_by_telegram_user_id = ?, decided_at = ?, updated_at = ?
+           WHERE id = ? AND workspace_id = ? AND status = 'pending'`
+        )
+        .run(params.telegramUserId, ts, ts, approval.id, params.workspaceId);
+      if (Number(rejUpd.changes) === 0) {
+        return {
+          ok: false,
+          code: 'APPROVAL_ALREADY_DECIDED',
+          error: 'Permintaan persetujuan ini sudah diproses sebelumnya.',
+        };
       }
     }
 
     if (approval.task_id) {
+      if (admin) {
+        await admin
+          .from('agent_tasks')
+          .update({
+            status: 'cancelled',
+            error_code: 'APPROVAL_REJECTED',
+            error_message: 'Publikasi ditolak pengguna di Telegram',
+            lease_expires_at: null,
+            lease_token: null,
+            cancelled_at: ts,
+            updated_at: ts,
+          })
+          .eq('id', approval.task_id)
+          .eq('workspace_id', params.workspaceId);
+      }
       db.prepare(
-        `UPDATE agent_tasks SET status = 'cancelled', error_code = 'APPROVAL_REJECTED', error_message = 'Publikasi ditolak pengguna di Telegram', cancelled_at = ?, updated_at = ? WHERE id = ?`
+        `UPDATE agent_tasks SET status = 'cancelled', error_code = 'APPROVAL_REJECTED', error_message = 'Publikasi ditolak pengguna di Telegram', lease_expires_at = NULL, lease_token = NULL, cancelled_at = ?, updated_at = ? WHERE id = ?`
       ).run(ts, ts, approval.task_id);
     }
 
@@ -2003,62 +2555,84 @@ export async function decideTelegramPublishingApproval(params: {
     return { ok: true, status: 'rejected', approval: updated };
   }
 
-  // Atomic single-use CAS lock: claim approval ('pending' -> 'processing') BEFORE creating jobs
-  // Prevents duplicate concurrent Telegram callbacks from ever creating duplicate publish jobs!
-  const lockUpd = db
-    .prepare(
-      `UPDATE telegram_publishing_approvals
-       SET status = 'processing', decided_by_telegram_user_id = ?, updated_at = ?
-       WHERE id = ? AND workspace_id = ? AND status = 'pending' AND expires_at > ?`
-    )
-    .run(params.telegramUserId, ts, approval.id, params.workspaceId, ts);
+  // Authoritative atomic single-use CAS lock in Supabase FIRST ('pending' -> 'processing')
+  // Prevents duplicate concurrent Telegram callbacks across Instance A & Instance B from EVER creating duplicate publish jobs!
+  if (admin) {
+    const { data: lockedRemote, error: lockErr } = await admin
+      .from('telegram_publishing_approvals')
+      .update({
+        status: 'processing',
+        decided_by_telegram_user_id: params.telegramUserId,
+        updated_at: ts,
+      })
+      .eq('id', approval.id)
+      .eq('workspace_id', params.workspaceId)
+      .eq('status', 'pending')
+      .gt('expires_at', ts)
+      .select('*')
+      .maybeSingle();
 
-  if (Number(lockUpd.changes) === 0) {
-    return {
-      ok: false,
-      code: 'APPROVAL_ALREADY_DECIDED',
-      error: 'Permintaan persetujuan ini sudah diproses atau sedang diproses oleh klik sebelumnya.',
-    };
-  }
+    if (lockErr && (lockErr as { code?: string }).code !== '42P01') {
+      return {
+        ok: false,
+        code: 'SUPABASE_PERSISTENCE_ERROR',
+        error: `Gagal mengunci persetujuan publikasi di Supabase: ${sanitizeSupabaseErrorMessage(lockErr.message)}`,
+      };
+    }
+    if (!lockErr && !lockedRemote) {
+      return {
+        ok: false,
+        code: 'APPROVAL_ALREADY_DECIDED',
+        error: 'Permintaan persetujuan ini sudah dikonsumsi oleh klik sebelumnya atau sudah kedaluwarsa.',
+      };
+    }
+    if (lockedRemote) {
+      mirrorLocallyWithoutFk(() =>
+        hydrateTelegramPublishingApprovalLocally(lockedRemote as Record<string, unknown>)
+      );
+    }
+  } else {
+    const lockUpd = db
+      .prepare(
+        `UPDATE telegram_publishing_approvals
+         SET status = 'processing', decided_by_telegram_user_id = ?, updated_at = ?
+         WHERE id = ? AND workspace_id = ? AND status = 'pending' AND expires_at > ?`
+      )
+      .run(params.telegramUserId, ts, approval.id, params.workspaceId, ts);
 
-  const adminLock = createSupabaseAdminClient();
-  if (adminLock) {
-    try {
-      const { data: lockedRemote, error: lockErr } = await adminLock
-        .from('telegram_publishing_approvals')
-        .update({ status: 'processing', decided_by_telegram_user_id: params.telegramUserId, updated_at: ts })
-        .eq('id', approval.id)
-        .eq('workspace_id', params.workspaceId)
-        .eq('status', 'pending')
-        .select('id');
-      if (!lockErr && Array.isArray(lockedRemote) && lockedRemote.length === 0) {
-        return {
-          ok: false,
-          code: 'APPROVAL_ALREADY_DECIDED',
-          error: 'Permintaan persetujuan ini sudah dikonsumsi oleh permintaan sebelumnya.',
-        };
-      }
-    } catch {
-      // fallback if Migration 009 'processing' status check not yet applied
+    if (Number(lockUpd.changes) === 0) {
+      return {
+        ok: false,
+        code: 'APPROVAL_ALREADY_DECIDED',
+        error: 'Permintaan persetujuan ini sudah diproses atau sedang diproses oleh klik sebelumnya.',
+      };
     }
   }
 
-  const markApprovalFailed = (msg: string) => {
+  const markApprovalFailed = async (msg: string) => {
+    const failTs = nowIso();
+    if (admin) {
+      await admin
+        .from('telegram_publishing_approvals')
+        .update({ status: 'failed', error_message: msg, updated_at: failTs })
+        .eq('id', approval.id)
+        .eq('workspace_id', params.workspaceId);
+    }
     db.prepare(
       `UPDATE telegram_publishing_approvals SET status = 'failed', error_message = ?, updated_at = ? WHERE id = ?`
-    ).run(msg, nowIso(), approval.id);
+    ).run(msg, failTs, approval.id);
   };
 
   // Re-validate agent & account permissions right before creating real publish jobs
   const agent = getWorkspaceAgent(params.workspaceId, approval.agent_id);
   if (!agent || !agent.is_enabled || agent.archived_at) {
-    markApprovalFailed('Agen tidak aktif saat persetujuan diproses.');
+    await markApprovalFailed('Agen tidak aktif saat persetujuan diproses.');
     return { ok: false, code: 'AGENT_INACTIVE', error: 'Agen tidak aktif saat persetujuan diproses.' };
   }
 
   const allowedSet = new Set(resolveAgentAllowedAccounts(params.workspaceId, agent));
   if (approval.account_ids.some((id) => !allowedSet.has(id))) {
-    markApprovalFailed('Izin akun agen telah berubah; publikasi dibatalkan demi keamanan.');
+    await markApprovalFailed('Izin akun agen telah berubah; publikasi dibatalkan demi keamanan.');
     return {
       ok: false,
       code: 'ACCOUNT_FORBIDDEN',
@@ -2081,6 +2655,7 @@ export async function decideTelegramPublishingApproval(params: {
   }>;
 
   if (accounts.length === 0) {
+    await markApprovalFailed('Akun sosial tujuan tidak lagi tersedia.');
     return { ok: false, code: 'ACCOUNTS_UNAVAILABLE', error: 'Akun sosial tujuan tidak lagi tersedia.' };
   }
 
@@ -2090,10 +2665,12 @@ export async function decideTelegramPublishingApproval(params: {
       .get(params.workspaceId, acc.platform) as { is_enabled: number; status: string; config_metadata_json: string } | undefined;
     const effCfg = cfg ? resolveEffectiveIntegrationStatus(cfg.status, cfg.config_metadata_json) : 'Not Configured';
     if (!cfg || effCfg === 'Not Configured' || !cfg.is_enabled) {
+      await markApprovalFailed(`Integrasi ${acc.platform} belum aktif.`);
       return { ok: false, code: 'INTEGRATION_DISABLED', error: `Integrasi ${acc.platform} belum aktif.` };
     }
     const elig = isAccountQueueEligible(acc.connection_status, acc.metadata_json);
     if (!elig.eligible) {
+      await markApprovalFailed(`Akun ${acc.display_name} (${acc.platform}) berstatus ${elig.effectiveStatus}.`);
       return {
         ok: false,
         code: 'ACCOUNT_DISCONNECTED',
@@ -2108,6 +2685,7 @@ export async function decideTelegramPublishingApproval(params: {
     | { id: string; title: string | null; original_filename: string }
     | undefined;
   if (!asset) {
+    await markApprovalFailed('Media asset tidak lagi tersedia.');
     return { ok: false, code: 'MEDIA_NOT_FOUND', error: 'Media asset tidak lagi tersedia.' };
   }
 
@@ -2129,64 +2707,69 @@ export async function decideTelegramPublishingApproval(params: {
   );
   const postSourceType = agent.agent_type === 'muse_ai' ? 'muse_agent' : 'ai_agent';
 
-  db.prepare(
-    `INSERT INTO posts (
-      id, workspace_id, media_asset_id, title, universal_caption, hashtags, tags, instructions_json,
-      source_type, agent_id, api_key_id, schedule_mode, scheduled_at, idempotency_key, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, ?, NULL, ?, ?, ?, ?, ?)`
-  ).run(
-    postId,
-    params.workspaceId,
-    asset.id,
-    resolvedTitle,
-    approval.caption,
-    approval.hashtags,
-    JSON.stringify({ approved_via: 'telegram', approval_id: approval.id, approved_by: params.telegramUserId }),
-    postSourceType,
-    approval.agent_id,
-    approval.schedule_mode,
-    approval.schedule_mode === 'scheduled' ? scheduledForIso : null,
-    `tg-approval:${approval.id}`,
-    ts,
-    ts
-  );
-
-  for (const acc of accounts) {
-    const targetId = newId();
-    const jobId = newId();
-    const jobStatus = approval.schedule_mode === 'scheduled' ? 'Scheduled' : 'Queued';
-
+  mirrorLocallyWithoutFk(() => {
     db.prepare(
-      `INSERT INTO post_targets (
-        id, post_id, social_account_id, platform, custom_caption, privacy_status, created_at
-      ) VALUES (?, ?, ?, ?, NULL, ?, ?)`
-    ).run(targetId, postId, acc.id, acc.platform, approval.privacy_status, ts);
-
-    db.prepare(
-      `INSERT INTO publish_jobs (
-        id, workspace_id, post_id, post_target_id, media_asset_id, social_account_id,
-        platform, agent_id, status, processing_stage, progress_pct, idempotency_key, retry_count, max_retries,
-        scheduled_for, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?, ?)`
+      `INSERT INTO posts (
+        id, workspace_id, media_asset_id, title, universal_caption, hashtags, tags, instructions_json,
+        source_type, agent_id, api_key_id, schedule_mode, scheduled_at, idempotency_key, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, ?, NULL, ?, ?, ?, ?, ?)`
     ).run(
-      jobId,
-      params.workspaceId,
       postId,
-      targetId,
+      params.workspaceId,
       asset.id,
-      acc.id,
-      acc.platform,
+      resolvedTitle,
+      approval.caption,
+      approval.hashtags,
+      JSON.stringify({ approved_via: 'telegram', approval_id: approval.id, approved_by: params.telegramUserId }),
+      postSourceType,
       approval.agent_id,
-      jobStatus,
-      jobStatus,
-      `tg-approval:${approval.id}:${acc.id}`,
-      maxRetries,
-      scheduledForIso,
+      approval.schedule_mode,
+      approval.schedule_mode === 'scheduled' ? scheduledForIso : null,
+      `tg-approval:${approval.id}`,
       ts,
       ts
     );
-  }
 
+    for (const acc of accounts) {
+      const targetId = newId();
+      const jobId = newId();
+      const jobStatus = approval.schedule_mode === 'scheduled' ? 'Scheduled' : 'Queued';
+
+      db.prepare(
+        `INSERT INTO post_targets (
+          id, post_id, social_account_id, platform, custom_caption, privacy_status, created_at
+        ) VALUES (?, ?, ?, ?, NULL, ?, ?)`
+      ).run(targetId, postId, acc.id, acc.platform, approval.privacy_status, ts);
+
+      db.prepare(
+        `INSERT INTO publish_jobs (
+          id, workspace_id, post_id, post_target_id, media_asset_id, social_account_id,
+          platform, agent_id, status, processing_stage, progress_pct, idempotency_key, retry_count, max_retries,
+          scheduled_for, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?, ?)`
+      ).run(
+        jobId,
+        params.workspaceId,
+        postId,
+        targetId,
+        asset.id,
+        acc.id,
+        acc.platform,
+        approval.agent_id,
+        jobStatus,
+        jobStatus,
+        `tg-approval:${approval.id}:${acc.id}`,
+        maxRetries,
+        scheduledForIso,
+        ts,
+        ts
+      );
+    }
+
+    db.prepare(`UPDATE media_assets SET status = 'in_use', updated_at = ? WHERE id = ?`).run(ts, asset.id);
+  });
+
+  // Authoritative persistence of post + targets + publish_jobs to Supabase BEFORE confirming approval!
   try {
     await persistNewPostAndJobsAuthoritative({
       workspaceId: params.workspaceId,
@@ -2194,7 +2777,35 @@ export async function decideTelegramPublishingApproval(params: {
       mediaAssetId: asset.id,
     });
   } catch (err) {
-    console.warn('[AgentTasks] persistNewPostAndJobsAuthoritative warning:', err instanceof Error ? err.message : String(err));
+    const errMsg = err instanceof Error ? err.message : 'Gagal menyimpan job publikasi ke Supabase.';
+    try {
+      db.prepare(`DELETE FROM posts WHERE id = ?`).run(postId);
+    } catch {
+      // best-effort local rollback
+    }
+    await markApprovalFailed(errMsg);
+    return {
+      ok: false,
+      code: 'PERSISTENCE_ERROR',
+      error: `Gagal menyimpan antrean publikasi ke Supabase: ${errMsg}`,
+    };
+  }
+
+  if (admin) {
+    const { error: finErr } = await admin
+      .from('telegram_publishing_approvals')
+      .update({
+        status: 'approved',
+        decided_by_telegram_user_id: params.telegramUserId,
+        decided_at: ts,
+        post_id: postId,
+        updated_at: ts,
+      })
+      .eq('id', approval.id)
+      .eq('workspace_id', params.workspaceId);
+    if (finErr && (finErr as { code?: string }).code !== '42P01') {
+      console.warn('[AgentTasks] Approval final status update warning:', finErr.message);
+    }
   }
 
   db.prepare(
@@ -2203,27 +2814,23 @@ export async function decideTelegramPublishingApproval(params: {
      WHERE id = ?`
   ).run(params.telegramUserId, ts, postId, ts, approval.id);
 
-  const admin = createSupabaseAdminClient();
-  if (admin) {
-    try {
+  if (approval.task_id) {
+    if (admin) {
       await admin
-        .from('telegram_publishing_approvals')
+        .from('agent_tasks')
         .update({
-          status: 'approved',
-          decided_by_telegram_user_id: params.telegramUserId,
-          decided_at: ts,
-          post_id: postId,
+          status: 'completed',
+          progress_pct: 100,
+          progress_message: 'Publikasi disetujui dan masuk antrean',
+          lease_expires_at: null,
+          completed_at: ts,
           updated_at: ts,
         })
-        .eq('id', approval.id);
-    } catch {
-      // non-blocking
+        .eq('id', approval.task_id)
+        .eq('workspace_id', params.workspaceId);
     }
-  }
-
-  if (approval.task_id) {
     db.prepare(
-      `UPDATE agent_tasks SET status = 'completed', progress_pct = 100, progress_message = 'Publikasi disetujui dan masuk antrean', completed_at = ?, updated_at = ? WHERE id = ?`
+      `UPDATE agent_tasks SET status = 'completed', progress_pct = 100, progress_message = 'Publikasi disetujui dan masuk antrean', lease_expires_at = NULL, completed_at = ?, updated_at = ? WHERE id = ?`
     ).run(ts, ts, approval.task_id);
   }
 

@@ -13,6 +13,11 @@ import {
   sanitizeDownloadFilename,
 } from './storage.ts';
 import { getAgentTaskForAgent, type TaskAttachment } from './agentTasks.ts';
+import {
+  ensureWorkspaceBaselineHydrated,
+  refreshExpiredTelegramAttachmentsFromSupabase,
+  refreshTelegramAttachmentCacheFromSupabase,
+} from './sync.ts';
 
 // Telegram Bot API standard download cap is 20 MB
 export const TELEGRAM_MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
@@ -361,7 +366,8 @@ export async function retrieveTaskTelegramAttachment(params: {
   const baseUrl = (getTrustedProductionUrl(params.workspaceId) || params.baseUrl).replace(/\/+$/, '');
   const now = nowIso();
 
-  // 2. Check deduplicated cache first (avoid duplicate storage & duplicate Telegram fetches)
+  // 2. Check deduplicated cache (authoritative Supabase first on cold/multi-instance containers)
+  await refreshTelegramAttachmentCacheFromSupabase(params.workspaceId, att.file_id).catch(() => false);
   const cachedRow = db
     .prepare(
       `SELECT * FROM telegram_attachment_cache
@@ -420,7 +426,12 @@ export async function retrieveTaskTelegramAttachment(params: {
   }
 
   // 3. Retrieve file metadata from official Telegram Bot API using server-side Bot Token
-  const botToken = getWorkspaceBotTokenPlain(params.workspaceId);
+  // Ensure workspace telegram_configs is hydrated from Supabase on cold-start instances
+  let botToken = getWorkspaceBotTokenPlain(params.workspaceId);
+  if (!botToken) {
+    await ensureWorkspaceBaselineHydrated(params.workspaceId);
+    botToken = getWorkspaceBotTokenPlain(params.workspaceId);
+  }
   if (!botToken) {
     return {
       ok: false,
@@ -696,6 +707,7 @@ export async function retrieveTaskTelegramAttachment(params: {
  * Cleans up expired temporary Telegram attachment cache objects from R2 and local disk.
  */
 export async function cleanupExpiredTelegramAttachments(): Promise<number> {
+  await refreshExpiredTelegramAttachmentsFromSupabase().catch(() => 0);
   const ts = nowIso();
   const expired = db
     .prepare(

@@ -11,14 +11,16 @@ import { validateExternalUrl } from '../ssrf.ts';
 import { dispatchWebhookEvent } from '../webhooks.ts';
 import { processPendingQueue } from '../queue.ts';
 import {
+  ensureApiKeyRuntimeHydrated,
+  ensureWorkspaceBaselineHydrated,
   findPostByIdempotencyKeyAuthoritative,
   flushPendingSync,
-  hydrateFromSupabase,
   persistNewPostAndJobsAuthoritative,
   recordApiActivityLogInSupabase,
   refreshMediaAssetsFromSupabase,
   refreshPublishJobsFromSupabase,
   refreshSingleMediaAssetFromSupabase,
+  refreshTelegramRouterFromSupabase,
   scheduleBackgroundSync,
   syncAfterWrite,
   syncPublishJobRowAuthoritative,
@@ -56,7 +58,7 @@ import {
   createTelegramPublishingApproval,
   failAgentTask,
   getAgentTaskForAgent,
-  listAgentTasks,
+  listAgentTasksAsync,
   renewAgentTaskLease,
   requestAgentTaskInput,
   updateAgentTaskProgress,
@@ -225,13 +227,13 @@ function requireApiKey(permission?: string | string[]) {
       return;
     }
 
-    // On cold serverless containers, hydrate workspace data before resolving agent & groups
+    // On cold serverless containers, run fast targeted workspace/agent hydration before resolving agent & groups
     if (getInfraStatus().supabaseConfigured) {
       const wsExistsLocally = db
         .prepare(`SELECT id FROM workspaces WHERE id = ? LIMIT 1`)
         .get(keyRow.workspace_id);
       if (!wsExistsLocally) {
-        await hydrateFromSupabase().catch(() => undefined);
+        await ensureApiKeyRuntimeHydrated(keyRow.workspace_id).catch(() => undefined);
       }
     }
 
@@ -602,6 +604,148 @@ export function createV1Router(): express.Router {
             },
             required: ['ok', 'accepted', 'jobId', 'status'],
           },
+          AgentTaskRecord: {
+            type: 'object',
+            properties: {
+              id: { type: 'string', format: 'uuid' },
+              workspace_id: { type: 'string', format: 'uuid' },
+              agent_id: { type: 'string', format: 'uuid' },
+              session_id: { type: ['string', 'null'], format: 'uuid' },
+              source: { type: 'string', enum: ['telegram', 'admin_ui', 'api'] },
+              task_type: {
+                type: 'string',
+                description:
+                  'Jenis tugas, mis. chat, analyze_youtube, create_clip, produce_3d, atau connectivity_test (uji worker terisolasi tanpa efek samping).',
+              },
+              telegram_chat_id: { type: ['string', 'null'] },
+              telegram_user_id: { type: ['string', 'null'] },
+              telegram_message_id: { type: ['integer', 'null'] },
+              instruction: { type: 'string' },
+              attachments: { type: 'array', items: { type: 'object' } },
+              context_snapshot: { type: 'array', items: { type: 'object' } },
+              status: {
+                type: 'string',
+                enum: ['pending', 'claimed', 'processing', 'waiting_for_input', 'waiting_for_approval', 'completed', 'failed', 'cancelled'],
+              },
+              progress_pct: { type: 'integer', minimum: 0, maximum: 100 },
+              progress_message: { type: ['string', 'null'] },
+              result_text: { type: ['string', 'null'] },
+              result_payload: { type: 'object', additionalProperties: true },
+              claimed_by: { type: ['string', 'null'] },
+              lease_token: { type: ['string', 'null'], description: 'Fencing token unik untuk mencegah stale worker menulis ulang hasil.' },
+              lease_version: { type: 'integer', description: 'Versi fencing lease yang bertambah setiap kali klaim/batal/ulang.' },
+              lease_expires_at: { type: ['string', 'null'], format: 'date-time' },
+              claimed_at: { type: ['string', 'null'], format: 'date-time' },
+              started_at: { type: ['string', 'null'], format: 'date-time' },
+              completed_at: { type: ['string', 'null'], format: 'date-time' },
+              cancelled_at: { type: ['string', 'null'], format: 'date-time' },
+              error_code: { type: ['string', 'null'] },
+              error_message: { type: ['string', 'null'] },
+            },
+          },
+          TaskClaimRequest: {
+            type: 'object',
+            properties: {
+              workerId: { type: 'string', maxLength: 120, example: 'muse-clipping-worker-1' },
+              worker_id: { type: 'string', maxLength: 120, description: 'Alias snake_case untuk workerId.' },
+              leaseSeconds: { type: 'integer', minimum: 30, maximum: 3600, default: 300 },
+              lease_seconds: { type: 'integer', minimum: 30, maximum: 3600, description: 'Alias snake_case untuk leaseSeconds.' },
+            },
+          },
+          TaskClaimResponse: {
+            type: 'object',
+            properties: {
+              claimed: { type: 'boolean' },
+              agentId: { type: 'string', format: 'uuid' },
+              leaseToken: { type: ['string', 'null'] },
+              leaseVersion: { type: ['integer', 'null'] },
+              task: { oneOf: [{ $ref: '#/components/schemas/AgentTaskRecord' }, { type: 'null' }] },
+            },
+            required: ['claimed', 'agentId', 'task'],
+          },
+          TaskProgressRequest: {
+            type: 'object',
+            required: ['progressPct', 'progressMessage'],
+            properties: {
+              progressPct: { type: 'number', minimum: 0, maximum: 100, example: 45 },
+              progressMessage: { type: 'string', minLength: 1, maxLength: 1000, example: 'Sedang menganalisis transkrip video...' },
+              leaseSeconds: { type: 'integer', minimum: 30, maximum: 3600 },
+              leaseToken: { type: 'string', maxLength: 120, description: 'Wajib dikirim melalui body (leaseToken / lease_token) atau header X-Task-Lease-Token.' },
+              lease_token: { type: 'string', maxLength: 120 },
+              workerId: { type: 'string', maxLength: 120 },
+              worker_id: { type: 'string', maxLength: 120 },
+              notifyTelegram: { type: 'boolean', default: true },
+            },
+          },
+          TaskLeaseRequest: {
+            type: 'object',
+            properties: {
+              leaseSeconds: { type: 'integer', minimum: 30, maximum: 3600, default: 300 },
+              lease_seconds: { type: 'integer', minimum: 30, maximum: 3600 },
+              leaseToken: { type: 'string', maxLength: 120 },
+              lease_token: { type: 'string', maxLength: 120 },
+              workerId: { type: 'string', maxLength: 120 },
+              worker_id: { type: 'string', maxLength: 120 },
+            },
+          },
+          TaskRequestInputRequest: {
+            type: 'object',
+            required: ['question'],
+            properties: {
+              question: { type: 'string', minLength: 1, maxLength: 3500 },
+              leaseToken: { type: 'string', maxLength: 120 },
+              lease_token: { type: 'string', maxLength: 120 },
+              workerId: { type: 'string', maxLength: 120 },
+              worker_id: { type: 'string', maxLength: 120 },
+              metadata: { type: 'object', additionalProperties: true },
+            },
+          },
+          TaskCompleteRequest: {
+            type: 'object',
+            required: ['resultText'],
+            properties: {
+              resultText: { type: 'string', minLength: 1, maxLength: 12000 },
+              resultPayload: { type: 'object', additionalProperties: true },
+              leaseToken: { type: 'string', maxLength: 120 },
+              lease_token: { type: 'string', maxLength: 120 },
+              workerId: { type: 'string', maxLength: 120 },
+              worker_id: { type: 'string', maxLength: 120 },
+              notifyTelegram: { type: 'boolean', default: true },
+            },
+          },
+          TaskFailRequest: {
+            type: 'object',
+            required: ['errorMessage'],
+            properties: {
+              errorCode: { type: 'string', maxLength: 120 },
+              errorMessage: { type: 'string', minLength: 1, maxLength: 2000 },
+              retryable: { type: 'boolean', default: false },
+              leaseToken: { type: 'string', maxLength: 120 },
+              lease_token: { type: 'string', maxLength: 120 },
+              workerId: { type: 'string', maxLength: 120 },
+              worker_id: { type: 'string', maxLength: 120 },
+              notifyTelegram: { type: 'boolean', default: true },
+            },
+          },
+          PublishingApprovalRequest: {
+            type: 'object',
+            required: ['mediaAssetId'],
+            properties: {
+              mediaAssetId: { type: 'string', format: 'uuid' },
+              caption: { type: 'string', maxLength: 5000 },
+              hashtags: { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }] },
+              accountIds: { type: 'array', items: { type: 'string', format: 'uuid' } },
+              accountGroupIds: { type: 'array', items: { type: 'string', format: 'uuid' } },
+              scheduleMode: { type: 'string', enum: ['now', 'scheduled'], default: 'now' },
+              scheduledAt: { type: ['string', 'null'], format: 'date-time' },
+              privacyStatus: { type: 'string', enum: ['public', 'unlisted', 'private', 'followers_only'], default: 'public' },
+              telegramChatId: { type: 'string', maxLength: 64 },
+              leaseToken: { type: 'string', maxLength: 120 },
+              lease_token: { type: 'string', maxLength: 120 },
+              workerId: { type: 'string', maxLength: 120 },
+              worker_id: { type: 'string', maxLength: 120 },
+            },
+          },
         },
       },
       paths: {
@@ -857,22 +1001,19 @@ export function createV1Router(): express.Router {
         },
         '/tasks/claim': {
           post: {
-            summary: 'Klaim tugas tertunda berikutnya secara atomik (FOR UPDATE SKIP LOCKED)',
+            summary: 'Klaim tugas tertunda berikutnya secara atomik via Supabase RPC (FOR UPDATE SKIP LOCKED + lease_token & lease_version)',
             requestBody: {
               content: {
                 'application/json': {
-                  schema: {
-                    type: 'object',
-                    properties: {
-                      workerId: { type: 'string', maxLength: 100 },
-                      leaseSeconds: { type: 'integer', minimum: 30, maximum: 3600, default: 300 },
-                    },
-                  },
+                  schema: { $ref: '#/components/schemas/TaskClaimRequest' },
                 },
               },
             },
             responses: {
-              '200': { description: 'Objek tugas yang berhasil diklaim atau null jika antrean kosong' },
+              '200': {
+                description: 'Objek tugas yang berhasil diklaim (termasuk lease_token & lease_version) atau null jika antrean kosong',
+                content: { 'application/json': { schema: { $ref: '#/components/schemas/TaskClaimResponse' } } },
+              },
             },
           },
         },
@@ -888,44 +1029,104 @@ export function createV1Router(): express.Router {
         },
         '/tasks/{id}/progress': {
           post: {
-            summary: 'Laporkan progres tugas dan perbarui pesan progres Telegram secara in-place',
-            parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
-            responses: { '200': { description: 'Progres tersimpan' }, '409': { description: 'Tugas sudah dibatalkan/selesai' } },
+            summary: 'Laporkan progres tugas dan perbarui pesan progres Telegram secara in-place (wajib menyertakan lease token aktif)',
+            parameters: [
+              { name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+              { name: 'X-Task-Lease-Token', in: 'header', required: false, schema: { type: 'string' }, description: 'Fencing token dari /tasks/claim (atau kirim melalui body leaseToken / lease_token).' },
+            ],
+            requestBody: {
+              required: true,
+              content: { 'application/json': { schema: { $ref: '#/components/schemas/TaskProgressRequest' } } },
+            },
+            responses: {
+              '200': { description: 'Progres tersimpan secara atomik di Supabase' },
+              '409': { description: 'STALE_TASK_LEASE (token/worker tidak cocok atau lease sudah direclaim) atau tugas sudah dibatalkan/selesai' },
+            },
           },
         },
         '/tasks/{id}/lease': {
           post: {
-            summary: 'Perpanjang lease eksekusi tugas panjang dan catat heartbeat',
-            parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
-            responses: { '200': { description: 'Lease diperpanjang' } },
+            summary: 'Perpanjang lease eksekusi tugas panjang lintas instance (wajib menyertakan lease token aktif)',
+            parameters: [
+              { name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+              { name: 'X-Task-Lease-Token', in: 'header', required: false, schema: { type: 'string' } },
+            ],
+            requestBody: {
+              content: { 'application/json': { schema: { $ref: '#/components/schemas/TaskLeaseRequest' } } },
+            },
+            responses: {
+              '200': { description: 'Lease diperpanjang' },
+              '409': { description: 'STALE_TASK_LEASE atau tugas sudah terminal' },
+            },
           },
         },
         '/tasks/{id}/request-input': {
           post: {
-            summary: 'Minta masukan tambahan dari pengguna melalui Telegram',
-            parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
-            responses: { '200': { description: 'Pertanyaan dikirim ke Telegram' } },
+            summary: 'Minta masukan tambahan dari pengguna melalui Telegram (wajib menyertakan lease token aktif)',
+            parameters: [
+              { name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+              { name: 'X-Task-Lease-Token', in: 'header', required: false, schema: { type: 'string' } },
+            ],
+            requestBody: {
+              required: true,
+              content: { 'application/json': { schema: { $ref: '#/components/schemas/TaskRequestInputRequest' } } },
+            },
+            responses: {
+              '200': { description: 'Pertanyaan dikirim ke Telegram & tugas masuk status waiting_for_input' },
+              '409': { description: 'STALE_TASK_LEASE atau status tidak valid' },
+            },
           },
         },
         '/tasks/{id}/complete': {
           post: {
-            summary: 'Selesaikan tugas dan kirim hasil akhir (+ pratinjau media/tautan publikasi opsional) ke Telegram',
-            parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
-            responses: { '200': { description: 'Tugas selesai dan hasil dikirim' } },
+            summary: 'Selesaikan tugas secara idempoten dengan CAS lease_token + lease_version dan kirim hasil ke Telegram (skip Telegram otomatis untuk task_type=connectivity_test)',
+            parameters: [
+              { name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+              { name: 'X-Task-Lease-Token', in: 'header', required: false, schema: { type: 'string' } },
+            ],
+            requestBody: {
+              required: true,
+              content: { 'application/json': { schema: { $ref: '#/components/schemas/TaskCompleteRequest' } } },
+            },
+            responses: {
+              '200': { description: 'Tugas selesai dan hasil dikirim (mendukung idempotentReplay untuk lease yang sama)' },
+              '409': { description: 'STALE_TASK_LEASE atau tugas sudah dibatalkan' },
+            },
           },
         },
         '/tasks/{id}/fail': {
           post: {
-            summary: 'Laporkan kegagalan tugas (dengan opsi retry otomatis jika retryable=true)',
-            parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
-            responses: { '200': { description: 'Kegagalan dicatat' } },
+            summary: 'Laporkan kegagalan tugas dengan validasi lease token (dengan opsi retry otomatis jika retryable=true)',
+            parameters: [
+              { name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+              { name: 'X-Task-Lease-Token', in: 'header', required: false, schema: { type: 'string' } },
+            ],
+            requestBody: {
+              required: true,
+              content: { 'application/json': { schema: { $ref: '#/components/schemas/TaskFailRequest' } } },
+            },
+            responses: {
+              '200': { description: 'Kegagalan dicatat' },
+              '409': { description: 'STALE_TASK_LEASE atau tugas sudah selesai/dibatalkan' },
+            },
           },
         },
         '/tasks/{id}/approval': {
           post: {
-            summary: 'Kirim kartu persetujuan publikasi terikat hash kriptografis ke Telegram pengguna',
-            parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
-            responses: { '201': { description: 'Kartu persetujuan dibuat & dikirim ke Telegram' }, '403': { description: 'Akun target tidak diizinkan untuk agen' } },
+            summary: 'Kirim kartu persetujuan publikasi terikat SHA-256 payload_hash ke Telegram pengguna',
+            parameters: [
+              { name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+              { name: 'X-Task-Lease-Token', in: 'header', required: false, schema: { type: 'string' } },
+            ],
+            requestBody: {
+              required: true,
+              content: { 'application/json': { schema: { $ref: '#/components/schemas/PublishingApprovalRequest' } } },
+            },
+            responses: {
+              '201': { description: 'Kartu persetujuan dibuat & dikirim ke Telegram' },
+              '403': { description: 'Akun target atau media tidak diizinkan untuk agen' },
+              '409': { description: 'STALE_TASK_LEASE' },
+            },
           },
         },
         '/tasks/{id}/attachments': {
@@ -954,6 +1155,10 @@ export function createV1Router(): express.Router {
         '/approvals': {
           post: {
             summary: 'Buat kartu persetujuan publikasi Telegram mandiri (wajib digunakan agen saat approval_required=true dan Router aktif)',
+            requestBody: {
+              required: true,
+              content: { 'application/json': { schema: { $ref: '#/components/schemas/PublishingApprovalRequest' } } },
+            },
             responses: { '201': { description: 'Kartu persetujuan dibuat & dikirim ke Telegram' }, '403': { description: 'Akun atau media di luar izin agen' } },
           },
         },
@@ -1795,9 +2000,19 @@ export function createV1Router(): express.Router {
       return;
     }
 
-    // Enforce Telegram Publishing Approval when agent requires approval AND Telegram Router is active
-    // Prevents bypassing approval through direct POST /publish or POST /schedule!
+    // Enforce Telegram Publishing Approval authoritatively from Supabase when agent requires approval
+    // AND Telegram Router is active. Fail-closed (503) if router status cannot be verified from Supabase.
+    // Remains backward-compatible while router is_enabled = false during pre-cutover!
     if (req.agent && req.agent.approval_required) {
+      const routerRefresh = await refreshTelegramRouterFromSupabase(workspaceId);
+      if (routerRefresh.fetchError) {
+        res.status(503).json({
+          error:
+            'Tidak dapat memverifikasi kebijakan persetujuan Telegram Router dari Supabase saat ini. Coba ulangi beberapa saat lagi.',
+          code: 'APPROVAL_POLICY_UNVERIFIED',
+        });
+        return;
+      }
       const routerCfg = getTelegramRouterConfigRow(workspaceId);
       if (routerCfg && Boolean(routerCfg.is_enabled)) {
         res.status(403).json({
@@ -2533,18 +2748,25 @@ export function createV1Router(): express.Router {
     return req.agent;
   };
 
-  router.get('/tasks', requireApiKey(), (req: AuthedApiRequest, res) => {
+  router.get('/tasks', requireApiKey(), async (req: AuthedApiRequest, res) => {
     const agent = requireBoundAgent(req, res);
     if (!agent) return;
     const status = typeof req.query.status === 'string' ? req.query.status.trim() : undefined;
     const limit = Math.max(1, Math.min(100, Number(req.query.limit) || 30));
-    const tasks = listAgentTasks({
-      workspaceId: req.apiKey!.workspace_id,
-      agentId: agent.id,
-      status,
-      limit,
-    });
-    res.json({ agentId: agent.id, tasks });
+    try {
+      const tasks = await listAgentTasksAsync({
+        workspaceId: req.apiKey!.workspace_id,
+        agentId: agent.id,
+        status,
+        limit,
+      });
+      res.json({ agentId: agent.id, tasks });
+    } catch (err) {
+      res.status(503).json({
+        error: err instanceof Error ? err.message : 'Gagal memuat antrean tugas agen dari Supabase.',
+        code: 'TASK_QUEUE_UNAVAILABLE',
+      });
+    }
   });
 
   router.post('/tasks/claim', requireApiKey(), async (req: AuthedApiRequest, res) => {
@@ -2552,26 +2774,41 @@ export function createV1Router(): express.Router {
     if (!agent) return;
     const schema = z.object({
       workerId: z.string().max(120).optional(),
+      worker_id: z.string().max(120).optional(),
       leaseSeconds: z.number().int().min(30).max(3600).optional(),
+      lease_seconds: z.number().int().min(30).max(3600).optional(),
     });
     const parsed = schema.safeParse(req.body || {});
     if (!parsed.success) {
       res.status(400).json({ error: 'Payload klaim tugas tidak valid.', details: parsed.error.flatten() });
       return;
     }
+    await refreshTelegramRouterFromSupabase(req.apiKey!.workspace_id).catch(() => undefined);
     const routerCfg = getTelegramRouterConfigRow(req.apiKey!.workspace_id);
-    const leaseSeconds = parsed.data.leaseSeconds ?? routerCfg?.task_lease_seconds ?? 300;
-    const task = await claimNextAgentTask({
-      workspaceId: req.apiKey!.workspace_id,
-      agentId: agent.id,
-      workerId: parsed.data.workerId || `${agent.slug}-worker`,
-      leaseSeconds,
-    });
-    res.json({
-      claimed: Boolean(task),
-      agentId: agent.id,
-      task,
-    });
+    const leaseSeconds =
+      parsed.data.leaseSeconds ?? parsed.data.lease_seconds ?? routerCfg?.task_lease_seconds ?? 300;
+    const resolvedWorkerId =
+      parsed.data.workerId?.trim() || parsed.data.worker_id?.trim() || `${agent.slug}-worker`;
+    try {
+      const task = await claimNextAgentTask({
+        workspaceId: req.apiKey!.workspace_id,
+        agentId: agent.id,
+        workerId: resolvedWorkerId,
+        leaseSeconds,
+      });
+      res.json({
+        claimed: Boolean(task),
+        agentId: agent.id,
+        leaseToken: task?.lease_token ?? null,
+        leaseVersion: task?.lease_version ?? null,
+        task,
+      });
+    } catch (err) {
+      res.status(503).json({
+        error: err instanceof Error ? err.message : 'Gagal mengklaim tugas agen dari Supabase.',
+        code: 'TASK_CLAIM_FAILED',
+      });
+    }
   });
 
   router.get('/tasks/:id', requireApiKey(), async (req: AuthedApiRequest, res) => {
@@ -2592,12 +2829,17 @@ export function createV1Router(): express.Router {
     });
   });
 
-  const extractLeaseCaller = (req: AuthedApiRequest, body?: { leaseToken?: string; workerId?: string }) => {
+  const extractLeaseCaller = (
+    req: AuthedApiRequest,
+    body?: { leaseToken?: string; lease_token?: string; workerId?: string; worker_id?: string }
+  ) => {
     const headerToken =
       typeof req.headers['x-task-lease-token'] === 'string' ? req.headers['x-task-lease-token'].trim() : undefined;
+    const bodyToken = body?.leaseToken?.trim() || body?.lease_token?.trim() || undefined;
+    const bodyWorkerId = body?.workerId?.trim() || body?.worker_id?.trim() || undefined;
     return {
-      leaseToken: body?.leaseToken?.trim() || headerToken || undefined,
-      workerId: body?.workerId?.trim() || undefined,
+      leaseToken: bodyToken || headerToken || undefined,
+      workerId: bodyWorkerId,
     };
   };
 
@@ -2608,8 +2850,11 @@ export function createV1Router(): express.Router {
       progressPct: z.number().min(0).max(100),
       progressMessage: z.string().min(1).max(1000),
       leaseSeconds: z.number().int().min(30).max(3600).optional(),
+      lease_seconds: z.number().int().min(30).max(3600).optional(),
       leaseToken: z.string().max(120).optional(),
+      lease_token: z.string().max(120).optional(),
       workerId: z.string().max(120).optional(),
+      worker_id: z.string().max(120).optional(),
       notifyTelegram: z.boolean().optional().default(true),
     });
     const parsed = schema.safeParse(req.body || {});
@@ -2624,7 +2869,7 @@ export function createV1Router(): express.Router {
       taskId: req.params.id,
       progressPct: parsed.data.progressPct,
       progressMessage: parsed.data.progressMessage,
-      leaseSeconds: parsed.data.leaseSeconds,
+      leaseSeconds: parsed.data.leaseSeconds ?? parsed.data.lease_seconds,
       leaseToken: caller.leaseToken,
       workerId: caller.workerId,
     });
@@ -2641,16 +2886,24 @@ export function createV1Router(): express.Router {
         progressMessage: result.task.progress_message || parsed.data.progressMessage,
       });
     }
-    res.json({ ok: true, task: result.task });
+    res.json({
+      ok: true,
+      leaseToken: result.task.lease_token,
+      leaseVersion: result.task.lease_version,
+      task: result.task,
+    });
   });
 
   router.post('/tasks/:id/lease', requireApiKey(), async (req: AuthedApiRequest, res) => {
     const agent = requireBoundAgent(req, res);
     if (!agent) return;
     const schema = z.object({
-      leaseSeconds: z.number().int().min(30).max(3600).optional().default(300),
+      leaseSeconds: z.number().int().min(30).max(3600).optional(),
+      lease_seconds: z.number().int().min(30).max(3600).optional(),
       leaseToken: z.string().max(120).optional(),
+      lease_token: z.string().max(120).optional(),
       workerId: z.string().max(120).optional(),
+      worker_id: z.string().max(120).optional(),
     });
     const parsed = schema.safeParse(req.body || {});
     if (!parsed.success) {
@@ -2662,7 +2915,7 @@ export function createV1Router(): express.Router {
       workspaceId: req.apiKey!.workspace_id,
       agentId: agent.id,
       taskId: req.params.id,
-      leaseSeconds: parsed.data.leaseSeconds,
+      leaseSeconds: parsed.data.leaseSeconds ?? parsed.data.lease_seconds ?? 300,
       leaseToken: caller.leaseToken,
       workerId: caller.workerId,
     });
@@ -2674,6 +2927,9 @@ export function createV1Router(): express.Router {
       ok: true,
       leaseExpiresAt: result.task.lease_expires_at,
       leaseToken: result.task.lease_token,
+      lease_token: result.task.lease_token,
+      leaseVersion: result.task.lease_version,
+      lease_version: result.task.lease_version,
       task: result.task,
     });
   });
@@ -2684,7 +2940,9 @@ export function createV1Router(): express.Router {
     const schema = z.object({
       question: z.string().min(1).max(3500),
       leaseToken: z.string().max(120).optional(),
+      lease_token: z.string().max(120).optional(),
       workerId: z.string().max(120).optional(),
+      worker_id: z.string().max(120).optional(),
       metadata: z.record(z.string(), z.unknown()).optional(),
     });
     const parsed = schema.safeParse(req.body || {});
@@ -2722,7 +2980,9 @@ export function createV1Router(): express.Router {
       resultText: z.string().min(1).max(12000),
       resultPayload: z.record(z.string(), z.unknown()).optional().default({}),
       leaseToken: z.string().max(120).optional(),
+      lease_token: z.string().max(120).optional(),
       workerId: z.string().max(120).optional(),
+      worker_id: z.string().max(120).optional(),
       notifyTelegram: z.boolean().optional().default(true),
     });
     const parsed = schema.safeParse(req.body || {});
@@ -2764,7 +3024,9 @@ export function createV1Router(): express.Router {
       errorMessage: z.string().min(1).max(2000),
       retryable: z.boolean().optional().default(false),
       leaseToken: z.string().max(120).optional(),
+      lease_token: z.string().max(120).optional(),
       workerId: z.string().max(120).optional(),
+      worker_id: z.string().max(120).optional(),
       notifyTelegram: z.boolean().optional().default(true),
     });
     const parsed = schema.safeParse(req.body || {});
@@ -2810,7 +3072,9 @@ export function createV1Router(): express.Router {
     privacyStatus: z.enum(['public', 'unlisted', 'private', 'followers_only']).optional().default('public'),
     telegramChatId: z.string().max(64).optional(),
     leaseToken: z.string().max(120).optional(),
+    lease_token: z.string().max(120).optional(),
     workerId: z.string().max(120).optional(),
+    worker_id: z.string().max(120).optional(),
   });
 
   const handleCreateApproval = async (
@@ -2833,6 +3097,9 @@ export function createV1Router(): express.Router {
         return;
       }
     }
+
+    await ensureWorkspaceBaselineHydrated(req.apiKey!.workspace_id).catch(() => undefined);
+    await refreshTelegramRouterFromSupabase(req.apiKey!.workspace_id).catch(() => undefined);
 
     const routerCfg = getTelegramRouterConfigRow(req.apiKey!.workspace_id);
     const tgCfg = db

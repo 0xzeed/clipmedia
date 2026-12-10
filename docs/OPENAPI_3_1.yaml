@@ -391,7 +391,7 @@ paths:
           description: API Key belum terikat pada AI Agent
   /tasks/claim:
     post:
-      summary: Klaim tugas tertunda berikutnya secara atomik (FOR UPDATE SKIP LOCKED)
+      summary: Klaim tugas tertunda berikutnya secara atomik via Supabase RPC (FOR UPDATE SKIP LOCKED + lease_token & lease_version)
       requestBody:
         required: false
         content:
@@ -402,14 +402,67 @@ paths:
                 workerId:
                   type: string
                   maxLength: 120
+                  example: muse-clipping-worker-1
+                worker_id:
+                  type: string
+                  maxLength: 120
+                  description: Alias snake_case untuk workerId.
                 leaseSeconds:
                   type: integer
                   minimum: 30
                   maximum: 3600
                   default: 300
+                lease_seconds:
+                  type: integer
+                  minimum: 30
+                  maximum: 3600
+                  description: Alias snake_case untuk leaseSeconds.
       responses:
         '200':
-          description: Tugas yang berhasil diklaim atau task null jika antrean kosong
+          description: Tugas yang berhasil diklaim (berisi task.lease_token, task.lease_version, task.claimed_by) atau task null jika antrean kosong
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [claimed, agentId, task]
+                properties:
+                  claimed:
+                    type: boolean
+                  agentId:
+                    type: string
+                    format: uuid
+                  leaseToken:
+                    type: [string, 'null']
+                  leaseVersion:
+                    type: [integer, 'null']
+                  task:
+                    type: [object, 'null']
+                    properties:
+                      id:
+                        type: string
+                        format: uuid
+                      source:
+                        type: string
+                        enum: [telegram, admin_ui, api]
+                      task_type:
+                        type: string
+                        description: Jenis tugas (chat, analyze_youtube, create_clip, produce_3d, atau connectivity_test untuk uji worker terisolasi tanpa efek samping).
+                      claimed_by:
+                        type: [string, 'null']
+                      lease_token:
+                        type: [string, 'null']
+                      lease_version:
+                        type: integer
+                      lease_expires_at:
+                        type: [string, 'null']
+                        format: date-time
+                      telegram_chat_id:
+                        type: [string, 'null']
+                      instruction:
+                        type: string
+                      result_payload:
+                        type: object
+                        additionalProperties: true
   /tasks/{id}:
     get:
       summary: Detail tugas AI Agent & status pembatalan (terisolasi per agen)
@@ -427,7 +480,7 @@ paths:
           description: Tugas tidak ditemukan atau bukan milik agen ini
   /tasks/{id}/progress:
     post:
-      summary: Laporkan progres tugas dan edit pesan progres Telegram secara in-place
+      summary: Laporkan progres tugas dan edit pesan progres Telegram secara in-place (wajib menyertakan lease token aktif)
       parameters:
         - name: id
           in: path
@@ -435,6 +488,12 @@ paths:
           schema:
             type: string
             format: uuid
+        - name: X-Task-Lease-Token
+          in: header
+          required: false
+          description: Fencing token aktif dari /tasks/claim (alternatif body leaseToken / lease_token).
+          schema:
+            type: string
       requestBody:
         required: true
         content:
@@ -447,24 +506,42 @@ paths:
                   type: number
                   minimum: 0
                   maximum: 100
+                  example: 45
                 progressMessage:
                   type: string
                   maxLength: 1000
+                  example: Sedang memproses klip video...
                 leaseSeconds:
                   type: integer
                   minimum: 30
                   maximum: 3600
+                lease_seconds:
+                  type: integer
+                  minimum: 30
+                  maximum: 3600
+                leaseToken:
+                  type: string
+                  maxLength: 120
+                lease_token:
+                  type: string
+                  maxLength: 120
+                workerId:
+                  type: string
+                  maxLength: 120
+                worker_id:
+                  type: string
+                  maxLength: 120
                 notifyTelegram:
                   type: boolean
                   default: true
       responses:
         '200':
-          description: Progres diperbarui
+          description: Progres diperbarui secara atomik di Supabase
         '409':
-          description: Tugas sudah dibatalkan atau terminal
+          description: STALE_TASK_LEASE (token/worker tidak cocok atau lease sudah diambil ulang) atau tugas sudah dibatalkan/terminal
   /tasks/{id}/lease:
     post:
-      summary: Perpanjang masa sewa (lease) tugas panjang dan catat heartbeat agen
+      summary: Perpanjang masa sewa (lease) tugas panjang lintas instance dan catat heartbeat agen
       parameters:
         - name: id
           in: path
@@ -472,6 +549,11 @@ paths:
           schema:
             type: string
             format: uuid
+        - name: X-Task-Lease-Token
+          in: header
+          required: false
+          schema:
+            type: string
       requestBody:
         required: false
         content:
@@ -484,12 +566,30 @@ paths:
                   minimum: 30
                   maximum: 3600
                   default: 300
+                lease_seconds:
+                  type: integer
+                  minimum: 30
+                  maximum: 3600
+                leaseToken:
+                  type: string
+                  maxLength: 120
+                lease_token:
+                  type: string
+                  maxLength: 120
+                workerId:
+                  type: string
+                  maxLength: 120
+                worker_id:
+                  type: string
+                  maxLength: 120
       responses:
         '200':
-          description: Lease berhasil diperpanjang
+          description: Lease berhasil diperpanjang (mengembalikan leaseExpiresAt, leaseToken, leaseVersion)
+        '409':
+          description: STALE_TASK_LEASE atau tugas sudah dibatalkan/terminal
   /tasks/{id}/request-input:
     post:
-      summary: Minta masukan tambahan dari pengguna Telegram (status waiting_for_input)
+      summary: Minta masukan tambahan dari pengguna Telegram (status waiting_for_input, wajib lease token aktif)
       parameters:
         - name: id
           in: path
@@ -497,6 +597,11 @@ paths:
           schema:
             type: string
             format: uuid
+        - name: X-Task-Lease-Token
+          in: header
+          required: false
+          schema:
+            type: string
       requestBody:
         required: true
         content:
@@ -508,12 +613,29 @@ paths:
                 question:
                   type: string
                   maxLength: 3500
+                leaseToken:
+                  type: string
+                  maxLength: 120
+                lease_token:
+                  type: string
+                  maxLength: 120
+                workerId:
+                  type: string
+                  maxLength: 120
+                worker_id:
+                  type: string
+                  maxLength: 120
+                metadata:
+                  type: object
+                  additionalProperties: true
       responses:
         '200':
           description: Pertanyaan dikirim ke percakapan Telegram pengguna
+        '409':
+          description: STALE_TASK_LEASE atau tugas tidak aktif
   /tasks/{id}/complete:
     post:
-      summary: Selesaikan tugas dan kirim hasil akhir (+ pratinjau media/tautan publikasi opsional) ke Telegram
+      summary: Selesaikan tugas secara idempoten dengan CAS lease_token + lease_version dan kirim hasil akhir ke Telegram (skip Telegram otomatis jika telegram_chat_id null / connectivity_test)
       parameters:
         - name: id
           in: path
@@ -521,6 +643,11 @@ paths:
           schema:
             type: string
             format: uuid
+        - name: X-Task-Lease-Token
+          in: header
+          required: false
+          schema:
+            type: string
       requestBody:
         required: true
         content:
@@ -535,15 +662,29 @@ paths:
                 resultPayload:
                   type: object
                   additionalProperties: true
+                leaseToken:
+                  type: string
+                  maxLength: 120
+                lease_token:
+                  type: string
+                  maxLength: 120
+                workerId:
+                  type: string
+                  maxLength: 120
+                worker_id:
+                  type: string
+                  maxLength: 120
                 notifyTelegram:
                   type: boolean
                   default: true
       responses:
         '200':
-          description: Tugas selesai dan hasil dikirim ke Telegram
+          description: Tugas selesai dan hasil dikirim (atau idempotentReplay=true untuk lease yang sama)
+        '409':
+          description: STALE_TASK_LEASE atau tugas sudah dibatalkan
   /tasks/{id}/fail:
     post:
-      summary: Laporkan kegagalan tugas (dengan opsi retry otomatis jika retryable=true)
+      summary: Laporkan kegagalan tugas dengan validasi lease token (dengan opsi retry otomatis jika retryable=true)
       parameters:
         - name: id
           in: path
@@ -551,6 +692,11 @@ paths:
           schema:
             type: string
             format: uuid
+        - name: X-Task-Lease-Token
+          in: header
+          required: false
+          schema:
+            type: string
       requestBody:
         required: true
         content:
@@ -568,12 +714,26 @@ paths:
                 retryable:
                   type: boolean
                   default: false
+                leaseToken:
+                  type: string
+                  maxLength: 120
+                lease_token:
+                  type: string
+                  maxLength: 120
+                workerId:
+                  type: string
+                  maxLength: 120
+                worker_id:
+                  type: string
+                  maxLength: 120
                 notifyTelegram:
                   type: boolean
                   default: true
       responses:
         '200':
           description: Kegagalan dicatat dan notifikasi dikirim ke Telegram
+        '409':
+          description: STALE_TASK_LEASE atau tugas sudah terminal
   /tasks/{id}/approval:
     post:
       summary: Kirim kartu persetujuan publikasi terikat hash SHA-256 ke Telegram pengguna
@@ -584,6 +744,11 @@ paths:
           schema:
             type: string
             format: uuid
+        - name: X-Task-Lease-Token
+          in: header
+          required: false
+          schema:
+            type: string
       requestBody:
         required: true
         content:
@@ -625,11 +790,28 @@ paths:
                   type: string
                   enum: [public, unlisted, private, followers_only]
                   default: public
+                telegramChatId:
+                  type: string
+                  maxLength: 64
+                leaseToken:
+                  type: string
+                  maxLength: 120
+                lease_token:
+                  type: string
+                  maxLength: 120
+                workerId:
+                  type: string
+                  maxLength: 120
+                worker_id:
+                  type: string
+                  maxLength: 120
       responses:
         '201':
           description: Kartu persetujuan dibuat dan dikirim ke Telegram
         '403':
           description: Media atau akun tujuan berada di luar izin agen
+        '409':
+          description: STALE_TASK_LEASE
   /tasks/{id}/attachments:
     get:
       summary: Daftar lampiran Telegram pada tugas milik agen (tanpa mengekspos Bot Token)
@@ -678,8 +860,53 @@ paths:
   /approvals:
     post:
       summary: Buat kartu persetujuan publikasi Telegram mandiri (wajib digunakan saat approval_required=true dan Telegram Router aktif)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [mediaAssetId]
+              properties:
+                mediaAssetId:
+                  type: string
+                  format: uuid
+                caption:
+                  type: string
+                  maxLength: 5000
+                hashtags:
+                  oneOf:
+                    - type: string
+                    - type: array
+                      items:
+                        type: string
+                accountIds:
+                  type: array
+                  items:
+                    type: string
+                    format: uuid
+                accountGroupIds:
+                  type: array
+                  items:
+                    type: string
+                    format: uuid
+                scheduleMode:
+                  type: string
+                  enum: [now, scheduled]
+                  default: now
+                scheduledAt:
+                  type: string
+                  format: date-time
+                privacyStatus:
+                  type: string
+                  enum: [public, unlisted, private, followers_only]
+                  default: public
+                telegramChatId:
+                  type: string
+                  maxLength: 64
       responses:
         '201':
           description: Kartu persetujuan dibuat dan dikirim ke Telegram
         '403':
           description: Media atau akun tujuan berada di luar izin agen
+

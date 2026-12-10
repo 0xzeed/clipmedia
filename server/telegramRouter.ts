@@ -2,7 +2,18 @@ import crypto from 'node:crypto';
 import { db, getTrustedProductionUrl, newId, nowIso, normalizeUtcIso } from './db.ts';
 import { decryptSecret, encryptSecret, maskSecret } from './crypto.ts';
 import { createSupabaseAdminClient, sanitizeSupabaseErrorMessage } from './supabase.ts';
-import { hydrateTelegramRouterConfigLocally, refreshTelegramRouterFromSupabase } from './sync.ts';
+import {
+  ensureTelegramRouterContextHydrated,
+  ensureWorkspaceBaselineHydrated,
+  hydrateTelegramChatStateLocally,
+  hydrateTelegramOutboxRowLocally,
+  hydrateTelegramRouterConfigLocally,
+  refreshAgentTasksFromSupabase,
+  refreshMediaAssetsFromSupabase,
+  refreshPublishJobsFromSupabase,
+  refreshTelegramOutboxFromSupabase,
+  refreshTelegramRouterFromSupabase,
+} from './sync.ts';
 import {
   getWorkspaceAgent,
   listLocalWorkspaceAgents,
@@ -111,6 +122,17 @@ interface TelegramUpdate {
     message?: { message_id: number; chat: { id: number; type?: string } };
     data?: string;
   };
+}
+
+export type TelegramWebhookUpdate = TelegramUpdate;
+
+function runWithoutFk<T>(fn: () => T): T {
+  db.exec('PRAGMA foreign_keys = OFF;');
+  try {
+    return fn();
+  } finally {
+    db.exec('PRAGMA foreign_keys = ON;');
+  }
 }
 
 function escapeHtml(text: string): string {
@@ -227,6 +249,19 @@ function getWorkspaceTelegramBotToken(workspaceId: string): {
   }
 }
 
+async function getWorkspaceTelegramBotTokenAuthoritative(workspaceId: string): Promise<{
+  botToken: string | null;
+  chatId: string | null;
+  botUsername: string | null;
+}> {
+  let bot = getWorkspaceTelegramBotToken(workspaceId);
+  if (!bot.botToken) {
+    await ensureWorkspaceBaselineHydrated(workspaceId);
+    bot = getWorkspaceTelegramBotToken(workspaceId);
+  }
+  return bot;
+}
+
 export function buildRecommendedWebhookUrl(workspaceId: string, originFallback?: string): string {
   const trusted = getTrustedProductionUrl(workspaceId);
   const base = (trusted || originFallback || 'https://clipmedia-delta.vercel.app').replace(/\/+$/, '');
@@ -237,7 +272,7 @@ export async function getTelegramRouterPublicConfig(
   workspaceId: string,
   originFallback?: string
 ): Promise<TelegramRouterPublicConfig> {
-  await refreshTelegramRouterFromSupabase(workspaceId);
+  await ensureTelegramRouterContextHydrated(workspaceId, { includeAccounts: false });
   const row = getTelegramRouterConfigRow(workspaceId);
   const bot = getWorkspaceTelegramBotToken(workspaceId);
   const recommendedUrl = buildRecommendedWebhookUrl(workspaceId, originFallback);
@@ -284,6 +319,11 @@ export async function saveTelegramRouterConfig(
     webhookRegisteredAt?: string | null;
   }
 ): Promise<TelegramRouterPublicConfig> {
+  await ensureWorkspaceBaselineHydrated(workspaceId);
+  const refresh = await refreshTelegramRouterFromSupabase(workspaceId);
+  if (refresh.fetchError) {
+    throw new Error(`Gagal memuat konfigurasi Telegram Router dari Supabase: ${refresh.fetchError}`);
+  }
   const existing = getTelegramRouterConfigRow(workspaceId);
   const ts = nowIso();
 
@@ -342,69 +382,44 @@ export async function saveTelegramRouterConfig(
 
   const createdAt = existing?.created_at || ts;
 
-  db.prepare(
-    `INSERT OR REPLACE INTO telegram_router_configs (
-      workspace_id, is_enabled, webhook_secret_encrypted, webhook_secret_masked, webhook_secret_hash,
-      webhook_url, webhook_registered, webhook_registered_at,
-      allowed_chat_ids_json, allowed_user_ids_json, default_agent_id,
-      context_message_limit, approval_ttl_minutes, task_lease_seconds, max_task_attempts,
-      last_update_id, last_update_at, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    workspaceId,
-    isEnabled,
-    secretEnc,
-    secretMasked,
-    secretHash,
-    webhookUrl,
-    webhookRegistered,
-    webhookRegisteredAt,
-    JSON.stringify(allowedChatIds),
-    JSON.stringify(allowedUserIds),
-    defaultAgentId,
-    contextLimit,
-    approvalTtl,
-    taskLease,
-    maxAttempts,
-    existing?.last_update_id ?? null,
-    existing?.last_update_at ?? null,
-    createdAt,
-    ts
-  );
+  const supabaseRow = {
+    workspace_id: workspaceId,
+    is_enabled: Boolean(isEnabled),
+    webhook_secret_encrypted: secretEnc,
+    webhook_secret_masked: secretMasked,
+    webhook_secret_hash: secretHash,
+    webhook_url: webhookUrl,
+    webhook_registered: Boolean(webhookRegistered),
+    webhook_registered_at: webhookRegisteredAt,
+    allowed_chat_ids: allowedChatIds,
+    allowed_user_ids: allowedUserIds,
+    default_agent_id: defaultAgentId,
+    context_message_limit: contextLimit,
+    approval_ttl_minutes: approvalTtl,
+    task_lease_seconds: taskLease,
+    max_task_attempts: maxAttempts,
+    last_update_id: existing?.last_update_id ?? null,
+    last_update_at: existing?.last_update_at ?? null,
+    created_at: createdAt,
+    updated_at: ts,
+  };
 
+  // Authoritative Supabase write FIRST so production serverless never silently diverges
   const admin = createSupabaseAdminClient();
   if (admin) {
-    try {
-      await admin.from('telegram_router_configs').upsert(
-        [
-          {
-            workspace_id: workspaceId,
-            is_enabled: Boolean(isEnabled),
-            webhook_secret_encrypted: secretEnc,
-            webhook_secret_masked: secretMasked,
-            webhook_secret_hash: secretHash,
-            webhook_url: webhookUrl,
-            webhook_registered: Boolean(webhookRegistered),
-            webhook_registered_at: webhookRegisteredAt,
-            allowed_chat_ids: allowedChatIds,
-            allowed_user_ids: allowedUserIds,
-            default_agent_id: defaultAgentId,
-            context_message_limit: contextLimit,
-            approval_ttl_minutes: approvalTtl,
-            task_lease_seconds: taskLease,
-            max_task_attempts: maxAttempts,
-            last_update_id: existing?.last_update_id ?? null,
-            last_update_at: existing?.last_update_at ?? null,
-            created_at: createdAt,
-            updated_at: ts,
-          },
-        ],
-        { onConflict: 'workspace_id' }
+    const { error } = await admin
+      .from('telegram_router_configs')
+      .upsert([supabaseRow], { onConflict: 'workspace_id' });
+    if (error) {
+      throw new Error(
+        `Gagal menyimpan konfigurasi Telegram Router ke Supabase: ${sanitizeSupabaseErrorMessage(error.message)}`
       );
-    } catch {
-      // Graceful before Migration 008
     }
   }
+
+  runWithoutFk(() => {
+    hydrateTelegramRouterConfigLocally(supabaseRow as unknown as Record<string, unknown>);
+  });
 
   return getTelegramRouterPublicConfig(workspaceId);
 }
@@ -464,7 +479,7 @@ export async function getTelegramWebhookInfo(workspaceId: string): Promise<{
   info?: Record<string, unknown>;
   error?: string;
 }> {
-  const bot = getWorkspaceTelegramBotToken(workspaceId);
+  const bot = await getWorkspaceTelegramBotTokenAuthoritative(workspaceId);
   if (!bot.botToken) {
     return { ok: false, error: 'Bot Token Telegram belum dikonfigurasi pada Integrasi Telegram.' };
   }
@@ -483,6 +498,7 @@ export async function activateTelegramRouterWebhook(
   workspaceId: string,
   originFallback?: string
 ): Promise<{ ok: boolean; webhookUrl?: string; config?: TelegramRouterPublicConfig; error?: string }> {
+  await ensureTelegramRouterContextHydrated(workspaceId, { includeAccounts: false });
   const bot = getWorkspaceTelegramBotToken(workspaceId);
   if (!bot.botToken) {
     return { ok: false, error: 'Bot Token Telegram belum dikonfigurasi.' };
@@ -546,7 +562,7 @@ export async function deactivateTelegramRouterWebhook(
 ): Promise<{ ok: boolean; config?: TelegramRouterPublicConfig; error?: string }> {
   const deleteRemote = options?.deleteRemoteWebhook !== false;
   if (deleteRemote) {
-    const bot = getWorkspaceTelegramBotToken(workspaceId);
+    const bot = await getWorkspaceTelegramBotTokenAuthoritative(workspaceId);
     if (bot.botToken) {
       const res = await callRouterTelegramApi<boolean>(bot.botToken, 'deleteWebhook', {
         drop_pending_updates: false,
@@ -595,59 +611,54 @@ async function enqueueTelegramOutbox(params: {
   const ts = nowIso();
   const nextRetry = new Date(Date.now() + 30_000).toISOString();
 
-  db.prepare(
-    `INSERT INTO telegram_outbound_outbox (
-      id, workspace_id, agent_id, task_id, chat_id, method, payload_json,
-      status, attempt_count, max_attempts, next_retry_at, last_error, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 1, 5, ?, ?, ?, ?)`
-  ).run(
+  const outboxRow = {
     id,
-    params.workspaceId,
-    params.agentId ?? null,
-    params.taskId ?? null,
-    params.chatId,
-    params.method,
-    JSON.stringify(params.payload),
-    nextRetry,
-    params.lastError,
-    ts,
-    ts
-  );
+    workspace_id: params.workspaceId,
+    agent_id: params.agentId ?? null,
+    task_id: params.taskId ?? null,
+    chat_id: params.chatId,
+    method: params.method,
+    payload: params.payload,
+    status: 'pending',
+    attempt_count: 1,
+    max_attempts: 5,
+    next_retry_at: nextRetry,
+    last_error: params.lastError,
+    telegram_message_id: null,
+    created_at: ts,
+    updated_at: ts,
+  };
 
+  // Authoritative Supabase insert FIRST so another Vercel/Cron instance can retry reliably
   const admin = createSupabaseAdminClient();
   if (admin) {
-    try {
-      await admin.from('telegram_outbound_outbox').insert({
-        id,
-        workspace_id: params.workspaceId,
-        agent_id: params.agentId ?? null,
-        task_id: params.taskId ?? null,
-        chat_id: params.chatId,
-        method: params.method,
-        payload: params.payload,
-        status: 'pending',
-        attempt_count: 1,
-        max_attempts: 5,
-        next_retry_at: nextRetry,
-        last_error: params.lastError,
-        created_at: ts,
-        updated_at: ts,
-      });
-    } catch {
-      // non-blocking if Migration 009 not yet applied
+    const { error } = await admin.from('telegram_outbound_outbox').insert(outboxRow);
+    if (error) {
+      console.error(
+        '[ClipMedia] Gagal menyimpan telegram_outbound_outbox ke Supabase:',
+        sanitizeSupabaseErrorMessage(error.message)
+      );
     }
   }
+
+  runWithoutFk(() => {
+    hydrateTelegramOutboxRowLocally(outboxRow as unknown as Record<string, unknown>);
+  });
+
   return id;
 }
 
 /**
  * Safely replays transiently failed outgoing Telegram Router messages (e.g. after 429 or network timeout).
+ * Always pulls pending outbox items from authoritative Supabase first for cross-instance Cron reliability.
  */
 export async function processPendingTelegramOutbox(workspaceId?: string): Promise<{
   processed: number;
   sent: number;
   failed: number;
 }> {
+  await refreshTelegramOutboxFromSupabase(workspaceId);
+
   const ts = nowIso();
   const rows = (
     workspaceId
@@ -680,7 +691,7 @@ export async function processPendingTelegramOutbox(workspaceId?: string): Promis
   const admin = createSupabaseAdminClient();
 
   for (const row of rows) {
-    const bot = getWorkspaceTelegramBotToken(row.workspace_id);
+    const bot = await getWorkspaceTelegramBotTokenAuthoritative(row.workspace_id);
     if (!bot.botToken) continue;
     let payload: Record<string, unknown> = {};
     try {
@@ -696,18 +707,20 @@ export async function processPendingTelegramOutbox(workspaceId?: string): Promis
     const now = nowIso();
     if (res.ok) {
       const msgId = res.result?.message_id ? Number(res.result.message_id) : null;
+      if (admin) {
+        const { error } = await admin
+          .from('telegram_outbound_outbox')
+          .update({ status: 'sent', telegram_message_id: msgId, last_error: null, updated_at: now })
+          .eq('id', row.id);
+        if (error) {
+          console.error('[ClipMedia] Gagal update outbox sent di Supabase:', sanitizeSupabaseErrorMessage(error.message));
+        }
+      }
       db.prepare(
         `UPDATE telegram_outbound_outbox
          SET status = 'sent', telegram_message_id = ?, last_error = NULL, updated_at = ?
          WHERE id = ?`
       ).run(msgId, now, row.id);
-      if (admin) {
-        await admin
-          .from('telegram_outbound_outbox')
-          .update({ status: 'sent', telegram_message_id: msgId, last_error: null, updated_at: now })
-          .eq('id', row.id)
-          .then(() => undefined, () => undefined);
-      }
       sent += 1;
     } else {
       const nextAttempt = row.attempt_count + 1;
@@ -715,13 +728,8 @@ export async function processPendingTelegramOutbox(workspaceId?: string): Promis
       const backoffSec = Math.min(900, 30 * Math.pow(2, nextAttempt - 1));
       const nextRetryAt = new Date(Date.now() + backoffSec * 1000).toISOString();
       const errText = res.description || `HTTP ${res.status}`;
-      db.prepare(
-        `UPDATE telegram_outbound_outbox
-         SET status = ?, attempt_count = ?, next_retry_at = ?, last_error = ?, updated_at = ?
-         WHERE id = ?`
-      ).run(exhausted ? 'failed' : 'pending', nextAttempt, nextRetryAt, errText, now, row.id);
       if (admin) {
-        await admin
+        const { error } = await admin
           .from('telegram_outbound_outbox')
           .update({
             status: exhausted ? 'failed' : 'pending',
@@ -730,9 +738,16 @@ export async function processPendingTelegramOutbox(workspaceId?: string): Promis
             last_error: errText,
             updated_at: now,
           })
-          .eq('id', row.id)
-          .then(() => undefined, () => undefined);
+          .eq('id', row.id);
+        if (error) {
+          console.error('[ClipMedia] Gagal update outbox retry di Supabase:', sanitizeSupabaseErrorMessage(error.message));
+        }
       }
+      db.prepare(
+        `UPDATE telegram_outbound_outbox
+         SET status = ?, attempt_count = ?, next_retry_at = ?, last_error = ?, updated_at = ?
+         WHERE id = ?`
+      ).run(exhausted ? 'failed' : 'pending', nextAttempt, nextRetryAt, errText, now, row.id);
       failed += 1;
     }
   }
@@ -749,7 +764,7 @@ export async function sendRouterTelegramMessage(params: {
   parseMode?: 'HTML' | null;
   outboxMeta?: { agentId?: string | null; taskId?: string | null };
 }): Promise<{ ok: boolean; messageId?: number; outboxId?: string; error?: string }> {
-  const bot = getWorkspaceTelegramBotToken(params.workspaceId);
+  const bot = await getWorkspaceTelegramBotTokenAuthoritative(params.workspaceId);
   if (!bot.botToken) {
     return { ok: false, error: 'Bot Token Telegram belum dikonfigurasi.' };
   }
@@ -810,7 +825,7 @@ export async function editRouterTelegramMessage(params: {
   text: string;
   inlineKeyboard?: InlineButton[][];
 }): Promise<{ ok: boolean; error?: string }> {
-  const bot = getWorkspaceTelegramBotToken(params.workspaceId);
+  const bot = await getWorkspaceTelegramBotTokenAuthoritative(params.workspaceId);
   if (!bot.botToken) return { ok: false, error: 'Bot Token Telegram belum dikonfigurasi.' };
 
   const payload: Record<string, unknown> = {
@@ -837,7 +852,7 @@ export async function answerRouterCallbackQuery(params: {
   text?: string;
   showAlert?: boolean;
 }): Promise<void> {
-  const bot = getWorkspaceTelegramBotToken(params.workspaceId);
+  const bot = await getWorkspaceTelegramBotTokenAuthoritative(params.workspaceId);
   if (!bot.botToken) return;
   await callRouterTelegramApi(bot.botToken, 'answerCallbackQuery', {
     callback_query_id: params.callbackQueryId,
@@ -953,11 +968,19 @@ export async function deliverAgentResultToTelegram(params: {
   const payload = params.resultPayload || {};
   const mediaAssetId = typeof payload.mediaAssetId === 'string' ? payload.mediaAssetId : null;
   if (mediaAssetId) {
-    const asset = db
+    let asset = db
       .prepare(`SELECT id, storage_provider, object_key, original_filename FROM media_assets WHERE workspace_id = ? AND id = ? AND deleted_at IS NULL`)
       .get(params.workspaceId, mediaAssetId) as
       | { id: string; storage_provider: string; object_key: string; original_filename: string }
       | undefined;
+    if (!asset) {
+      await refreshMediaAssetsFromSupabase(params.workspaceId).catch(() => undefined);
+      asset = db
+        .prepare(`SELECT id, storage_provider, object_key, original_filename FROM media_assets WHERE workspace_id = ? AND id = ? AND deleted_at IS NULL`)
+        .get(params.workspaceId, mediaAssetId) as
+        | { id: string; storage_provider: string; object_key: string; original_filename: string }
+        | undefined;
+    }
     if (asset?.object_key) {
       try {
         const baseUrl = getTrustedProductionUrl(params.workspaceId) || 'https://clipmedia-delta.vercel.app';
@@ -1052,6 +1075,7 @@ export async function deliverPublishingApprovalToTelegram(params: {
   mediaFilename: string;
   accounts: Array<{ id: string; platform: string; display_name: string }>;
 }): Promise<{ messageId?: number }> {
+  if (!params.approval.telegram_chat_id) return {};
   const header = formatAgentBrandHeader(params.agent);
   const accountLines = params.accounts
     .map((a) => `• <b>${escapeHtml(a.platform.toUpperCase())}</b> — ${escapeHtml(a.display_name)}`)
@@ -1121,6 +1145,36 @@ function getChatState(workspaceId: string, chatId: string, userId: string): Chat
   return row || null;
 }
 
+async function getChatStateAuthoritative(
+  workspaceId: string,
+  chatId: string,
+  userId: string
+): Promise<ChatStateRow | null> {
+  const admin = createSupabaseAdminClient();
+  if (admin) {
+    const { data, error } = await admin
+      .from('telegram_chat_states')
+      .select('*')
+      .eq('workspace_id', workspaceId)
+      .eq('telegram_chat_id', chatId)
+      .eq('telegram_user_id', userId)
+      .maybeSingle();
+    if (error) {
+      throw new Error(
+        `Gagal membaca status percakapan Telegram dari Supabase: ${sanitizeSupabaseErrorMessage(error.message)}`
+      );
+    }
+    if (data) {
+      runWithoutFk(() => {
+        hydrateTelegramChatStateLocally(data as Record<string, unknown>);
+      });
+      return getChatState(workspaceId, chatId, userId);
+    }
+    return null;
+  }
+  return getChatState(workspaceId, chatId, userId);
+}
+
 async function upsertChatState(params: {
   workspaceId: string;
   chatId: string;
@@ -1130,7 +1184,7 @@ async function upsertChatState(params: {
   pendingAction?: string | null;
   lastMenuMessageId?: number | null;
 }): Promise<void> {
-  const existing = getChatState(params.workspaceId, params.chatId, params.userId);
+  const existing = await getChatStateAuthoritative(params.workspaceId, params.chatId, params.userId);
   const ts = nowIso();
   const nextAgentId =
     params.activeAgentId !== undefined ? params.activeAgentId : existing?.active_agent_id ?? null;
@@ -1143,44 +1197,33 @@ async function upsertChatState(params: {
       ? params.lastMenuMessageId
       : existing?.last_menu_message_id ?? null;
 
-  db.prepare(
-    `INSERT OR REPLACE INTO telegram_chat_states (
-      workspace_id, telegram_chat_id, telegram_user_id,
-      active_agent_id, active_session_id, pending_action, last_menu_message_id, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    params.workspaceId,
-    params.chatId,
-    params.userId,
-    nextAgentId,
-    nextSessionId,
-    nextPending,
-    nextMenuId,
-    ts
-  );
+  const stateRow = {
+    workspace_id: params.workspaceId,
+    telegram_chat_id: params.chatId,
+    telegram_user_id: params.userId,
+    active_agent_id: nextAgentId,
+    active_session_id: nextSessionId,
+    pending_action: nextPending,
+    last_menu_message_id: nextMenuId,
+    updated_at: ts,
+  };
 
+  // Authoritative Supabase write FIRST — never swallow so active-agent switching is consistent across instances
   const admin = createSupabaseAdminClient();
   if (admin) {
-    try {
-      await admin.from('telegram_chat_states').upsert(
-        [
-          {
-            workspace_id: params.workspaceId,
-            telegram_chat_id: params.chatId,
-            telegram_user_id: params.userId,
-            active_agent_id: nextAgentId,
-            active_session_id: nextSessionId,
-            pending_action: nextPending,
-            last_menu_message_id: nextMenuId,
-            updated_at: ts,
-          },
-        ],
-        { onConflict: 'workspace_id,telegram_chat_id,telegram_user_id' }
+    const { error } = await admin
+      .from('telegram_chat_states')
+      .upsert([stateRow], { onConflict: 'workspace_id,telegram_chat_id,telegram_user_id' });
+    if (error) {
+      throw new Error(
+        `Gagal menyimpan status agen aktif Telegram ke Supabase: ${sanitizeSupabaseErrorMessage(error.message)}`
       );
-    } catch {
-      // non-blocking
     }
   }
+
+  runWithoutFk(() => {
+    hydrateTelegramChatStateLocally(stateRow as unknown as Record<string, unknown>);
+  });
 }
 
 function getActiveWorkspaceAgents(workspaceId: string): AiAgentRecord[] {
@@ -1602,45 +1645,52 @@ async function recordTelegramUpdateDedup(params: {
 }): Promise<boolean> {
   const ts = nowIso();
 
-  // Check Supabase first when configured (multi-instance serverless dedup!)
+  // Authoritative multi-instance dedup in Supabase FIRST
   const admin = createSupabaseAdminClient();
   if (admin) {
-    try {
-      const { error } = await admin.from('telegram_update_dedup').insert({
-        workspace_id: params.workspaceId,
-        update_id: params.updateId,
-        chat_id: params.chatId,
-        telegram_user_id: params.userId,
-        update_type: params.updateType,
-        processed_at: ts,
-      });
-      if (error) {
-        if ((error as { code?: string }).code === '23505') {
-          return false; // Duplicate update_id
-        }
+    const { error } = await admin.from('telegram_update_dedup').insert({
+      workspace_id: params.workspaceId,
+      update_id: params.updateId,
+      chat_id: params.chatId,
+      telegram_user_id: params.userId,
+      update_type: params.updateType,
+      processed_at: ts,
+    });
+    if (error) {
+      if ((error as { code?: string }).code === '23505') {
+        return false; // Duplicate update_id across instances
       }
-    } catch {
-      // fallback to local check
+      throw new Error(
+        `Gagal mencatat deduplikasi Telegram update di Supabase: ${sanitizeSupabaseErrorMessage(error.message)}`
+      );
     }
+
+    await admin
+      .from('telegram_router_configs')
+      .update({ last_update_id: params.updateId, last_update_at: ts, updated_at: ts })
+      .eq('workspace_id', params.workspaceId)
+      .then(() => undefined, () => undefined);
   }
 
-  const res = db
-    .prepare(
-      `INSERT OR IGNORE INTO telegram_update_dedup (
-        workspace_id, update_id, chat_id, telegram_user_id, update_type, processed_at
-      ) VALUES (?, ?, ?, ?, ?, ?)`
-    )
-    .run(params.workspaceId, params.updateId, params.chatId, params.userId, params.updateType, ts);
+  let localInserted = true;
+  runWithoutFk(() => {
+    const res = db
+      .prepare(
+        `INSERT OR IGNORE INTO telegram_update_dedup (
+          workspace_id, update_id, chat_id, telegram_user_id, update_type, processed_at
+        ) VALUES (?, ?, ?, ?, ?, ?)`
+      )
+      .run(params.workspaceId, params.updateId, params.chatId, params.userId, params.updateType, ts);
+    if (!admin && Number(res.changes) === 0) {
+      localInserted = false;
+      return;
+    }
+    db.prepare(
+      `UPDATE telegram_router_configs SET last_update_id = ?, last_update_at = ?, updated_at = ? WHERE workspace_id = ?`
+    ).run(params.updateId, ts, ts, params.workspaceId);
+  });
 
-  if (Number(res.changes) === 0) {
-    return false;
-  }
-
-  db.prepare(
-    `UPDATE telegram_router_configs SET last_update_id = ?, last_update_at = ?, updated_at = ? WHERE workspace_id = ?`
-  ).run(params.updateId, ts, ts, params.workspaceId);
-
-  return true;
+  return localInserted;
 }
 
 function isTelegramSenderAuthorized(params: {
@@ -1762,6 +1812,36 @@ const ACTION_PROMPTS: Record<string, { label: string; prompt: string }> = {
 // 6. MAIN INCOMING WEBHOOK HANDLER
 // ============================================================================
 
+export interface DryRunSimulationDetails {
+  dryRun: true;
+  routerEnabled: boolean;
+  webhookRegistered: boolean;
+  authorized: boolean;
+  updateType: 'message' | 'callback_query' | 'unsupported';
+  action: string;
+  resolvedAgentId: string | null;
+  resolvedAgentName: string | null;
+  resolutionSource:
+    | 'override'
+    | 'reply_to_message'
+    | 'legacy_command'
+    | 'chat_state_active_agent'
+    | 'workspace_default_agent'
+    | 'callback_target'
+    | 'deterministic_command'
+    | 'none';
+  taskType: string | null;
+  hasActiveSession: boolean;
+  wouldCreateTask: boolean;
+  wouldResumeWaitingTask: boolean;
+  wouldMutateState: false;
+  wouldSendTelegram: false;
+  chatId: string | null;
+  userId: string | null;
+  previewText: string;
+  reason?: string;
+}
+
 export interface WebhookHandleResult {
   httpStatus: number;
   ok: boolean;
@@ -1769,6 +1849,8 @@ export interface WebhookHandleResult {
   ignored?: boolean;
   deduplicated?: boolean;
   unauthorized?: boolean;
+  dryRun?: boolean;
+  dryRunResult?: DryRunSimulationDetails;
   reason?: string;
   taskId?: string;
   agentId?: string;
@@ -1776,29 +1858,410 @@ export interface WebhookHandleResult {
   action?: string;
 }
 
+async function simulateTelegramUpdateDryRun(params: {
+  workspaceId: string;
+  routerRow: TelegramRouterConfigRow | null;
+  defaultNotificationChatId: string | null;
+  update: TelegramUpdate;
+  chatId: string;
+  userId: string;
+  overrideAgentId?: string | null;
+}): Promise<WebhookHandleResult> {
+  const { workspaceId, routerRow, defaultNotificationChatId, update, chatId, userId, overrideAgentId } = params;
+  const routerEnabled = Boolean(routerRow?.is_enabled);
+  const webhookRegistered = Boolean(routerRow?.webhook_registered);
+  const cb = update.callback_query;
+  const msg = update.message;
+  const updateType: 'message' | 'callback_query' | 'unsupported' = cb
+    ? 'callback_query'
+    : msg
+      ? 'message'
+      : 'unsupported';
+
+  const authorized = routerRow
+    ? isTelegramSenderAuthorized({
+        routerRow,
+        defaultNotificationChatId,
+        chatId,
+        userId,
+      })
+    : Boolean(defaultNotificationChatId && chatId === defaultNotificationChatId);
+
+  if (!authorized) {
+    return {
+      httpStatus: 200,
+      ok: true,
+      handled: false,
+      dryRun: true,
+      unauthorized: true,
+      reason: 'telegram_user_or_chat_not_allowed',
+      dryRunResult: {
+        dryRun: true,
+        routerEnabled,
+        webhookRegistered,
+        authorized: false,
+        updateType,
+        action: 'blocked_unauthorized',
+        resolvedAgentId: null,
+        resolvedAgentName: null,
+        resolutionSource: 'none',
+        taskType: null,
+        hasActiveSession: false,
+        wouldCreateTask: false,
+        wouldResumeWaitingTask: false,
+        wouldMutateState: false,
+        wouldSendTelegram: false,
+        chatId,
+        userId,
+        previewText: 'Pengirim Telegram tidak termasuk dalam daftar allowlist (chat_id / user_id).',
+        reason: 'telegram_user_or_chat_not_allowed',
+      },
+    };
+  }
+
+  const state = getChatState(workspaceId, chatId, userId);
+
+  if (cb) {
+    const data = String(cb.data || '');
+    let targetAgent: AiAgentRecord | null = null;
+    if (data.startsWith('agent:')) {
+      const targetId = data.split(':')[2] || '';
+      targetAgent = targetId ? getWorkspaceAgent(workspaceId, targetId) : null;
+    } else if (state?.active_agent_id) {
+      targetAgent = getWorkspaceAgent(workspaceId, state.active_agent_id);
+    }
+
+    return {
+      httpStatus: 200,
+      ok: true,
+      handled: true,
+      dryRun: true,
+      action: `dry_run:callback:${data || 'unknown'}`,
+      agentId: targetAgent?.id,
+      dryRunResult: {
+        dryRun: true,
+        routerEnabled,
+        webhookRegistered,
+        authorized: true,
+        updateType: 'callback_query',
+        action: data || 'unknown_callback',
+        resolvedAgentId: targetAgent?.id ?? null,
+        resolvedAgentName: targetAgent?.name ?? null,
+        resolutionSource: data.startsWith('agent:') ? 'callback_target' : 'deterministic_command',
+        taskType: null,
+        hasActiveSession: Boolean(state?.active_session_id),
+        wouldCreateTask: false,
+        wouldResumeWaitingTask: false,
+        wouldMutateState: false,
+        wouldSendTelegram: false,
+        chatId,
+        userId,
+        previewText: `Callback "${data}" akan diproses secara deterministik tanpa token AI.`,
+      },
+    };
+  }
+
+  if (msg) {
+    const rawText = (msg.text || msg.caption || '').trim();
+    const attachments = extractAttachmentsFromMessage(msg);
+    if (!rawText && attachments.length === 0) {
+      return {
+        httpStatus: 200,
+        ok: true,
+        handled: false,
+        ignored: true,
+        dryRun: true,
+        reason: 'empty_message',
+        dryRunResult: {
+          dryRun: true,
+          routerEnabled,
+          webhookRegistered,
+          authorized: true,
+          updateType: 'message',
+          action: 'ignored_empty_message',
+          resolvedAgentId: null,
+          resolvedAgentName: null,
+          resolutionSource: 'none',
+          taskType: null,
+          hasActiveSession: Boolean(state?.active_session_id),
+          wouldCreateTask: false,
+          wouldResumeWaitingTask: false,
+          wouldMutateState: false,
+          wouldSendTelegram: false,
+          chatId,
+          userId,
+          previewText: 'Pesan kosong tanpa teks atau lampiran akan diabaikan.',
+          reason: 'empty_message',
+        },
+      };
+    }
+
+    if (rawText.startsWith('/')) {
+      const [cmdToken, ...restArgs] = rawText.split(/\s+/);
+      const cmd = cmdToken.toLowerCase().split('@')[0];
+      const deterministicCmds = ['/start', '/menu', '/agents', '/switch', '/status', '/queue', '/schedule', '/media', '/reset', '/help'];
+      if (deterministicCmds.includes(cmd)) {
+        let matched: AiAgentRecord | null = null;
+        if ((cmd === '/agents' || cmd === '/switch') && restArgs.length > 0) {
+          const query = restArgs.join(' ').trim().toLowerCase();
+          matched =
+            getActiveWorkspaceAgents(workspaceId).find(
+              (a) =>
+                a.slug.toLowerCase() === query ||
+                a.name.toLowerCase() === query ||
+                a.name.toLowerCase().includes(query) ||
+                a.slug.toLowerCase().includes(query)
+            ) || null;
+        }
+        return {
+          httpStatus: 200,
+          ok: true,
+          handled: true,
+          dryRun: true,
+          action: `dry_run:${cmd}`,
+          agentId: matched?.id,
+          dryRunResult: {
+            dryRun: true,
+            routerEnabled,
+            webhookRegistered,
+            authorized: true,
+            updateType: 'message',
+            action: cmd,
+            resolvedAgentId: matched?.id ?? null,
+            resolvedAgentName: matched?.name ?? null,
+            resolutionSource: 'deterministic_command',
+            taskType: null,
+            hasActiveSession: Boolean(state?.active_session_id),
+            wouldCreateTask: false,
+            wouldResumeWaitingTask: false,
+            wouldMutateState: false,
+            wouldSendTelegram: false,
+            chatId,
+            userId,
+            previewText: matched
+              ? `Perintah ${cmd} akan beralih ke agen ${matched.name} (tanpa token AI).`
+              : `Perintah deterministik ${cmd} akan merender menu ClipMedia tanpa membuat tugas agen.`,
+          },
+        };
+      }
+    }
+
+    // Natural language resolution (identical priority order to live router, completely read-only)
+    let targetAgent: AiAgentRecord | null = null;
+    let resolutionSource: DryRunSimulationDetails['resolutionSource'] = 'none';
+
+    if (overrideAgentId) {
+      const candidate = getWorkspaceAgent(workspaceId, overrideAgentId);
+      if (candidate && candidate.is_enabled && !candidate.archived_at) {
+        targetAgent = candidate;
+        resolutionSource = 'override';
+      }
+    }
+
+    if (!targetAgent && msg.reply_to_message?.message_id) {
+      const replied = await resolveAgentFromReplyMessage(
+        workspaceId,
+        chatId,
+        msg.reply_to_message.message_id
+      );
+      if (replied) {
+        const candidate = getWorkspaceAgent(workspaceId, replied.agentId);
+        if (candidate && candidate.is_enabled && !candidate.archived_at) {
+          targetAgent = candidate;
+          resolutionSource = 'reply_to_message';
+        }
+      }
+    }
+
+    if (!targetAgent && rawText.startsWith('/')) {
+      const cmd = rawText.split(/\s+/)[0].toLowerCase().split('@')[0];
+      const agents = getActiveWorkspaceAgents(workspaceId);
+      if (['/clip', '/klip', '/analyze', '/youtube'].includes(cmd)) {
+        targetAgent = agents.find((a) => getAgentMenuPreset(a) === 'clipping') || null;
+        if (targetAgent) resolutionSource = 'legacy_command';
+      } else if (['/3d', '/story', '/storyboard', '/studio'].includes(cmd)) {
+        targetAgent = agents.find((a) => getAgentMenuPreset(a) === 'studio_3d') || null;
+        if (targetAgent) resolutionSource = 'legacy_command';
+      }
+    }
+
+    const currentActiveAgent = state?.active_agent_id
+      ? getWorkspaceAgent(workspaceId, state.active_agent_id)
+      : null;
+
+    if (!targetAgent && currentActiveAgent && currentActiveAgent.is_enabled && !currentActiveAgent.archived_at) {
+      targetAgent = currentActiveAgent;
+      resolutionSource = 'chat_state_active_agent';
+    }
+
+    if (!targetAgent && routerRow?.default_agent_id) {
+      const def = getWorkspaceAgent(workspaceId, routerRow.default_agent_id);
+      if (def && def.is_enabled && !def.archived_at) {
+        targetAgent = def;
+        resolutionSource = 'workspace_default_agent';
+      }
+    }
+
+    if (!targetAgent) {
+      return {
+        httpStatus: 200,
+        ok: true,
+        handled: true,
+        dryRun: true,
+        action: 'dry_run:prompt_agent_selection',
+        dryRunResult: {
+          dryRun: true,
+          routerEnabled,
+          webhookRegistered,
+          authorized: true,
+          updateType: 'message',
+          action: 'prompt_agent_selection',
+          resolvedAgentId: null,
+          resolvedAgentName: null,
+          resolutionSource: 'none',
+          taskType: null,
+          hasActiveSession: false,
+          wouldCreateTask: false,
+          wouldResumeWaitingTask: false,
+          wouldMutateState: false,
+          wouldSendTelegram: false,
+          chatId,
+          userId,
+          previewText:
+            'Belum ada agen aktif atau agen default; router akan menampilkan tombol pemilih AI Agent kepada pengguna.',
+        },
+      };
+    }
+
+    const existingSession = db
+      .prepare(
+        `SELECT id FROM telegram_conversation_sessions
+         WHERE workspace_id = ? AND telegram_chat_id = ? AND telegram_user_id = ? AND agent_id = ? AND status = 'active'
+         LIMIT 1`
+      )
+      .get(workspaceId, chatId, userId, targetAgent.id) as { id: string } | undefined;
+
+    const waitingTask = existingSession
+      ? (db
+          .prepare(
+            `SELECT id FROM agent_tasks
+             WHERE workspace_id = ? AND session_id = ? AND agent_id = ? AND status = 'waiting_for_input'
+             LIMIT 1`
+          )
+          .get(workspaceId, existingSession.id, targetAgent.id) as { id: string } | undefined)
+      : undefined;
+
+    const taskType =
+      state?.pending_action ||
+      (rawText.includes('youtu.be') || rawText.includes('youtube.com') ? 'analyze_youtube' : 'chat');
+
+    return {
+      httpStatus: 200,
+      ok: true,
+      handled: true,
+      dryRun: true,
+      action: waitingTask ? 'dry_run:task_resumed' : 'dry_run:task_enqueued',
+      agentId: targetAgent.id,
+      sessionId: existingSession?.id,
+      dryRunResult: {
+        dryRun: true,
+        routerEnabled,
+        webhookRegistered,
+        authorized: true,
+        updateType: 'message',
+        action: waitingTask ? 'task_resumed' : 'task_enqueued',
+        resolvedAgentId: targetAgent.id,
+        resolvedAgentName: targetAgent.name,
+        resolutionSource,
+        taskType,
+        hasActiveSession: Boolean(existingSession),
+        wouldCreateTask: !waitingTask,
+        wouldResumeWaitingTask: Boolean(waitingTask),
+        wouldMutateState: false,
+        wouldSendTelegram: false,
+        chatId,
+        userId,
+        previewText: waitingTask
+          ? `Pesan akan melanjutkan tugas yang menunggu input pada agen ${targetAgent.name} (Dry Run: tidak ada perubahan database maupun pesan Telegram).`
+          : `Pesan akan diarahkan ke ${targetAgent.name} sebagai tugas "${taskType}" (Dry Run: tidak ada tugas dibuat, sesi tidak diubah, dan tidak ada pesan Telegram dikirim).`,
+      },
+    };
+  }
+
+  return {
+    httpStatus: 200,
+    ok: true,
+    handled: false,
+    ignored: true,
+    dryRun: true,
+    reason: 'empty_update',
+  };
+}
+
 export async function handleIncomingTelegramWebhookUpdate(params: {
   workspaceId: string;
   secretTokenHeader: string | undefined;
   update: TelegramUpdate;
   skipSecretCheck?: boolean; // ONLY for authenticated Super Admin local simulation endpoint
+  dryRun?: boolean; // ONLY honored when skipSecretCheck === true
+  allowWhenDisabled?: boolean; // ONLY honored when skipSecretCheck === true
+  overrideAgentId?: string | null; // ONLY honored when dryRun && skipSecretCheck === true
 }): Promise<WebhookHandleResult> {
-  await refreshTelegramRouterFromSupabase(params.workspaceId);
+  const isDryRun = Boolean(params.dryRun && params.skipSecretCheck);
+  const allowWhenDisabled = Boolean(params.allowWhenDisabled && params.skipSecretCheck);
+
+  const update = params.update;
+  if (!update || typeof update.update_id !== 'number') {
+    return { httpStatus: 400, ok: false, handled: false, reason: 'invalid_update_payload' };
+  }
+
+  const cb = update.callback_query;
+  const msg = update.message;
+  const chatId = cb?.message?.chat?.id !== undefined
+    ? String(cb.message.chat.id)
+    : msg?.chat?.id !== undefined
+      ? String(msg.chat.id)
+      : null;
+  const userId = cb?.from?.id !== undefined
+    ? String(cb.from.id)
+    : msg?.from?.id !== undefined
+      ? String(msg.from.id)
+      : null;
+
+  // Targeted Supabase hydration BEFORE any router config, bot token, agent, or chat state read (cold-start safe!)
+  try {
+    await ensureTelegramRouterContextHydrated(params.workspaceId, {
+      chatId,
+      userId,
+      includeAccounts: true,
+    });
+  } catch (err) {
+    return {
+      httpStatus: 503,
+      ok: false,
+      handled: false,
+      reason: err instanceof Error ? err.message : 'supabase_hydration_failed',
+    };
+  }
+
   const routerRow = getTelegramRouterConfigRow(params.workspaceId);
+  const botInfo = getWorkspaceTelegramBotToken(params.workspaceId);
 
   // 1. Inactive router mode check (default state before controlled migration)
-  if (!routerRow || !routerRow.is_enabled) {
+  if ((!routerRow || !routerRow.is_enabled) && !(isDryRun && allowWhenDisabled)) {
     return {
       httpStatus: 200,
       ok: true,
       handled: false,
       ignored: true,
+      dryRun: isDryRun || undefined,
       reason: 'router_disabled',
     };
   }
 
   // 2. Timing-safe webhook secret verification
   if (!params.skipSecretCheck) {
-    if (!routerRow.webhook_secret_hash || !params.secretTokenHeader) {
+    if (!routerRow?.webhook_secret_hash || !params.secretTokenHeader) {
       return {
         httpStatus: 401,
         ok: false,
@@ -1821,36 +2284,45 @@ export async function handleIncomingTelegramWebhookUpdate(params: {
     }
   }
 
-  const update = params.update;
-  if (!update || typeof update.update_id !== 'number') {
-    return { httpStatus: 400, ok: false, handled: false, reason: 'invalid_update_payload' };
-  }
-
-  const cb = update.callback_query;
-  const msg = update.message;
-  const chatId = cb?.message?.chat?.id !== undefined
-    ? String(cb.message.chat.id)
-    : msg?.chat?.id !== undefined
-      ? String(msg.chat.id)
-      : null;
-  const userId = cb?.from?.id !== undefined
-    ? String(cb.from.id)
-    : msg?.from?.id !== undefined
-      ? String(msg.from.id)
-      : null;
-
   if (!chatId || !userId) {
-    return { httpStatus: 200, ok: true, handled: false, ignored: true, reason: 'unsupported_update_type' };
+    return {
+      httpStatus: 200,
+      ok: true,
+      handled: false,
+      ignored: true,
+      dryRun: isDryRun || undefined,
+      reason: 'unsupported_update_type',
+    };
   }
 
   // Ignore messages from bots themselves
   if (msg?.from?.is_bot) {
-    return { httpStatus: 200, ok: true, handled: false, ignored: true, reason: 'bot_message_ignored' };
+    return {
+      httpStatus: 200,
+      ok: true,
+      handled: false,
+      ignored: true,
+      dryRun: isDryRun || undefined,
+      reason: 'bot_message_ignored',
+    };
+  }
+
+  // Dry-run path: zero DB mutations, zero dedup records, zero Telegram Bot API calls
+  if (isDryRun) {
+    return simulateTelegramUpdateDryRun({
+      workspaceId: params.workspaceId,
+      routerRow,
+      defaultNotificationChatId: botInfo.chatId,
+      update,
+      chatId,
+      userId,
+      overrideAgentId: params.overrideAgentId ?? null,
+    });
   }
 
   // 3. Enforce Telegram user & chat allowlists
-  const botInfo = getWorkspaceTelegramBotToken(params.workspaceId);
   if (
+    !routerRow ||
     !isTelegramSenderAuthorized({
       routerRow,
       defaultNotificationChatId: botInfo.chatId,
@@ -1875,14 +2347,24 @@ export async function handleIncomingTelegramWebhookUpdate(params: {
     };
   }
 
-  // 4. Deduplicate update_id
-  const isNewUpdate = await recordTelegramUpdateDedup({
-    workspaceId: params.workspaceId,
-    updateId: update.update_id,
-    chatId,
-    userId,
-    updateType: cb ? 'callback_query' : 'message',
-  });
+  // 4. Deduplicate update_id authoritatively in Supabase (return 503 if Supabase dedup write fails so Telegram retries)
+  let isNewUpdate = false;
+  try {
+    isNewUpdate = await recordTelegramUpdateDedup({
+      workspaceId: params.workspaceId,
+      updateId: update.update_id,
+      chatId,
+      userId,
+      updateType: cb ? 'callback_query' : 'message',
+    });
+  } catch (err) {
+    return {
+      httpStatus: 503,
+      ok: false,
+      handled: false,
+      reason: err instanceof Error ? err.message : 'dedup_persistence_failed',
+    };
+  }
 
   if (!isNewUpdate) {
     return {
@@ -1991,24 +2473,28 @@ async function handleCallbackQuery(params: {
 
   if (data === 'menu:status') {
     await answerRouterCallbackQuery({ workspaceId, callbackQueryId, text: 'Memuat status agen...' });
+    await refreshAgentTasksFromSupabase(workspaceId).catch(() => undefined);
     await renderView(buildAllAgentsStatusView(workspaceId));
     return { httpStatus: 200, ok: true, handled: true, action: 'menu:status' };
   }
 
   if (data === 'menu:queue') {
     await answerRouterCallbackQuery({ workspaceId, callbackQueryId });
+    await refreshAgentTasksFromSupabase(workspaceId).catch(() => undefined);
     await renderView(buildQueueView(workspaceId));
     return { httpStatus: 200, ok: true, handled: true, action: 'menu:queue' };
   }
 
   if (data === 'menu:schedule') {
     await answerRouterCallbackQuery({ workspaceId, callbackQueryId });
+    await refreshPublishJobsFromSupabase(workspaceId).catch(() => undefined);
     await renderView(buildScheduleView(workspaceId));
     return { httpStatus: 200, ok: true, handled: true, action: 'menu:schedule' };
   }
 
   if (data === 'menu:media') {
     await answerRouterCallbackQuery({ workspaceId, callbackQueryId });
+    await refreshMediaAssetsFromSupabase(workspaceId).catch(() => undefined);
     await renderView(buildMediaLibraryView(workspaceId));
     return { httpStatus: 200, ok: true, handled: true, action: 'menu:media' };
   }
@@ -2067,6 +2553,7 @@ async function handleCallbackQuery(params: {
   if (data.startsWith('agent:queue:')) {
     const targetAgentId = data.split(':')[2] || '';
     await answerRouterCallbackQuery({ workspaceId, callbackQueryId });
+    await refreshAgentTasksFromSupabase(workspaceId).catch(() => undefined);
     await renderView(buildQueueView(workspaceId, targetAgentId));
     return { httpStatus: 200, ok: true, handled: true, action: 'agent:queue', agentId: targetAgentId };
   }
@@ -2358,6 +2845,7 @@ async function handleIncomingMessage(params: {
     }
 
     if (cmd === '/status') {
+      await refreshAgentTasksFromSupabase(workspaceId).catch(() => undefined);
       const view = buildAllAgentsStatusView(workspaceId);
       await sendRouterTelegramMessage({
         workspaceId,
@@ -2369,6 +2857,7 @@ async function handleIncomingMessage(params: {
     }
 
     if (cmd === '/queue') {
+      await refreshAgentTasksFromSupabase(workspaceId).catch(() => undefined);
       const view = buildQueueView(workspaceId);
       await sendRouterTelegramMessage({
         workspaceId,
@@ -2380,6 +2869,7 @@ async function handleIncomingMessage(params: {
     }
 
     if (cmd === '/schedule') {
+      await refreshPublishJobsFromSupabase(workspaceId).catch(() => undefined);
       const view = buildScheduleView(workspaceId);
       await sendRouterTelegramMessage({
         workspaceId,
@@ -2391,6 +2881,7 @@ async function handleIncomingMessage(params: {
     }
 
     if (cmd === '/media') {
+      await refreshMediaAssetsFromSupabase(workspaceId).catch(() => undefined);
       const view = buildMediaLibraryView(workspaceId);
       await sendRouterTelegramMessage({
         workspaceId,

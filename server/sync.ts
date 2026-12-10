@@ -2087,9 +2087,10 @@ export async function verifyApiKeyFromSupabase(keyHash: string): Promise<{
     }
 
     const ak = data as Record<string, unknown>;
-    const wsExists = db.prepare(`SELECT id FROM workspaces WHERE id = ?`).get(ak.workspace_id as string);
+    const wsId = String(ak.workspace_id);
+    const wsExists = db.prepare(`SELECT id FROM workspaces WHERE id = ?`).get(wsId);
     if (!wsExists) {
-      await hydrateFromSupabase();
+      await ensureApiKeyRuntimeHydrated(wsId);
     }
 
     db.exec('PRAGMA foreign_keys = OFF;');
@@ -3733,24 +3734,36 @@ export function hydrateTelegramSessionLocally(
   );
 }
 
-export async function refreshTelegramRouterFromSupabase(workspaceId: string): Promise<void> {
+export async function refreshTelegramRouterFromSupabase(
+  workspaceId: string
+): Promise<{ checked: boolean; found: boolean; fetchError: string | null }> {
   const admin = createSupabaseAdminClient();
-  if (!admin) return;
+  if (!admin) return { checked: false, found: false, fetchError: null };
   try {
     const { data, error } = await admin
       .from('telegram_router_configs')
       .select('*')
       .eq('workspace_id', workspaceId)
       .maybeSingle();
-    if (error || !data) return;
+    if (error) {
+      return { checked: true, found: false, fetchError: sanitizeSupabaseErrorMessage(error.message) };
+    }
+    if (!data) {
+      return { checked: true, found: false, fetchError: null };
+    }
     db.exec('PRAGMA foreign_keys = OFF;');
     try {
       hydrateTelegramRouterConfigLocally(data as Record<string, unknown>);
     } finally {
       db.exec('PRAGMA foreign_keys = ON;');
     }
-  } catch {
-    // Graceful before Migration 008
+    return { checked: true, found: true, fetchError: null };
+  } catch (err) {
+    return {
+      checked: false,
+      found: false,
+      fetchError: err instanceof Error ? sanitizeSupabaseErrorMessage(err.message) : 'Gagal memuat konfigurasi Telegram Router.',
+    };
   }
 }
 
@@ -3794,5 +3807,871 @@ export async function refreshAgentTasksFromSupabase(workspaceId: string, agentId
     // Graceful before Migration 008
   }
 }
+
+export function hydrateWorkspaceRowLocally(
+  w: Record<string, unknown>,
+  fallbackTs = new Date().toISOString()
+): void {
+  db.prepare(
+    `INSERT OR REPLACE INTO workspaces (id, name, slug, owner_id, is_primary, archived_at, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    String(w.id),
+    String(w.name || 'ClipMedia Studio'),
+    String(w.slug || `ws-${String(w.id).slice(0, 8)}`),
+    String(w.owner_id || ''),
+    w.is_primary ? 1 : 0,
+    (w.archived_at as string) ?? null,
+    normalizeUtcIso(w.created_at) || fallbackTs,
+    normalizeUtcIso(w.updated_at) || fallbackTs
+  );
+}
+
+export function hydrateAppSettingsRowLocally(
+  s: Record<string, unknown>,
+  fallbackTs = new Date().toISOString()
+): void {
+  db.prepare(
+    `INSERT OR REPLACE INTO app_settings (
+      workspace_id, app_name, production_url, timezone, default_publish_interval_minutes,
+      default_account_group_id, default_max_retries, retry_backoff_seconds,
+      default_retention_hours, failed_retention_hours, media_retention_mode, media_retention_days,
+      auto_cleanup_enabled, theme_mode, public_registration_enabled, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    String(s.workspace_id),
+    (s.app_name as string) || 'ClipMedia',
+    (s.production_url as string) ?? null,
+    (s.timezone as string) || 'Asia/Jakarta',
+    Number(s.default_publish_interval_minutes ?? 30),
+    (s.default_account_group_id as string) ?? null,
+    Number(s.default_max_retries ?? 3),
+    Number(s.retry_backoff_seconds ?? 60),
+    Number(s.default_retention_hours ?? 168),
+    Number(s.failed_retention_hours ?? 168),
+    (s.media_retention_mode as string) || 'indefinite',
+    s.media_retention_days !== null && s.media_retention_days !== undefined ? Number(s.media_retention_days) : null,
+    s.auto_cleanup_enabled === false ? 0 : 1,
+    (s.theme_mode as string) || 'dark',
+    0,
+    normalizeUtcIso(s.updated_at) || fallbackTs
+  );
+}
+
+export function hydrateTelegramConfigRowLocally(
+  tc: Record<string, unknown>,
+  fallbackTs = new Date().toISOString()
+): void {
+  const notificationsJson =
+    typeof tc.notifications_json === 'string'
+      ? tc.notifications_json
+      : JSON.stringify(tc.notifications || {});
+  db.prepare(
+    `INSERT OR REPLACE INTO telegram_configs (
+      workspace_id, bot_token_encrypted, bot_token_masked, chat_id,
+      bot_username, bot_name, chat_title, is_enabled, connection_status,
+      notifications_json, last_tested_at, last_notified_at, last_error, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    String(tc.workspace_id),
+    (tc.bot_token_encrypted as string) ?? null,
+    (tc.bot_token_masked as string) ?? null,
+    (tc.chat_id as string) ?? null,
+    (tc.bot_username as string) ?? null,
+    (tc.bot_name as string) ?? null,
+    (tc.chat_title as string) ?? null,
+    tc.is_enabled === true || tc.is_enabled === 1 ? 1 : 0,
+    (tc.connection_status as string) || 'Not Configured',
+    notificationsJson,
+    normalizeUtcIso(tc.last_tested_at),
+    normalizeUtcIso(tc.last_notified_at),
+    (tc.last_error as string) ?? null,
+    normalizeUtcIso(tc.created_at) || fallbackTs,
+    normalizeUtcIso(tc.updated_at) || fallbackTs
+  );
+}
+
+export function hydrateIntegrationConfigRowLocally(
+  c: Record<string, unknown>,
+  fallbackTs = new Date().toISOString()
+): void {
+  db.prepare(`DELETE FROM integration_configs WHERE workspace_id = ? AND platform = ? AND id != ?`).run(
+    String(c.workspace_id),
+    String(c.platform),
+    String(c.id)
+  );
+  db.prepare(
+    `INSERT OR REPLACE INTO integration_configs (
+      id, workspace_id, platform, client_id_encrypted, client_secret_encrypted,
+      client_id_masked, client_secret_masked, is_enabled, status, scopes_json,
+      config_metadata_json, last_tested_at, last_error, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    String(c.id),
+    String(c.workspace_id),
+    String(c.platform),
+    (c.client_id_encrypted as string) ?? null,
+    (c.client_secret_encrypted as string) ?? null,
+    (c.client_id_masked as string) ?? null,
+    (c.client_secret_masked as string) ?? null,
+    c.is_enabled === true || c.is_enabled === 1 ? 1 : 0,
+    String(c.status || 'Not Configured'),
+    typeof c.scopes_json === 'string' ? c.scopes_json : JSON.stringify(c.scopes || []),
+    typeof c.config_metadata_json === 'string' ? c.config_metadata_json : JSON.stringify(c.config_metadata || {}),
+    normalizeUtcIso(c.last_tested_at),
+    (c.last_error as string) ?? null,
+    normalizeUtcIso(c.created_at) || fallbackTs,
+    normalizeUtcIso(c.updated_at) || fallbackTs
+  );
+}
+
+export function hydrateTelegramChatStateLocally(
+  row: Record<string, unknown>,
+  fallbackTs = new Date().toISOString()
+): void {
+  db.prepare(
+    `INSERT OR REPLACE INTO telegram_chat_states (
+      workspace_id, telegram_chat_id, telegram_user_id, active_agent_id, active_session_id,
+      pending_action, last_menu_message_id, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    String(row.workspace_id),
+    String(row.telegram_chat_id),
+    String(row.telegram_user_id),
+    (row.active_agent_id as string) ?? null,
+    (row.active_session_id as string) ?? null,
+    (row.pending_action as string) ?? null,
+    row.last_menu_message_id !== null && row.last_menu_message_id !== undefined
+      ? Number(row.last_menu_message_id)
+      : null,
+    normalizeUtcIso(row.updated_at) || fallbackTs
+  );
+}
+
+export function hydrateTelegramConversationMessageLocally(
+  row: Record<string, unknown>,
+  fallbackTs = new Date().toISOString()
+): void {
+  const attachmentsJson =
+    typeof row.attachments_json === 'string'
+      ? row.attachments_json
+      : JSON.stringify(row.attachments || []);
+  const metadataJson =
+    typeof row.metadata_json === 'string'
+      ? row.metadata_json
+      : JSON.stringify(row.metadata || {});
+  db.prepare(
+    `INSERT OR REPLACE INTO telegram_conversation_messages (
+      id, workspace_id, session_id, agent_id, role, content,
+      telegram_chat_id, telegram_message_id, reply_to_message_id, task_id,
+      attachments_json, metadata_json, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    String(row.id),
+    String(row.workspace_id),
+    String(row.session_id),
+    String(row.agent_id),
+    String(row.role || 'user'),
+    String(row.content || ''),
+    (row.telegram_chat_id as string) ?? null,
+    row.telegram_message_id !== null && row.telegram_message_id !== undefined
+      ? Number(row.telegram_message_id)
+      : null,
+    row.reply_to_message_id !== null && row.reply_to_message_id !== undefined
+      ? Number(row.reply_to_message_id)
+      : null,
+    (row.task_id as string) ?? null,
+    attachmentsJson,
+    metadataJson,
+    normalizeUtcIso(row.created_at) || fallbackTs
+  );
+}
+
+export function hydrateTelegramPublishingApprovalLocally(
+  row: Record<string, unknown>,
+  fallbackTs = new Date().toISOString()
+): void {
+  const accountIdsJson =
+    typeof row.account_ids_json === 'string'
+      ? row.account_ids_json
+      : JSON.stringify(Array.isArray(row.account_ids) ? row.account_ids : []);
+  db.prepare(
+    `INSERT OR REPLACE INTO telegram_publishing_approvals (
+      id, workspace_id, agent_id, task_id, media_asset_id, telegram_chat_id, telegram_user_id,
+      telegram_message_id, caption, hashtags, account_ids_json, schedule_mode, scheduled_at,
+      privacy_status, payload_hash, status, expires_at, decided_by_telegram_user_id, decided_at,
+      post_id, error_message, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    String(row.id),
+    String(row.workspace_id),
+    String(row.agent_id),
+    (row.task_id as string) ?? null,
+    String(row.media_asset_id),
+    String(row.telegram_chat_id),
+    (row.telegram_user_id as string) ?? null,
+    row.telegram_message_id !== null && row.telegram_message_id !== undefined
+      ? Number(row.telegram_message_id)
+      : null,
+    String(row.caption || ''),
+    String(row.hashtags || ''),
+    accountIdsJson,
+    String(row.schedule_mode || 'now'),
+    normalizeUtcIso(row.scheduled_at),
+    String(row.privacy_status || 'public'),
+    String(row.payload_hash || ''),
+    String(row.status || 'pending'),
+    normalizeUtcIso(row.expires_at) || fallbackTs,
+    (row.decided_by_telegram_user_id as string) ?? null,
+    normalizeUtcIso(row.decided_at),
+    (row.post_id as string) ?? null,
+    (row.error_message as string) ?? null,
+    normalizeUtcIso(row.created_at) || fallbackTs,
+    normalizeUtcIso(row.updated_at) || fallbackTs
+  );
+}
+
+export function hydrateTelegramOutboxRowLocally(
+  row: Record<string, unknown>,
+  fallbackTs = new Date().toISOString()
+): void {
+  const payloadJson =
+    typeof row.payload_json === 'string' ? row.payload_json : JSON.stringify(row.payload || {});
+  const chatId = String(row.chat_id ?? row.telegram_chat_id ?? '');
+  db.prepare(
+    `INSERT OR REPLACE INTO telegram_outbound_outbox (
+      id, workspace_id, agent_id, task_id, chat_id, method, payload_json,
+      status, attempt_count, max_attempts, next_retry_at, telegram_message_id,
+      last_error, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    String(row.id),
+    String(row.workspace_id),
+    (row.agent_id as string) ?? null,
+    (row.task_id as string) ?? null,
+    chatId,
+    String(row.method || 'sendMessage'),
+    payloadJson,
+    String(row.status || 'pending'),
+    Number(row.attempt_count ?? 0),
+    Number(row.max_attempts ?? 5),
+    normalizeUtcIso(row.next_retry_at) || fallbackTs,
+    row.telegram_message_id !== null && row.telegram_message_id !== undefined
+      ? Number(row.telegram_message_id)
+      : null,
+    (row.last_error as string) ?? null,
+    normalizeUtcIso(row.created_at) || fallbackTs,
+    normalizeUtcIso(row.updated_at) || fallbackTs
+  );
+}
+
+export function hydrateTelegramAttachmentCacheLocally(
+  row: Record<string, unknown>,
+  fallbackTs = new Date().toISOString()
+): void {
+  db.prepare(
+    `INSERT OR REPLACE INTO telegram_attachment_cache (
+      id, workspace_id, telegram_file_id, telegram_file_unique_id, telegram_file_path,
+      storage_provider, object_key, original_filename, mime_type, file_size_bytes,
+      sha256_hash, expires_at, deleted_at, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    String(row.id),
+    String(row.workspace_id),
+    String(row.telegram_file_id),
+    (row.telegram_file_unique_id as string) ?? null,
+    (row.telegram_file_path as string) ?? null,
+    String(row.storage_provider || 'r2'),
+    String(row.object_key),
+    String(row.original_filename || 'attachment'),
+    String(row.mime_type || 'application/octet-stream'),
+    Number(row.file_size_bytes ?? 0),
+    String(row.sha256_hash || ''),
+    normalizeUtcIso(row.expires_at) || fallbackTs,
+    normalizeUtcIso(row.deleted_at),
+    normalizeUtcIso(row.created_at) || fallbackTs,
+    normalizeUtcIso(row.updated_at) || fallbackTs
+  );
+}
+
+/**
+ * Resolves the primary workspace ID directly from Supabase on cold-start serverless instances
+ * when local SQLite has no workspace rows yet (e.g. POST /api/telegram/webhook without :workspaceId).
+ */
+export async function resolvePrimaryWorkspaceIdFromSupabase(): Promise<string | null> {
+  const local = db
+    .prepare(`SELECT id FROM workspaces WHERE archived_at IS NULL ORDER BY is_primary DESC, created_at ASC LIMIT 1`)
+    .get() as { id: string } | undefined;
+  if (local?.id) return local.id;
+
+  const admin = createSupabaseAdminClient();
+  if (!admin) return null;
+  try {
+    const { data, error } = await admin
+      .from('workspaces')
+      .select('*')
+      .is('archived_at', null)
+      .order('is_primary', { ascending: false })
+      .order('created_at', { ascending: true })
+      .limit(1);
+    if (error || !Array.isArray(data) || data.length === 0) return null;
+    const row = data[0] as Record<string, unknown>;
+    db.exec('PRAGMA foreign_keys = OFF;');
+    try {
+      hydrateWorkspaceRowLocally(row);
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON;');
+    }
+    return String(row.id);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Lightweight targeted hydration of workspace baseline rows (`workspaces`, `app_settings`, `telegram_configs`)
+ * so cold-start Vercel functions satisfy FK constraints and read fresh Telegram bot config without a full DB dump.
+ */
+export async function ensureWorkspaceBaselineHydrated(workspaceId: string): Promise<{
+  hydrated: boolean;
+  workspaceFound: boolean;
+}> {
+  const admin = createSupabaseAdminClient();
+  if (!admin) {
+    const exists = Boolean(db.prepare(`SELECT id FROM workspaces WHERE id = ? LIMIT 1`).get(workspaceId));
+    return { hydrated: false, workspaceFound: exists };
+  }
+  try {
+    const [wsRes, settingsRes, tgRes] = await Promise.all([
+      admin.from('workspaces').select('*').eq('id', workspaceId).maybeSingle(),
+      admin.from('app_settings').select('*').eq('workspace_id', workspaceId).maybeSingle(),
+      admin.from('telegram_configs').select('*').eq('workspace_id', workspaceId).maybeSingle(),
+    ]);
+
+    const fallbackTs = new Date().toISOString();
+    db.exec('PRAGMA foreign_keys = OFF;');
+    try {
+      if (!wsRes.error && wsRes.data) {
+        hydrateWorkspaceRowLocally(wsRes.data as Record<string, unknown>, fallbackTs);
+      }
+      if (!settingsRes.error && settingsRes.data) {
+        hydrateAppSettingsRowLocally(settingsRes.data as Record<string, unknown>, fallbackTs);
+      }
+      if (!tgRes.error && tgRes.data) {
+        hydrateTelegramConfigRowLocally(tgRes.data as Record<string, unknown>, fallbackTs);
+      }
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON;');
+    }
+    return { hydrated: true, workspaceFound: Boolean(wsRes.data) };
+  } catch {
+    const exists = Boolean(db.prepare(`SELECT id FROM workspaces WHERE id = ? LIMIT 1`).get(workspaceId));
+    return { hydrated: false, workspaceFound: exists };
+  }
+}
+
+/**
+ * Targeted hydration for REST API v1 requests on cold-start containers.
+ * Hydrates only small workspace metadata tables (workspace, settings, telegram config/router,
+ * agents, account groups & members, social accounts) instead of dumping thousands of posts/logs.
+ */
+export async function ensureApiKeyRuntimeHydrated(workspaceId: string): Promise<void> {
+  const admin = createSupabaseAdminClient();
+  if (!admin) return;
+  try {
+    const [wsRes, settingsRes, tgRes, routerRes, agentsRes, groupsRes, accountsRes, intRes] = await Promise.all([
+      admin.from('workspaces').select('*').eq('id', workspaceId).maybeSingle(),
+      admin.from('app_settings').select('*').eq('workspace_id', workspaceId).maybeSingle(),
+      admin.from('telegram_configs').select('*').eq('workspace_id', workspaceId).maybeSingle(),
+      admin.from('telegram_router_configs').select('*').eq('workspace_id', workspaceId).maybeSingle(),
+      admin.from('ai_agents').select('*').eq('workspace_id', workspaceId),
+      admin.from('account_groups').select('*').eq('workspace_id', workspaceId),
+      admin.from('social_accounts').select('*').eq('workspace_id', workspaceId),
+      admin.from('integration_configs').select('*').eq('workspace_id', workspaceId),
+    ]);
+
+    const groupRows = (!groupsRes.error && Array.isArray(groupsRes.data) ? groupsRes.data : []) as Array<Record<string, unknown>>;
+    const groupIds = groupRows.map((g) => String(g.id)).filter(Boolean);
+    const accountRows = (!accountsRes.error && Array.isArray(accountsRes.data) ? accountsRes.data : []) as Array<Record<string, unknown>>;
+    const accountIds = accountRows.map((a) => String(a.id)).filter(Boolean);
+
+    const [memRes, credsRes] = await Promise.all([
+      groupIds.length > 0
+        ? admin.from('account_group_members').select('*').in('group_id', groupIds)
+        : Promise.resolve({ data: [] as Array<Record<string, unknown>>, error: null }),
+      accountIds.length > 0
+        ? admin.from('oauth_credentials').select('*').in('social_account_id', accountIds)
+        : Promise.resolve({ data: [] as Array<Record<string, unknown>>, error: null }),
+    ]);
+
+    const memberRows = (!memRes.error && Array.isArray(memRes.data) ? memRes.data : []) as Array<Record<string, unknown>>;
+    const credRows = (!credsRes.error && Array.isArray(credsRes.data) ? credsRes.data : []) as Array<Record<string, unknown>>;
+
+    const fallbackTs = new Date().toISOString();
+    db.exec('PRAGMA foreign_keys = OFF;');
+    try {
+      if (!wsRes.error && wsRes.data) hydrateWorkspaceRowLocally(wsRes.data as Record<string, unknown>, fallbackTs);
+      if (!settingsRes.error && settingsRes.data) hydrateAppSettingsRowLocally(settingsRes.data as Record<string, unknown>, fallbackTs);
+      if (!tgRes.error && tgRes.data) hydrateTelegramConfigRowLocally(tgRes.data as Record<string, unknown>, fallbackTs);
+      if (!routerRes.error && routerRes.data) hydrateTelegramRouterConfigLocally(routerRes.data as Record<string, unknown>, fallbackTs);
+      if (!agentsRes.error && Array.isArray(agentsRes.data)) {
+        for (const ag of agentsRes.data as Array<Record<string, unknown>>) {
+          hydrateAiAgentRowLocally(ag, fallbackTs);
+        }
+      }
+      for (const g of groupRows) {
+        db.prepare(
+          `INSERT OR REPLACE INTO account_groups (id, workspace_id, name, description, is_default, archived_at, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          String(g.id),
+          String(g.workspace_id),
+          String(g.name),
+          (g.description as string) ?? null,
+          g.is_default ? 1 : 0,
+          normalizeUtcIso(g.archived_at),
+          normalizeUtcIso(g.created_at) || fallbackTs,
+          normalizeUtcIso(g.updated_at) || fallbackTs
+        );
+        db.prepare(`DELETE FROM account_group_members WHERE group_id = ?`).run(String(g.id));
+      }
+      for (const m of memberRows) {
+        db.prepare(
+          `INSERT OR REPLACE INTO account_group_members (id, group_id, social_account_id, created_at)
+           VALUES (?, ?, ?, ?)`
+        ).run(String(m.id), String(m.group_id), String(m.social_account_id), normalizeUtcIso(m.created_at) || fallbackTs);
+      }
+      for (const a of accountRows) {
+        hydrateSocialAccountRowLocally(a, fallbackTs);
+      }
+      if (!intRes.error && Array.isArray(intRes.data)) {
+        for (const row of intRes.data as Array<Record<string, unknown>>) {
+          hydrateIntegrationConfigRowLocally(row, fallbackTs);
+        }
+      }
+      for (const c of credRows) {
+        hydrateOAuthCredentialRowLocally(c, fallbackTs);
+      }
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON;');
+    }
+  } catch {
+    // Non-blocking best-effort targeted hydration
+  }
+}
+
+/**
+ * Targeted authoritative hydration for Telegram Multi-Agent Router webhook & admin operations.
+ * Guarantees cold-start and cross-instance consistency for workspace, bot config, router config,
+ * agents, account groups, social accounts, and the specific chat's state, active sessions, & messages.
+ */
+export async function ensureTelegramRouterContextHydrated(
+  workspaceId: string,
+  options?: {
+    chatId?: string | null;
+    userId?: string | null;
+    includeAccounts?: boolean;
+  }
+): Promise<{
+  hydrated: boolean;
+  fetchError: string | null;
+}> {
+  const admin = createSupabaseAdminClient();
+  if (!admin) return { hydrated: false, fetchError: null };
+
+  const chatId = options?.chatId || null;
+  const userId = options?.userId || null;
+
+  try {
+    const [wsRes, settingsRes, tgRes, routerRes, agentsRes, groupsRes, accountsRes, chatStateRes, sessionsRes] =
+      await Promise.all([
+        admin.from('workspaces').select('*').eq('id', workspaceId).maybeSingle(),
+        admin.from('app_settings').select('*').eq('workspace_id', workspaceId).maybeSingle(),
+        admin.from('telegram_configs').select('*').eq('workspace_id', workspaceId).maybeSingle(),
+        admin.from('telegram_router_configs').select('*').eq('workspace_id', workspaceId).maybeSingle(),
+        admin.from('ai_agents').select('*').eq('workspace_id', workspaceId),
+        admin.from('account_groups').select('*').eq('workspace_id', workspaceId),
+        options?.includeAccounts !== false
+          ? admin.from('social_accounts').select('*').eq('workspace_id', workspaceId)
+          : Promise.resolve({ data: null, error: null }),
+        chatId && userId
+          ? admin
+              .from('telegram_chat_states')
+              .select('*')
+              .eq('workspace_id', workspaceId)
+              .eq('telegram_chat_id', chatId)
+              .eq('telegram_user_id', userId)
+              .maybeSingle()
+          : Promise.resolve({ data: null, error: null }),
+        chatId && userId
+          ? admin
+              .from('telegram_conversation_sessions')
+              .select('*')
+              .eq('workspace_id', workspaceId)
+              .eq('telegram_chat_id', chatId)
+              .eq('telegram_user_id', userId)
+              .eq('status', 'active')
+              .order('updated_at', { ascending: false })
+              .limit(20)
+          : Promise.resolve({ data: null, error: null }),
+      ]);
+
+    const groupRows = (!groupsRes.error && Array.isArray(groupsRes.data) ? groupsRes.data : []) as Array<Record<string, unknown>>;
+    const groupIds = groupRows.map((g) => String(g.id)).filter(Boolean);
+    const sessionRows = (!sessionsRes.error && Array.isArray(sessionsRes.data) ? sessionsRes.data : []) as Array<Record<string, unknown>>;
+    const sessionIds = sessionRows.map((s) => String(s.id)).filter(Boolean);
+
+    const [memRes, msgRes] = await Promise.all([
+      groupIds.length > 0
+        ? admin.from('account_group_members').select('*').in('group_id', groupIds)
+        : Promise.resolve({ data: [], error: null }),
+      sessionIds.length > 0
+        ? admin
+            .from('telegram_conversation_messages')
+            .select('*')
+            .in('session_id', sessionIds)
+            .order('created_at', { ascending: false })
+            .limit(60)
+        : Promise.resolve({ data: [], error: null }),
+    ]);
+
+    const fallbackTs = new Date().toISOString();
+    db.exec('PRAGMA foreign_keys = OFF;');
+    try {
+      if (!wsRes.error && wsRes.data) hydrateWorkspaceRowLocally(wsRes.data as Record<string, unknown>, fallbackTs);
+      if (!settingsRes.error && settingsRes.data) hydrateAppSettingsRowLocally(settingsRes.data as Record<string, unknown>, fallbackTs);
+      if (!tgRes.error && tgRes.data) hydrateTelegramConfigRowLocally(tgRes.data as Record<string, unknown>, fallbackTs);
+      if (!routerRes.error && routerRes.data) hydrateTelegramRouterConfigLocally(routerRes.data as Record<string, unknown>, fallbackTs);
+
+      if (!agentsRes.error && Array.isArray(agentsRes.data)) {
+        const remoteAgentIds = new Set(agentsRes.data.map((r) => String((r as Record<string, unknown>).id)));
+        const localAgents = db
+          .prepare(`SELECT id FROM ai_agents WHERE workspace_id = ?`)
+          .all(workspaceId) as Array<{ id: string }>;
+        for (const la of localAgents) {
+          if (!remoteAgentIds.has(la.id)) {
+            db.prepare(`DELETE FROM ai_agents WHERE id = ?`).run(la.id);
+          }
+        }
+        for (const ag of agentsRes.data as Array<Record<string, unknown>>) {
+          hydrateAiAgentRowLocally(ag, fallbackTs);
+        }
+      }
+
+      if (!groupsRes.error && Array.isArray(groupsRes.data)) {
+        for (const g of groupRows) {
+          db.prepare(
+            `INSERT OR REPLACE INTO account_groups (id, workspace_id, name, description, is_default, archived_at, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+          ).run(
+            String(g.id),
+            String(g.workspace_id),
+            String(g.name),
+            (g.description as string) ?? null,
+            g.is_default ? 1 : 0,
+            normalizeUtcIso(g.archived_at),
+            normalizeUtcIso(g.created_at) || fallbackTs,
+            normalizeUtcIso(g.updated_at) || fallbackTs
+          );
+          db.prepare(`DELETE FROM account_group_members WHERE group_id = ?`).run(String(g.id));
+        }
+        if (!memRes.error && Array.isArray(memRes.data)) {
+          for (const m of memRes.data as Array<Record<string, unknown>>) {
+            db.prepare(
+              `INSERT OR REPLACE INTO account_group_members (id, group_id, social_account_id, created_at)
+               VALUES (?, ?, ?, ?)`
+            ).run(String(m.id), String(m.group_id), String(m.social_account_id), normalizeUtcIso(m.created_at) || fallbackTs);
+          }
+        }
+      }
+
+      if (!accountsRes.error && Array.isArray(accountsRes.data)) {
+        for (const a of accountsRes.data as Array<Record<string, unknown>>) {
+          hydrateSocialAccountRowLocally(a, fallbackTs);
+        }
+      }
+
+      if (chatId && userId && !chatStateRes.error) {
+        if (chatStateRes.data) {
+          hydrateTelegramChatStateLocally(chatStateRes.data as Record<string, unknown>, fallbackTs);
+        } else {
+          db.prepare(
+            `DELETE FROM telegram_chat_states WHERE workspace_id = ? AND telegram_chat_id = ? AND telegram_user_id = ?`
+          ).run(workspaceId, chatId, userId);
+        }
+      }
+
+      for (const s of sessionRows) {
+        hydrateTelegramSessionLocally(s, fallbackTs);
+      }
+
+      if (!msgRes.error && Array.isArray(msgRes.data)) {
+        for (const m of msgRes.data as Array<Record<string, unknown>>) {
+          hydrateTelegramConversationMessageLocally(m, fallbackTs);
+        }
+      }
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON;');
+    }
+
+    return { hydrated: true, fetchError: null };
+  } catch (err) {
+    return {
+      hydrated: false,
+      fetchError: err instanceof Error ? sanitizeSupabaseErrorMessage(err.message) : 'Gagal menyegarkan konteks Telegram Router dari Supabase.',
+    };
+  }
+}
+
+/**
+ * Authoritative targeted hydration for Publishing Approval decisions across Vercel instances.
+ * Fetches the exact `telegram_publishing_approvals` row plus all dependencies (workspace, agent,
+ * media asset, account groups, social accounts, integration configs, oauth credentials, and task).
+ */
+export async function ensureApprovalContextHydrated(
+  workspaceId: string,
+  approvalId: string
+): Promise<{
+  checked: boolean;
+  found: boolean;
+  fetchError: string | null;
+}> {
+  const admin = createSupabaseAdminClient();
+  if (!admin) return { checked: false, found: false, fetchError: null };
+
+  try {
+    const { data: approvalRow, error: appErr } = await admin
+      .from('telegram_publishing_approvals')
+      .select('*')
+      .eq('workspace_id', workspaceId)
+      .eq('id', approvalId)
+      .maybeSingle();
+
+    if (appErr) {
+      return { checked: true, found: false, fetchError: sanitizeSupabaseErrorMessage(appErr.message) };
+    }
+    if (!approvalRow) {
+      return { checked: true, found: false, fetchError: null };
+    }
+
+    const ar = approvalRow as Record<string, unknown>;
+    const mediaAssetId = String(ar.media_asset_id || '');
+    const taskId = typeof ar.task_id === 'string' ? ar.task_id : null;
+    const accountIds = Array.isArray(ar.account_ids) ? (ar.account_ids as string[]) : [];
+
+    const [wsRes, settingsRes, tgRes, routerRes, agentsRes, groupsRes, accountsRes, intRes, credsRes, mediaRes, taskRes] =
+      await Promise.all([
+        admin.from('workspaces').select('*').eq('id', workspaceId).maybeSingle(),
+        admin.from('app_settings').select('*').eq('workspace_id', workspaceId).maybeSingle(),
+        admin.from('telegram_configs').select('*').eq('workspace_id', workspaceId).maybeSingle(),
+        admin.from('telegram_router_configs').select('*').eq('workspace_id', workspaceId).maybeSingle(),
+        admin.from('ai_agents').select('*').eq('workspace_id', workspaceId),
+        admin.from('account_groups').select('*').eq('workspace_id', workspaceId),
+        admin.from('social_accounts').select('*').eq('workspace_id', workspaceId),
+        admin.from('integration_configs').select('*').eq('workspace_id', workspaceId),
+        accountIds.length > 0
+          ? admin.from('oauth_credentials').select('*').in('social_account_id', accountIds)
+          : admin.from('oauth_credentials').select('*').eq('workspace_id', workspaceId),
+        mediaAssetId
+          ? admin.from('media_assets').select('*').eq('id', mediaAssetId).eq('workspace_id', workspaceId).maybeSingle()
+          : Promise.resolve({ data: null, error: null }),
+        taskId
+          ? admin.from('agent_tasks').select('*').eq('id', taskId).eq('workspace_id', workspaceId).maybeSingle()
+          : Promise.resolve({ data: null, error: null }),
+      ]);
+
+    const groupRows = (!groupsRes.error && Array.isArray(groupsRes.data) ? groupsRes.data : []) as Array<Record<string, unknown>>;
+    const groupIds = groupRows.map((g) => String(g.id)).filter(Boolean);
+    let memberRows: Array<Record<string, unknown>> = [];
+    if (groupIds.length > 0) {
+      const memRes = await admin.from('account_group_members').select('*').in('group_id', groupIds);
+      if (!memRes.error && Array.isArray(memRes.data)) {
+        memberRows = memRes.data as Array<Record<string, unknown>>;
+      }
+    }
+
+    const fallbackTs = new Date().toISOString();
+    db.exec('PRAGMA foreign_keys = OFF;');
+    try {
+      if (!wsRes.error && wsRes.data) hydrateWorkspaceRowLocally(wsRes.data as Record<string, unknown>, fallbackTs);
+      if (!settingsRes.error && settingsRes.data) hydrateAppSettingsRowLocally(settingsRes.data as Record<string, unknown>, fallbackTs);
+      if (!tgRes.error && tgRes.data) hydrateTelegramConfigRowLocally(tgRes.data as Record<string, unknown>, fallbackTs);
+      if (!routerRes.error && routerRes.data) hydrateTelegramRouterConfigLocally(routerRes.data as Record<string, unknown>, fallbackTs);
+      if (!agentsRes.error && Array.isArray(agentsRes.data)) {
+        for (const ag of agentsRes.data as Array<Record<string, unknown>>) {
+          hydrateAiAgentRowLocally(ag, fallbackTs);
+        }
+      }
+      for (const g of groupRows) {
+        db.prepare(
+          `INSERT OR REPLACE INTO account_groups (id, workspace_id, name, description, is_default, archived_at, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          String(g.id),
+          String(g.workspace_id),
+          String(g.name),
+          (g.description as string) ?? null,
+          g.is_default ? 1 : 0,
+          normalizeUtcIso(g.archived_at),
+          normalizeUtcIso(g.created_at) || fallbackTs,
+          normalizeUtcIso(g.updated_at) || fallbackTs
+        );
+        db.prepare(`DELETE FROM account_group_members WHERE group_id = ?`).run(String(g.id));
+      }
+      for (const m of memberRows) {
+        db.prepare(
+          `INSERT OR REPLACE INTO account_group_members (id, group_id, social_account_id, created_at)
+           VALUES (?, ?, ?, ?)`
+        ).run(String(m.id), String(m.group_id), String(m.social_account_id), normalizeUtcIso(m.created_at) || fallbackTs);
+      }
+      if (!accountsRes.error && Array.isArray(accountsRes.data)) {
+        for (const a of accountsRes.data as Array<Record<string, unknown>>) {
+          hydrateSocialAccountRowLocally(a, fallbackTs);
+        }
+      }
+      if (!intRes.error && Array.isArray(intRes.data)) {
+        for (const ic of intRes.data as Array<Record<string, unknown>>) {
+          hydrateIntegrationConfigRowLocally(ic, fallbackTs);
+        }
+      }
+      if (!credsRes.error && Array.isArray(credsRes.data)) {
+        for (const oc of credsRes.data as Array<Record<string, unknown>>) {
+          hydrateOAuthCredentialRowLocally(oc, fallbackTs);
+        }
+      }
+      if (!mediaRes.error && mediaRes.data) {
+        hydrateSingleMediaAssetRowLocally(mediaRes.data as Record<string, unknown>);
+      }
+      if (!taskRes.error && taskRes.data) {
+        hydrateAgentTaskLocally(taskRes.data as Record<string, unknown>, fallbackTs);
+      }
+      hydrateTelegramPublishingApprovalLocally(ar, fallbackTs);
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON;');
+    }
+
+    return { checked: true, found: true, fetchError: null };
+  } catch (err) {
+    return {
+      checked: true,
+      found: false,
+      fetchError: err instanceof Error ? sanitizeSupabaseErrorMessage(err.message) : 'Gagal memuat data persetujuan publikasi dari Supabase.',
+    };
+  }
+}
+
+/**
+ * Fetches pending/retrying Telegram outbound outbox items from Supabase (plus their workspace
+ * telegram_configs) so serverless cron workers reliably retry messages queued on other instances.
+ */
+export async function refreshTelegramOutboxFromSupabase(workspaceId?: string): Promise<number> {
+  const admin = createSupabaseAdminClient();
+  if (!admin) return 0;
+  try {
+    const now = new Date().toISOString();
+    let q = admin
+      .from('telegram_outbound_outbox')
+      .select('*')
+      .in('status', ['pending', 'retrying'])
+      .lte('next_retry_at', now)
+      .order('created_at', { ascending: true })
+      .limit(30);
+    if (workspaceId) q = q.eq('workspace_id', workspaceId);
+    const { data, error } = await q;
+    if (error || !Array.isArray(data) || data.length === 0) return 0;
+
+    const rows = data as Array<Record<string, unknown>>;
+    const wsIds = Array.from(new Set(rows.map((r) => String(r.workspace_id)).filter(Boolean)));
+    const [wsRes, tgRes] = await Promise.all([
+      wsIds.length > 0 ? admin.from('workspaces').select('*').in('id', wsIds) : Promise.resolve({ data: [], error: null }),
+      wsIds.length > 0
+        ? admin.from('telegram_configs').select('*').in('workspace_id', wsIds)
+        : Promise.resolve({ data: [], error: null }),
+    ]);
+
+    const fallbackTs = new Date().toISOString();
+    db.exec('PRAGMA foreign_keys = OFF;');
+    try {
+      if (!wsRes.error && Array.isArray(wsRes.data)) {
+        for (const w of wsRes.data as Array<Record<string, unknown>>) {
+          hydrateWorkspaceRowLocally(w, fallbackTs);
+        }
+      }
+      if (!tgRes.error && Array.isArray(tgRes.data)) {
+        for (const tc of tgRes.data as Array<Record<string, unknown>>) {
+          hydrateTelegramConfigRowLocally(tc, fallbackTs);
+        }
+      }
+      for (const row of rows) {
+        hydrateTelegramOutboxRowLocally(row, fallbackTs);
+      }
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON;');
+    }
+    return rows.length;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Fetches a cached Telegram attachment entry from Supabase by `(workspace_id, telegram_file_unique_id)`.
+ */
+export async function refreshTelegramAttachmentCacheFromSupabase(
+  workspaceId: string,
+  telegramFileId: string
+): Promise<boolean> {
+  const admin = createSupabaseAdminClient();
+  if (!admin) return false;
+  try {
+    const { data, error } = await admin
+      .from('telegram_attachment_cache')
+      .select('*')
+      .eq('workspace_id', workspaceId)
+      .eq('telegram_file_id', telegramFileId)
+      .is('deleted_at', null)
+      .maybeSingle();
+    if (error || !data) return false;
+    db.exec('PRAGMA foreign_keys = OFF;');
+    try {
+      hydrateTelegramAttachmentCacheLocally(data as Record<string, unknown>);
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON;');
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Fetches expired non-deleted Telegram attachment cache records from Supabase for cross-instance cron cleanup.
+ */
+export async function refreshExpiredTelegramAttachmentsFromSupabase(): Promise<number> {
+  const admin = createSupabaseAdminClient();
+  if (!admin) return 0;
+  try {
+    const now = new Date().toISOString();
+    const { data, error } = await admin
+      .from('telegram_attachment_cache')
+      .select('*')
+      .is('deleted_at', null)
+      .lte('expires_at', now)
+      .limit(100);
+    if (error || !Array.isArray(data) || data.length === 0) return 0;
+    db.exec('PRAGMA foreign_keys = OFF;');
+    try {
+      for (const row of data as Array<Record<string, unknown>>) {
+        hydrateTelegramAttachmentCacheLocally(row);
+      }
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON;');
+    }
+    return data.length;
+  } catch {
+    return 0;
+  }
+}
+
 
 

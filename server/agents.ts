@@ -1148,7 +1148,7 @@ curl -s "${base}/agent/me" \\
 \`\`\`
 
 ### Langkah 2 — Klaim Tugas Berikutnya Secara Atomik (\`POST /tasks/claim\`)
-Panggil secara berkala pada scheduled task Muse (disarankan interval polling efisien dan heartbeat setiap ~5 menit; \`POST /tasks/claim\` otomatis mencatat heartbeat sehingga tidak perlu memanggil \`/agent/heartbeat\` berlebihan saat sudah melakukan polling). Jika tidak ada tugas baru, respons berisi \`{"claimed": false, "task": null}\` — lewati penalaran LLM bila runtime Muse mendukung eksekusi deterministik.
+Panggil secara berkala pada scheduled task Muse (disarankan interval polling efisien; \`POST /tasks/claim\` otomatis mencatat heartbeat di Supabase sehingga tidak perlu memanggil \`/agent/heartbeat\` berlebihan saat sudah melakukan polling). Jika tidak ada tugas baru, respons berisi \`{"claimed": false, "task": null}\` — lewati penalaran LLM bila runtime Muse mendukung eksekusi deterministik.
 \`\`\`bash
 curl -s -X POST "${base}/tasks/claim" \\
   -H "Authorization: Bearer <CLIPMEDIA_AGENT_API_KEY>" \\
@@ -1158,7 +1158,13 @@ curl -s -X POST "${base}/tasks/claim" \\
     "leaseSeconds": 300
   }'
 \`\`\`
-Respons jika ada tugas berisi \`task.id\`, \`task.lease_token\` (**fencing token** wajib disimpan selama memproses tugas), \`task.instruction\`, \`task.task_type\`, \`task.attachments\`, dan \`task.context_snapshot\` (riwayat percakapan terisolasi milik agen ini saja).
+Respons jika ada tugas berisi \`task.id\`, \`task.lease_token\` (**fencing token** wajib disimpan selama memproses tugas), \`task.lease_version\`, \`task.claimed_by\`, \`task.instruction\`, \`task.task_type\`, \`task.attachments\`, \`task.result_payload\`, dan \`task.context_snapshot\` (riwayat percakapan terisolasi milik agen ini saja).
+
+### Langkah 2A — Penanganan Tugas Uji Koneksi Terisolasi (\`connectivity_test\`)
+Jika \`task.task_type === "connectivity_test"\` atau \`task.result_payload?.is_connectivity_test === true\`:
+- Tugas ini berasal dari panel **Pengujian Koneksi Agen** di dashboard ClipMedia (\`telegram_chat_id = null\`, tanpa pengiriman Telegram).
+- **WAJIB**: Langsung balas dengan respons teks singkat melalui \`POST /tasks/<TASK_ID>/complete\` dengan menyertakan \`leaseToken\` dan \`workerId\`.
+- **DILARANG**: Jangan kirim pesan Telegram, jangan produksi video, jangan unggah media, dan jangan memublikasikan atau menjadwalkan konten apa pun untuk tugas \`connectivity_test\`.
 
 ### Langkah 2B — Mengunduh Lampiran Telegram Secara Aman (Tanpa Bot Token)
 Jika \`task.attachments\` memiliki berkas (gambar, video, dokumen, audio, voice, atau file referensi 3D seperti \`.blend/.obj/.fbx/.glb/.stl/.pdf/.zip\`, maks 20 MB sesuai batas Telegram):
@@ -1170,12 +1176,13 @@ curl -s "${base}/tasks/<TASK_ID>/attachments/0" \\
 \`\`\`
 Gunakan \`attachment.downloadUrl\` untuk mengunduh berkas secara langsung (atau tambahkan \`?download=1\` untuk stream langsung berkas ≤ 4 MB). **Jangan** mencoba mengakses URL Telegram mentah secara langsung.
 
-### Langkah 3 — Perbarui Progres & Perpanjang Lease (Sertakan \`leaseToken\`)
-Sertakan \`leaseToken\` (dari \`task.lease_token\`) pada setiap update agar worker lama yang sudah kedaluwarsa ditolak aman dengan \`409 STALE_TASK_LEASE\`:
+### Langkah 3 — Perbarui Progres & Perpanjang Lease (Wajib Sertakan \`leaseToken\` & \`workerId\`)
+Sertakan \`leaseToken\` (atau alias \`lease_token\`) di JSON body **atau** melalui header \`X-Task-Lease-Token: <TASK_LEASE_TOKEN>\` pada setiap pembaruan (\`/progress\`, \`/lease\`, \`/request-input\`, \`/complete\`, \`/fail\`, \`/approval\`). Worker lama yang lease-nya sudah kedaluwarsa/diambil ulang akan ditolak secara atomik dengan \`HTTP 409 STALE_TASK_LEASE\` — segera hentikan pemrosesan lokal jika menerima \`409\`.
 - Laporkan progres (mengedit 1 pesan progres Telegram secara *in-place* tanpa spam):
 \`\`\`bash
 curl -s -X POST "${base}/tasks/<TASK_ID>/progress" \\
   -H "Authorization: Bearer <CLIPMEDIA_AGENT_API_KEY>" \\
+  -H "X-Task-Lease-Token: <TASK_LEASE_TOKEN>" \\
   -H "Content-Type: application/json" \\
   -d '{
     "leaseToken": "<TASK_LEASE_TOKEN>",
@@ -1185,12 +1192,17 @@ curl -s -X POST "${base}/tasks/<TASK_ID>/progress" \\
     "leaseSeconds": 300
   }'
 \`\`\`
-- Perpanjang lease (sebelum masa sewa berakhir untuk tugas produksi video panjang):
+- Perpanjang lease (sebelum masa sewa berakhir untuk tugas produksi video panjang — aman lintas instance Vercel):
 \`\`\`bash
 curl -s -X POST "${base}/tasks/<TASK_ID>/lease" \\
   -H "Authorization: Bearer <CLIPMEDIA_AGENT_API_KEY>" \\
+  -H "X-Task-Lease-Token: <TASK_LEASE_TOKEN>" \\
   -H "Content-Type: application/json" \\
-  -d '{"leaseToken": "<TASK_LEASE_TOKEN>", "leaseSeconds": 300}'
+  -d '{
+    "leaseToken": "<TASK_LEASE_TOKEN>",
+    "workerId": "${agent.slug}-worker-1",
+    "leaseSeconds": 300
+  }'
 \`\`\`
 - Cek apakah tugas dibatalkan oleh pengguna (\`GET /tasks/<TASK_ID>\`): jika \`cancelled === true\`, segera hentikan pemrosesan.
 
@@ -1198,9 +1210,11 @@ curl -s -X POST "${base}/tasks/<TASK_ID>/lease" \\
 \`\`\`bash
 curl -s -X POST "${base}/tasks/<TASK_ID>/request-input" \\
   -H "Authorization: Bearer <CLIPMEDIA_AGENT_API_KEY>" \\
+  -H "X-Task-Lease-Token: <TASK_LEASE_TOKEN>" \\
   -H "Content-Type: application/json" \\
   -d '{
     "leaseToken": "<TASK_LEASE_TOKEN>",
+    "workerId": "${agent.slug}-worker-1",
     "question": "Durasi klip yang Anda inginkan 30 detik atau 60 detik?"
   }'
 \`\`\`
@@ -1209,9 +1223,11 @@ curl -s -X POST "${base}/tasks/<TASK_ID>/request-input" \\
 \`\`\`bash
 curl -s -X POST "${base}/tasks/<TASK_ID>/complete" \\
   -H "Authorization: Bearer <CLIPMEDIA_AGENT_API_KEY>" \\
+  -H "X-Task-Lease-Token: <TASK_LEASE_TOKEN>" \\
   -H "Content-Type: application/json" \\
   -d '{
     "leaseToken": "<TASK_LEASE_TOKEN>",
+    "workerId": "${agent.slug}-worker-1",
     "resultText": "Ringkasan hasil lengkap untuk pengguna dalam Bahasa Indonesia.",
     "resultPayload": {
       "mediaAssetId": "<OPSIONAL_MEDIA_ASSET_ID>",
@@ -1224,9 +1240,11 @@ curl -s -X POST "${base}/tasks/<TASK_ID>/complete" \\
 \`\`\`bash
 curl -s -X POST "${base}/tasks/<TASK_ID>/fail" \\
   -H "Authorization: Bearer <CLIPMEDIA_AGENT_API_KEY>" \\
+  -H "X-Task-Lease-Token: <TASK_LEASE_TOKEN>" \\
   -H "Content-Type: application/json" \\
   -d '{
     "leaseToken": "<TASK_LEASE_TOKEN>",
+    "workerId": "${agent.slug}-worker-1",
     "errorCode": "PROCESSING_FAILED",
     "errorMessage": "Penjelasan kendala yang jelas untuk pengguna.",
     "retryable": false
@@ -1235,13 +1253,15 @@ curl -s -X POST "${base}/tasks/<TASK_ID>/fail" \\
 
 ## 3. Alur Publikasi & Persetujuan Telegram (Wajib & Tidak Dapat Di-Bypass)
 1. Unggah video menggunakan \`POST ${base}/media/presign\` -> PUT ke Cloudflare R2 -> \`POST ${base}/media/complete\`.
-2. **Saat Telegram Router aktif dan \`approval_required = true\`, pemanggilan langsung \`POST /publish\` atau \`POST /schedule\` akan ditolak dengan \`403 TELEGRAM_APPROVAL_REQUIRED\`**. Kirim kartu persetujuan interaktif ke Telegram melalui \`POST ${base}/tasks/<TASK_ID>/approval\` (atau \`POST ${base}/approvals\`):
+2. **Saat Telegram Router aktif dan \`approval_required = true\`, pemanggilan langsung \`POST /publish\` atau \`POST /schedule\` akan ditolak secara otoritatif dengan \`403 TELEGRAM_APPROVAL_REQUIRED\`**. Kirim kartu persetujuan interaktif ke Telegram melalui \`POST ${base}/tasks/<TASK_ID>/approval\` (atau \`POST ${base}/approvals\`):
 \`\`\`bash
 curl -s -X POST "${base}/tasks/<TASK_ID>/approval" \\
   -H "Authorization: Bearer <CLIPMEDIA_AGENT_API_KEY>" \\
+  -H "X-Task-Lease-Token: <TASK_LEASE_TOKEN>" \\
   -H "Content-Type: application/json" \\
   -d '{
     "leaseToken": "<TASK_LEASE_TOKEN>",
+    "workerId": "${agent.slug}-worker-1",
     "mediaAssetId": "<MEDIA_ASSET_ID>",
     "caption": "Caption publikasi (tanpa judul manual wajib)",
     "hashtags": "#shorts #clipmedia",
@@ -1249,7 +1269,7 @@ curl -s -X POST "${base}/tasks/<TASK_ID>/approval" \\
     "scheduleMode": "now"
   }'
 \`\`\`
-3. Pengguna akan melihat tombol **✅ Setujui Publikasi** dan **❌ Tolak** di Telegram. Persetujuan bersifat sekali pakai (*single-use*), memiliki batas waktu kedaluwarsa, terikat hash SHA-256, dan memvalidasi ulang izin akun agen sebelum memasukkan job publikasi ke antrean.
+3. Pengguna akan melihat tombol **✅ Setujui Publikasi** dan **❌ Tolak** di Telegram. Persetujuan bersifat sekali pakai (*single-use* atomik di Supabase lintas instance), memiliki batas waktu kedaluwarsa, terikat hash SHA-256, dan memvalidasi ulang izin akun agen sebelum memasukkan job publikasi ke antrean.
 `;
 }
 

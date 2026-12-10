@@ -65,6 +65,7 @@ import {
   createWorkspaceAgent,
   generateAgentSetupGuide,
   generateMuseConnectorGuide,
+  getWorkspaceAgent,
   getWorkspaceAgentDetail,
   listWorkspaceAgents,
   sanitizeAgentError,
@@ -72,11 +73,16 @@ import {
 } from '../agents.ts';
 import {
   cancelAgentTask,
+  createAgentTask,
+  getAgentTaskByIdWorkspace,
   getAgentTaskSummaryCounts,
+  getAgentTaskSummaryCountsAsync,
   listAgentConversationSessions,
   listAgentTasks,
+  listAgentTasksAsync,
   resetConversationSession,
   retryAgentTaskAdmin,
+  type AgentTaskRecord,
 } from '../agentTasks.ts';
 import {
   activateTelegramRouterWebhook,
@@ -86,6 +92,7 @@ import {
   getTelegramWebhookInfo,
   handleIncomingTelegramWebhookUpdate,
   saveTelegramRouterConfig,
+  type TelegramWebhookUpdate,
 } from '../telegramRouter.ts';
 import { verifySignedLocalAttachmentQuery } from '../telegramAttachments.ts';
 import {
@@ -132,6 +139,7 @@ import {
   refreshMediaAssetsFromSupabase,
   refreshPublishJobsFromSupabase,
   refreshSingleMediaAssetFromSupabase,
+  resolvePrimaryWorkspaceIdFromSupabase,
   SupabasePersistenceError,
   syncAfterWriteStrict,
   syncProfilesAndWorkspacesFromSupabase,
@@ -1356,10 +1364,7 @@ export function createAppRouter(): express.Router {
     const requestedWsId = typeof req.params.workspaceId === 'string' ? req.params.workspaceId.trim() : '';
     let workspaceId = requestedWsId;
     if (!workspaceId) {
-      const primary = db
-        .prepare(`SELECT id FROM workspaces WHERE archived_at IS NULL ORDER BY is_primary DESC, created_at ASC LIMIT 1`)
-        .get() as { id: string } | undefined;
-      workspaceId = primary?.id || '';
+      workspaceId = (await resolvePrimaryWorkspaceIdFromSupabase().catch(() => null)) || '';
     }
     if (!workspaceId) {
       res.status(404).json({ ok: false, error: 'Workspace tidak ditemukan.' });
@@ -6041,11 +6046,51 @@ export function createAppRouter(): express.Router {
   // PHASE 3: TELEGRAM MULTI-AGENT ROUTER & AGENT TASK QUEUE ADMIN ROUTES
   // =========================================================================
 
+  function buildWorkerTestDiagnostics(task: AgentTaskRecord) {
+    const nowMs = Date.now();
+    const leaseExpiresMs = task.lease_expires_at ? new Date(task.lease_expires_at).getTime() : 0;
+    let leaseStatus: 'active' | 'expired' | 'unclaimed' | 'released' = 'unclaimed';
+    if (task.status === 'completed' || task.status === 'failed' || task.status === 'cancelled') {
+      leaseStatus = 'released';
+    } else if (task.claimed_by) {
+      leaseStatus = leaseExpiresMs > nowMs ? 'active' : 'expired';
+    }
+    return {
+      taskId: task.id,
+      agentId: task.agent_id,
+      agentName: task.agent_name || null,
+      taskType: task.task_type,
+      source: task.source,
+      status: task.status,
+      workerId: task.claimed_by || null,
+      leaseStatus,
+      leaseVersion: task.lease_version ?? 0,
+      leaseExpiresAt: task.lease_expires_at || null,
+      hasLeaseToken: Boolean(task.lease_token),
+      claimedAt: task.claimed_at || null,
+      startedAt: task.started_at || null,
+      completedAt: task.completed_at || null,
+      cancelledAt: task.cancelled_at || null,
+      progressPct: task.progress_pct ?? 0,
+      progressMessage: task.progress_message || null,
+      resultText: task.result_text || null,
+      errorCode: task.error_code || null,
+      errorMessage: task.error_message || null,
+      telegramIsolated: task.telegram_chat_id === null,
+      createdAt: task.created_at,
+      updatedAt: task.updated_at,
+    };
+  }
+
   router.get('/telegram/router', async (req: AuthedRequest, res) => {
-    const wsId = req.session!.workspaceId;
-    const config = await getTelegramRouterPublicConfig(wsId, getPreviewOrigin(req));
-    const taskCounts = getAgentTaskSummaryCounts(wsId);
-    res.json({ config, taskCounts });
+    try {
+      const wsId = req.session!.workspaceId;
+      const config = await getTelegramRouterPublicConfig(wsId, getPreviewOrigin(req));
+      const taskCounts = await getAgentTaskSummaryCountsAsync(wsId);
+      res.json({ config, taskCounts });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal memuat konfigurasi Telegram Multi-Agent Router.');
+    }
   });
 
   router.put('/telegram/router', async (req: AuthedRequest, res) => {
@@ -6066,14 +6111,22 @@ export function createAppRouter(): express.Router {
       res.status(400).json({ error: 'Konfigurasi Telegram Router tidak valid.', details: parsed.error.flatten() });
       return;
     }
-    const config = await saveTelegramRouterConfig(wsId, parsed.data);
-    res.json({ ok: true, config });
+    try {
+      const config = await saveTelegramRouterConfig(wsId, parsed.data);
+      res.json({ ok: true, config });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal menyimpan konfigurasi Telegram Router ke Supabase.');
+    }
   });
 
   router.post('/telegram/router/generate-secret', async (req: AuthedRequest, res) => {
-    const wsId = req.session!.workspaceId;
-    const out = await generateTelegramWebhookSecret(wsId);
-    res.json({ ok: true, webhookSecretMasked: out.webhookSecretMasked, config: out.config });
+    try {
+      const wsId = req.session!.workspaceId;
+      const out = await generateTelegramWebhookSecret(wsId);
+      res.json({ ok: true, webhookSecretMasked: out.webhookSecretMasked, config: out.config });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal membuat webhook secret baru.');
+    }
   });
 
   router.get('/telegram/router/webhook-info', async (req: AuthedRequest, res) => {
@@ -6087,46 +6140,251 @@ export function createAppRouter(): express.Router {
   });
 
   router.post('/telegram/router/activate-webhook', async (req: AuthedRequest, res) => {
-    const wsId = req.session!.workspaceId;
-    const out = await activateTelegramRouterWebhook(wsId, getPreviewOrigin(req));
-    if (!out.ok) {
-      res.status(400).json({ ok: false, error: out.error });
-      return;
+    try {
+      const wsId = req.session!.workspaceId;
+      const out = await activateTelegramRouterWebhook(wsId, getPreviewOrigin(req));
+      if (!out.ok) {
+        res.status(400).json({ ok: false, error: out.error });
+        return;
+      }
+      res.json({ ok: true, webhookUrl: out.webhookUrl, config: out.config });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal mengaktifkan webhook Telegram Router.');
     }
-    res.json({ ok: true, webhookUrl: out.webhookUrl, config: out.config });
   });
 
   router.post('/telegram/router/deactivate-webhook', async (req: AuthedRequest, res) => {
-    const wsId = req.session!.workspaceId;
-    const deleteRemoteWebhook = req.body?.deleteRemoteWebhook !== false;
-    const out = await deactivateTelegramRouterWebhook(wsId, { deleteRemoteWebhook });
-    if (!out.ok) {
-      res.status(400).json({ ok: false, error: out.error });
-      return;
+    try {
+      const wsId = req.session!.workspaceId;
+      const deleteRemoteWebhook = req.body?.deleteRemoteWebhook !== false;
+      const out = await deactivateTelegramRouterWebhook(wsId, { deleteRemoteWebhook });
+      if (!out.ok) {
+        res.status(400).json({ ok: false, error: out.error });
+        return;
+      }
+      res.json({ ok: true, config: out.config });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal menonaktifkan webhook Telegram Router.');
     }
-    res.json({ ok: true, config: out.config });
   });
 
   router.post('/telegram/router/simulate-update', async (req: AuthedRequest, res) => {
+    try {
+      const wsId = req.session!.workspaceId;
+      const rawBody = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+      const isRawTelegramUpdate = typeof rawBody.update_id === 'number';
+      const dryRun =
+        typeof rawBody.dryRun === 'boolean'
+          ? rawBody.dryRun
+          : !isRawTelegramUpdate; // Structured calls default to safe dryRun: true
+      const allowWhenDisabled =
+        typeof rawBody.allowWhenDisabled === 'boolean'
+          ? rawBody.allowWhenDisabled
+          : dryRun; // Dry-run defaults to allowWhenDisabled: true so admin can test pre-cutover
+      const overrideAgentId =
+        typeof rawBody.agentId === 'string' && rawBody.agentId.trim() ? rawBody.agentId.trim() : null;
+
+      let updatePayload: TelegramWebhookUpdate;
+      if (isRawTelegramUpdate) {
+        updatePayload = rawBody as unknown as TelegramWebhookUpdate;
+      } else if (rawBody.update && typeof rawBody.update === 'object' && typeof (rawBody.update as Record<string, unknown>).update_id === 'number') {
+        updatePayload = rawBody.update as TelegramWebhookUpdate;
+      } else {
+        const text = typeof rawBody.text === 'string' ? rawBody.text.trim() : '';
+        if (!text) {
+          res.status(400).json({
+            ok: false,
+            error: 'Sertakan pesan simulasi (text) atau objek Telegram update yang valid.',
+          });
+          return;
+        }
+        const cfg = await getTelegramRouterPublicConfig(wsId, getPreviewOrigin(req));
+        const fallbackChatId =
+          (typeof rawBody.chatId === 'string' && rawBody.chatId.trim()) ||
+          cfg.allowedChatIds[0] ||
+          cfg.defaultNotificationChatId ||
+          '999000111';
+        const fallbackUserId =
+          (typeof rawBody.userId === 'string' && rawBody.userId.trim()) ||
+          cfg.allowedUserIds[0] ||
+          fallbackChatId;
+        const parsedChatNum = Number(fallbackChatId);
+        const parsedUserNum = Number(fallbackUserId);
+        updatePayload = {
+          update_id: Math.floor(Date.now() / 1000),
+          message: {
+            message_id: Math.floor(Date.now() % 1_000_000),
+            from: {
+              id: Number.isFinite(parsedUserNum) ? parsedUserNum : 999000111,
+              first_name: 'Admin Simulation',
+              is_bot: false,
+            },
+            chat: {
+              id: Number.isFinite(parsedChatNum) ? parsedChatNum : 999000111,
+              type: 'private',
+            },
+            date: Math.floor(Date.now() / 1000),
+            text,
+          },
+        };
+      }
+
+      const result = await handleIncomingTelegramWebhookUpdate({
+        workspaceId: wsId,
+        secretTokenHeader: undefined,
+        update: updatePayload,
+        skipSecretCheck: true,
+        dryRun,
+        allowWhenDisabled,
+        overrideAgentId,
+      });
+      res.status(result.httpStatus).json(result);
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal menjalankan simulasi Telegram Router.');
+    }
+  });
+
+  // Isolated Worker Connectivity Test (Super Admin only — works even when webhook/router is disabled)
+  // Creates a task with telegram_chat_id = NULL, source = 'admin_ui', task_type = 'connectivity_test'
+  // so it NEVER sends Telegram messages or triggers production video/publish side effects.
+  router.post('/telegram/router/worker-test', async (req: AuthedRequest, res) => {
     const wsId = req.session!.workspaceId;
-    const result = await handleIncomingTelegramWebhookUpdate({
-      workspaceId: wsId,
-      secretTokenHeader: undefined,
-      update: req.body,
-      skipSecretCheck: true,
+    const schema = z.object({
+      agentId: z.string().uuid('Pilih AI Agent yang valid untuk diuji.'),
+      message: z
+        .string()
+        .trim()
+        .min(1, 'Pesan uji tidak boleh kosong.')
+        .max(1000, 'Pesan uji maksimal 1000 karakter.')
+        .optional()
+        .default('Halo, ini tes koneksi worker ClipMedia. Balas singkat untuk mengonfirmasi koneksi aktif.'),
     });
-    res.status(result.httpStatus).json(result);
+    const parsed = schema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Payload uji worker tidak valid.', details: parsed.error.flatten() });
+      return;
+    }
+
+    try {
+      await refreshAgentsFromSupabase(wsId).catch(() => undefined);
+      const agent = getWorkspaceAgent(wsId, parsed.data.agentId);
+      if (!agent || agent.archived_at) {
+        res.status(404).json({ error: 'AI Agent tidak ditemukan di workspace ini.' });
+        return;
+      }
+      if (!agent.is_enabled) {
+        res.status(400).json({ error: `AI Agent "${agent.name}" sedang nonaktif. Aktifkan terlebih dahulu untuk uji worker.` });
+        return;
+      }
+
+      const safeInstruction = [
+        '[CLIPMEDIA_WORKER_TEST] Uji koneksi worker terisolasi (NO SIDE EFFECTS).',
+        'Balas pesan ini dengan respons teks singkat melalui POST /api/v1/tasks/:id/complete untuk mengonfirmasi polling, lease fencing, dan penyelesaian tugas berjalan normal.',
+        'DILARANG mengirim pesan Telegram, memproduksi video, mengunggah media, memublikasikan, atau menjadwalkan konten apa pun.',
+        '',
+        `Pesan uji admin: ${parsed.data.message}`,
+      ].join('\n');
+
+      const created = await createAgentTask({
+        workspaceId: wsId,
+        agentId: agent.id,
+        sessionId: null,
+        source: 'admin_ui',
+        taskType: 'connectivity_test',
+        telegramChatId: null,
+        telegramUserId: null,
+        telegramMessageId: null,
+        instruction: safeInstruction,
+        attachments: [],
+        contextSnapshot: [],
+        resultPayload: {
+          is_connectivity_test: true,
+          no_side_effects: true,
+          original_message: parsed.data.message,
+          initiated_by: req.session!.email,
+        },
+        priority: 90,
+        maxAttempts: 1,
+        strictPersistence: true,
+      });
+
+      res.status(201).json({
+        ok: true,
+        task: created.task,
+        diagnostics: buildWorkerTestDiagnostics(created.task),
+      });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal membuat tugas uji worker terisolasi.');
+    }
+  });
+
+  router.get('/telegram/router/worker-test/:taskId', async (req: AuthedRequest, res) => {
+    const idCheck = uuidParamSchema.safeParse(req.params.taskId);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'ID tugas uji worker tidak valid.' });
+      return;
+    }
+    try {
+      const wsId = req.session!.workspaceId;
+      const task = await getAgentTaskByIdWorkspace(wsId, idCheck.data);
+      if (!task || task.source !== 'admin_ui') {
+        res.status(404).json({ error: 'Tugas uji worker tidak ditemukan.' });
+        return;
+      }
+      res.json({
+        ok: true,
+        task,
+        diagnostics: buildWorkerTestDiagnostics(task),
+      });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal memuat status tugas uji worker.');
+    }
+  });
+
+  router.post('/telegram/router/worker-test/:taskId/cancel', async (req: AuthedRequest, res) => {
+    const idCheck = uuidParamSchema.safeParse(req.params.taskId);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'ID tugas uji worker tidak valid.' });
+      return;
+    }
+    try {
+      const wsId = req.session!.workspaceId;
+      const existing = await getAgentTaskByIdWorkspace(wsId, idCheck.data);
+      if (!existing || existing.source !== 'admin_ui') {
+        res.status(404).json({ error: 'Tugas uji worker tidak ditemukan.' });
+        return;
+      }
+      const cancelled = await cancelAgentTask({
+        workspaceId: wsId,
+        taskId: idCheck.data,
+        reason: 'Dibatalkan oleh Super Admin dari panel Pengujian Koneksi Agen',
+      });
+      if (!cancelled.ok) {
+        res.status(cancelled.status).json({ error: cancelled.error });
+        return;
+      }
+      res.json({
+        ok: true,
+        task: cancelled.task,
+        diagnostics: buildWorkerTestDiagnostics(cancelled.task),
+      });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal membatalkan tugas uji worker.');
+    }
   });
 
   router.get('/agents/:id/tasks', async (req: AuthedRequest, res) => {
-    const wsId = req.session!.workspaceId;
-    const agentId = req.params.id;
-    await refreshAgentTasksFromSupabase(wsId, agentId);
-    const status = typeof req.query.status === 'string' ? req.query.status : undefined;
-    const limit = Math.max(1, Math.min(200, Number(req.query.limit) || 50));
-    const tasks = listAgentTasks({ workspaceId: wsId, agentId, status, limit });
-    const counts = getAgentTaskSummaryCounts(wsId, agentId);
-    res.json({ tasks, counts });
+    try {
+      const wsId = req.session!.workspaceId;
+      const agentId = req.params.id;
+      const status = typeof req.query.status === 'string' ? req.query.status : undefined;
+      const limit = Math.max(1, Math.min(200, Number(req.query.limit) || 50));
+      const tasks = await listAgentTasksAsync({ workspaceId: wsId, agentId, status, limit });
+      const counts = await getAgentTaskSummaryCountsAsync(wsId, agentId);
+      res.json({ tasks, counts });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal memuat antrean tugas AI Agent.');
+    }
   });
 
   router.post('/agents/:id/tasks/:taskId/retry', async (req: AuthedRequest, res) => {
