@@ -15,6 +15,7 @@ import {
   ensureWorkspaceBaselineHydrated,
   findPostByIdempotencyKeyAuthoritative,
   flushPendingSync,
+  getPhase4FeatureFlags,
   persistNewPostAndJobsAuthoritative,
   recordApiActivityLogInSupabase,
   refreshMediaAssetsFromSupabase,
@@ -28,6 +29,22 @@ import {
   upsertMediaAssetAuthoritative,
   verifyApiKeyFromSupabase,
 } from '../sync.ts';
+import {
+  assignItemsToBatch,
+  createContentBatch,
+  createContentItem,
+  createContentProject,
+  ensureAutoProjectForAgent,
+  getContentItemDetail,
+  linkCompletedTaskToContentProduction,
+  listContentBatches,
+  listContentItems,
+  listContentProjects,
+  PIPELINE_STAGES,
+  registerMediaVersion,
+  updateContentItem,
+} from '../contentProduction.ts';
+import { sendInteractiveContentCard } from '../telegramContentCards.ts';
 import { notifyTelegramPublishingScheduled, notifyTelegramVideoReceived } from '../telegram.ts';
 import {
   evaluateAccountTokenHealth,
@@ -2979,6 +2996,8 @@ export function createV1Router(): express.Router {
     const schema = z.object({
       resultText: z.string().min(1).max(12000),
       resultPayload: z.record(z.string(), z.unknown()).optional().default({}),
+      usageMetrics: z.record(z.string(), z.unknown()).optional(),
+      usage_metrics: z.record(z.string(), z.unknown()).optional(),
       leaseToken: z.string().max(120).optional(),
       lease_token: z.string().max(120).optional(),
       workerId: z.string().max(120).optional(),
@@ -2990,13 +3009,15 @@ export function createV1Router(): express.Router {
       res.status(400).json({ error: 'resultText wajib diisi saat menyelesaikan tugas.' });
       return;
     }
+    const wsId = req.apiKey!.workspace_id;
     const caller = extractLeaseCaller(req, parsed.data);
     const result = await completeAgentTask({
-      workspaceId: req.apiKey!.workspace_id,
+      workspaceId: wsId,
       agentId: agent.id,
       taskId: req.params.id,
       resultText: parsed.data.resultText,
       resultPayload: parsed.data.resultPayload,
+      usageMetrics: parsed.data.usageMetrics ?? parsed.data.usage_metrics ?? null,
       leaseToken: caller.leaseToken,
       workerId: caller.workerId,
     });
@@ -3004,16 +3025,78 @@ export function createV1Router(): express.Router {
       res.status(result.status).json({ error: result.error, code: result.code });
       return;
     }
-    if (parsed.data.notifyTelegram && !result.alreadyCompleted) {
-      await deliverAgentResultToTelegram({
-        workspaceId: req.apiKey!.workspace_id,
-        agent,
-        task: result.task,
-        resultText: parsed.data.resultText,
-        resultPayload: parsed.data.resultPayload,
-      });
+
+    // Phase 4: Automatically link completed task media into Content Production Pipeline (strictly post-lease verification)
+    const rp = parsed.data.resultPayload || {};
+    const mediaAssetIdRaw =
+      typeof rp.mediaAssetId === 'string'
+        ? rp.mediaAssetId
+        : typeof rp.media_asset_id === 'string'
+          ? rp.media_asset_id
+          : null;
+    let linkedProduction: Awaited<ReturnType<typeof linkCompletedTaskToContentProduction>> = null;
+    if (mediaAssetIdRaw && !result.alreadyCompleted) {
+      try {
+        linkedProduction = await linkCompletedTaskToContentProduction({
+          workspaceId: wsId,
+          agentId: agent.id,
+          task: result.task,
+          mediaAssetId: mediaAssetIdRaw,
+          title: typeof rp.title === 'string' ? rp.title : undefined,
+          caption: typeof rp.caption === 'string' ? rp.caption : undefined,
+          hashtags: typeof rp.hashtags === 'string' ? rp.hashtags : undefined,
+          platformCaptions:
+            rp.platformCaptions && typeof rp.platformCaptions === 'object'
+              ? (rp.platformCaptions as Record<string, string>)
+              : undefined,
+          projectId: typeof rp.projectId === 'string' ? rp.projectId : undefined,
+          batchId: typeof rp.batchId === 'string' ? rp.batchId : undefined,
+          contentItemId: typeof rp.contentItemId === 'string' ? rp.contentItemId : undefined,
+          changeSummary: typeof rp.changeSummary === 'string' ? rp.changeSummary : undefined,
+          productionMetadata:
+            rp.productionMetadata && typeof rp.productionMetadata === 'object'
+              ? (rp.productionMetadata as Record<string, unknown>)
+              : undefined,
+        });
+      } catch {
+        linkedProduction = null;
+      }
     }
-    res.json({ ok: true, task: result.task, idempotentReplay: Boolean(result.alreadyCompleted) });
+
+    if (parsed.data.notifyTelegram && !result.alreadyCompleted) {
+      const flags = getPhase4FeatureFlags(wsId);
+      let sentInteractiveCard = false;
+      if (linkedProduction && flags.interactiveContentCards && result.task.telegram_chat_id) {
+        try {
+          const cardRes = await sendInteractiveContentCard({
+            workspaceId: wsId,
+            contentItemId: linkedProduction.contentItem.id,
+            chatId: result.task.telegram_chat_id,
+            replyToMessageId: result.task.telegram_message_id ?? null,
+          });
+          sentInteractiveCard = Boolean(cardRes.ok);
+        } catch {
+          sentInteractiveCard = false;
+        }
+      }
+      if (!sentInteractiveCard) {
+        await deliverAgentResultToTelegram({
+          workspaceId: wsId,
+          agent,
+          task: result.task,
+          resultText: parsed.data.resultText,
+          resultPayload: parsed.data.resultPayload,
+        });
+      }
+    }
+
+    res.json({
+      ok: true,
+      task: result.task,
+      contentItem: linkedProduction?.contentItem ?? null,
+      mediaVersion: linkedProduction?.version ?? null,
+      idempotentReplay: Boolean(result.alreadyCompleted),
+    });
   });
 
   router.post('/tasks/:id/fail', requireApiKey(), async (req: AuthedApiRequest, res) => {
@@ -3221,6 +3304,273 @@ export function createV1Router(): express.Router {
     }
 
     res.json({ ok: true, attachment: out.attachment });
+  });
+
+  // =========================================================================
+  // PHASE 4: AGENT CONTENT PRODUCTION API (STRICT AGENT ISOLATION)
+  // =========================================================================
+
+  router.get('/projects', requireApiKey(), async (req: AuthedApiRequest, res) => {
+    const agent = requireBoundAgent(req, res);
+    if (!agent) return;
+    const projects = await listContentProjects(req.apiKey!.workspace_id, {
+      agentId: agent.id,
+      strictAgentIsolation: true,
+    });
+    res.json({ projects });
+  });
+
+  router.post('/projects', requireApiKey(), async (req: AuthedApiRequest, res) => {
+    const agent = requireBoundAgent(req, res);
+    if (!agent) return;
+    const schema = z.object({
+      name: z.string().min(1).max(160),
+      description: z.string().max(2000).optional(),
+      defaultHashtags: z.string().max(1000).optional(),
+      workspaceType: z.string().max(64).optional(),
+      productionMetadata: z.record(z.string(), z.unknown()).optional(),
+    });
+    const parsed = schema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Payload proyek agen tidak valid.' });
+      return;
+    }
+    const created = await createContentProject({
+      workspaceId: req.apiKey!.workspace_id,
+      name: parsed.data.name,
+      description: parsed.data.description,
+      agentId: agent.id,
+      defaultHashtags: parsed.data.defaultHashtags,
+      workspaceType: parsed.data.workspaceType,
+      productionMetadata: parsed.data.productionMetadata,
+    });
+    if (!created.ok) {
+      res.status(created.status).json({ error: created.error });
+      return;
+    }
+    res.status(201).json({ ok: true, project: created.project });
+  });
+
+  router.post('/projects/auto', requireApiKey(), async (req: AuthedApiRequest, res) => {
+    const agent = requireBoundAgent(req, res);
+    if (!agent) return;
+    const project = await ensureAutoProjectForAgent(req.apiKey!.workspace_id, agent.id);
+    if (!project) {
+      res.status(500).json({ error: 'Gagal menyiapkan Auto Project untuk AI Agent.' });
+      return;
+    }
+    res.json({ ok: true, project });
+  });
+
+  router.get('/content-items', requireApiKey(), async (req: AuthedApiRequest, res) => {
+    const agent = requireBoundAgent(req, res);
+    if (!agent) return;
+    const items = await listContentItems(req.apiKey!.workspace_id, {
+      agentId: agent.id,
+      strictAgentIsolation: true,
+      projectId: typeof req.query.projectId === 'string' ? req.query.projectId : undefined,
+      batchId: typeof req.query.batchId === 'string' ? req.query.batchId : undefined,
+      stage: typeof req.query.stage === 'string' ? req.query.stage : undefined,
+      search: typeof req.query.search === 'string' ? req.query.search : undefined,
+    });
+    res.json({ items });
+  });
+
+  router.post('/content-items', requireApiKey(), async (req: AuthedApiRequest, res) => {
+    const agent = requireBoundAgent(req, res);
+    if (!agent) return;
+    const schema = z.object({
+      title: z.string().min(1).max(200),
+      projectId: z.string().uuid().nullable().optional(),
+      batchId: z.string().uuid().nullable().optional(),
+      sourceTaskId: z.string().uuid().nullable().optional(),
+      mediaAssetId: z.string().uuid().nullable().optional(),
+      caption: z.string().max(5000).optional(),
+      hashtags: z.string().max(1500).optional(),
+      platformCaptions: z.record(z.string(), z.string()).optional(),
+      targetAccountIds: z.array(z.string().uuid()).optional(),
+      privacyStatus: z.enum(['public', 'unlisted', 'private', 'followers_only']).optional(),
+      pipelineStage: z.enum(PIPELINE_STAGES).optional(),
+      productionMetadata: z.record(z.string(), z.unknown()).optional(),
+      changeSummary: z.string().max(500).optional(),
+      idempotencyKey: z.string().max(160).optional(),
+    });
+    const parsed = schema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Payload item konten agen tidak valid.' });
+      return;
+    }
+    const created = await createContentItem({
+      workspaceId: req.apiKey!.workspace_id,
+      ...parsed.data,
+      agentId: agent.id,
+      createdByType: 'agent',
+      createdById: agent.id,
+      strictAgentIsolation: true,
+    });
+    if (!created.ok) {
+      res.status(created.status).json({ error: created.error, code: created.code });
+      return;
+    }
+    res.status(201).json({ ok: true, item: created.item });
+  });
+
+  router.get('/content-items/:id', requireApiKey(), async (req: AuthedApiRequest, res) => {
+    const agent = requireBoundAgent(req, res);
+    if (!agent) return;
+    const detail = await getContentItemDetail(req.apiKey!.workspace_id, req.params.id, {
+      strictAgentId: agent.id,
+    });
+    if (!detail) {
+      res.status(404).json({ error: 'Item konten tidak ditemukan atau bukan milik agen ini.' });
+      return;
+    }
+    res.json(detail);
+  });
+
+  router.patch('/content-items/:id', requireApiKey(), async (req: AuthedApiRequest, res) => {
+    const agent = requireBoundAgent(req, res);
+    if (!agent) return;
+    const schema = z.object({
+      title: z.string().min(1).max(200).optional(),
+      caption: z.string().max(5000).optional(),
+      hashtags: z.string().max(1500).optional(),
+      platformCaptions: z.record(z.string(), z.string()).optional(),
+      projectId: z.string().uuid().nullable().optional(),
+      batchId: z.string().uuid().nullable().optional(),
+      pipelineStage: z.enum(PIPELINE_STAGES).optional(),
+      productionMetadata: z.record(z.string(), z.unknown()).optional(),
+    });
+    const parsed = schema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Payload pembaruan konten tidak valid.' });
+      return;
+    }
+    const updated = await updateContentItem({
+      workspaceId: req.apiKey!.workspace_id,
+      contentItemId: req.params.id,
+      actor: 'agent',
+      strictAgentId: agent.id,
+      ...parsed.data,
+    });
+    if (!updated.ok) {
+      res.status(updated.status).json({ error: updated.error, code: updated.code });
+      return;
+    }
+    res.json({ ok: true, item: updated.item, supersededApprovals: updated.supersededApprovals });
+  });
+
+  router.post('/content-items/:id/versions', requireApiKey(), async (req: AuthedApiRequest, res) => {
+    const agent = requireBoundAgent(req, res);
+    if (!agent) return;
+    const detail = await getContentItemDetail(req.apiKey!.workspace_id, req.params.id, {
+      strictAgentId: agent.id,
+    });
+    if (!detail) {
+      res.status(404).json({ error: 'Item konten tidak ditemukan atau bukan milik agen ini.' });
+      return;
+    }
+    const schema = z.object({
+      mediaAssetId: z.string().uuid(),
+      changeSummary: z.string().max(500).optional(),
+      sourceTaskId: z.string().uuid().nullable().optional(),
+      revisionId: z.string().uuid().nullable().optional(),
+      metadata: z.record(z.string(), z.unknown()).optional(),
+    });
+    const parsed = schema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'mediaAssetId wajib valid.' });
+      return;
+    }
+    const out = await registerMediaVersion({
+      workspaceId: req.apiKey!.workspace_id,
+      contentItemId: req.params.id,
+      mediaAssetId: parsed.data.mediaAssetId,
+      changeSummary: parsed.data.changeSummary,
+      sourceTaskId: parsed.data.sourceTaskId ?? null,
+      revisionId: parsed.data.revisionId ?? null,
+      createdByType: 'agent',
+      createdById: agent.id,
+      metadata: parsed.data.metadata,
+    });
+    if (!out.ok) {
+      res.status(out.status).json({ error: out.error });
+      return;
+    }
+    res.status(201).json({ ok: true, version: out.version, supersededApprovals: out.supersededApprovals });
+  });
+
+  router.get('/batches', requireApiKey(), async (req: AuthedApiRequest, res) => {
+    const agent = requireBoundAgent(req, res);
+    if (!agent) return;
+    const batches = await listContentBatches(req.apiKey!.workspace_id, {
+      agentId: agent.id,
+      projectId: typeof req.query.projectId === 'string' ? req.query.projectId : undefined,
+    });
+    res.json({ batches });
+  });
+
+  router.post('/batches', requireApiKey(), async (req: AuthedApiRequest, res) => {
+    const agent = requireBoundAgent(req, res);
+    if (!agent) return;
+    const schema = z.object({
+      name: z.string().min(1).max(160),
+      description: z.string().max(1500).optional(),
+      projectId: z.string().uuid().nullable().optional(),
+      intervalMinutes: z.number().int().min(5).max(10080).optional(),
+      contentItemIds: z.array(z.string().uuid()).optional(),
+    });
+    const parsed = schema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Payload batch agen tidak valid.' });
+      return;
+    }
+    const out = await createContentBatch({
+      workspaceId: req.apiKey!.workspace_id,
+      name: parsed.data.name,
+      description: parsed.data.description,
+      projectId: parsed.data.projectId ?? null,
+      agentId: agent.id,
+      intervalMinutes: parsed.data.intervalMinutes,
+      contentItemIds: parsed.data.contentItemIds,
+    });
+    if (!out.ok) {
+      res.status(out.status).json({ error: out.error });
+      return;
+    }
+    res.status(201).json({ ok: true, batch: out.batch });
+  });
+
+  router.post('/batches/:id/items', requireApiKey(), async (req: AuthedApiRequest, res) => {
+    const agent = requireBoundAgent(req, res);
+    if (!agent) return;
+    const batchRow = db
+      .prepare(`SELECT id FROM content_batches WHERE workspace_id = ? AND id = ? AND agent_id = ? LIMIT 1`)
+      .get(req.apiKey!.workspace_id, req.params.id, agent.id) as { id: string } | undefined;
+    if (!batchRow) {
+      res.status(404).json({ error: 'Batch tidak ditemukan atau bukan milik agen ini.' });
+      return;
+    }
+    const schema = z.object({ contentItemIds: z.array(z.string().uuid()).min(1) });
+    const parsed = schema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'contentItemIds wajib berisi minimal satu item.' });
+      return;
+    }
+    // Filter to items strictly owned by this agent
+    const ownItems = await listContentItems(req.apiKey!.workspace_id, {
+      agentId: agent.id,
+      strictAgentIsolation: true,
+      skipHydrate: true,
+    });
+    const ownSet = new Set(ownItems.map((i) => i.id));
+    const allowedIds = parsed.data.contentItemIds.filter((id) => ownSet.has(id));
+    if (allowedIds.length === 0) {
+      res.status(403).json({ error: 'Tidak ada item konten milik agen ini dalam daftar.' });
+      return;
+    }
+    const assignedCount = await assignItemsToBatch(req.apiKey!.workspace_id, req.params.id, allowedIds);
+    res.json({ ok: true, assignedCount });
   });
 
   return router;

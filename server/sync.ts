@@ -2701,13 +2701,21 @@ export function hydrateAiAgentRowLocally(ag: Record<string, unknown>, fallbackTs
         ? ag.metadata_json
         : JSON.stringify(ag.metadata || {});
 
+  const capabilitiesJson =
+    typeof ag.capabilities === 'string'
+      ? ag.capabilities
+      : typeof ag.capabilities_json === 'string'
+        ? ag.capabilities_json
+        : JSON.stringify(ag.capabilities || { revision: false, batch: false, usage_metrics: false });
+
   db.prepare(
     `INSERT OR REPLACE INTO ai_agents (
       id, workspace_id, name, slug, description, agent_type, avatar_icon,
-      is_enabled, allowed_group_ids_json, allowed_account_ids_json, permissions_json,
+      is_enabled, is_paused, paused_at, pause_reason, capabilities_json,
+      allowed_group_ids_json, allowed_account_ids_json, permissions_json,
       approval_required, last_activity_at, last_heartbeat_at,
       telegram_routing_metadata_json, metadata_json, archived_at, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     String(ag.id),
     String(ag.workspace_id),
@@ -2717,6 +2725,10 @@ export function hydrateAiAgentRowLocally(ag: Record<string, unknown>, fallbackTs
     String(ag.agent_type || 'muse_ai'),
     String(ag.avatar_icon || 'bot'),
     ag.is_enabled === false || ag.is_enabled === 0 ? 0 : 1,
+    ag.is_paused === true || ag.is_paused === 1 ? 1 : 0,
+    normalizeUtcIso(ag.paused_at),
+    (ag.pause_reason as string) ?? null,
+    capabilitiesJson,
     allowedGroupsJson,
     allowedAccountsJson,
     permissionsJson,
@@ -3662,8 +3674,9 @@ export function hydrateAgentTaskLocally(
       claimed_by, claimed_at, lease_expires_at, lease_token, lease_version,
       progress_pct, progress_message, result_text, result_payload_json,
       error_code, error_message, idempotency_key,
+      project_id, content_item_id, batch_id, revision_id, usage_metrics_json,
       started_at, completed_at, cancelled_at, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     String(row.id),
     String(row.workspace_id),
@@ -3696,6 +3709,11 @@ export function hydrateAgentTaskLocally(
     (row.error_code as string) ?? null,
     (row.error_message as string) ?? null,
     (row.idempotency_key as string) ?? null,
+    (row.project_id as string) ?? null,
+    (row.content_item_id as string) ?? null,
+    (row.batch_id as string) ?? null,
+    (row.revision_id as string) ?? null,
+    toJson(row.usage_metrics ?? row.usage_metrics_json, '{}'),
     normalizeUtcIso(row.started_at),
     normalizeUtcIso(row.completed_at),
     normalizeUtcIso(row.cancelled_at),
@@ -3831,13 +3849,19 @@ export function hydrateAppSettingsRowLocally(
   s: Record<string, unknown>,
   fallbackTs = new Date().toISOString()
 ): void {
+  const phase4FlagsJson =
+    typeof s.phase4_flags === 'string'
+      ? s.phase4_flags
+      : typeof s.phase4_flags_json === 'string'
+        ? s.phase4_flags_json
+        : JSON.stringify(s.phase4_flags || {});
   db.prepare(
     `INSERT OR REPLACE INTO app_settings (
       workspace_id, app_name, production_url, timezone, default_publish_interval_minutes,
       default_account_group_id, default_max_retries, retry_backoff_seconds,
       default_retention_hours, failed_retention_hours, media_retention_mode, media_retention_days,
-      auto_cleanup_enabled, theme_mode, public_registration_enabled, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      auto_cleanup_enabled, theme_mode, public_registration_enabled, phase4_flags_json, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     String(s.workspace_id),
     (s.app_name as string) || 'ClipMedia',
@@ -3854,6 +3878,7 @@ export function hydrateAppSettingsRowLocally(
     s.auto_cleanup_enabled === false ? 0 : 1,
     (s.theme_mode as string) || 'dark',
     0,
+    phase4FlagsJson,
     normalizeUtcIso(s.updated_at) || fallbackTs
   );
 }
@@ -3929,11 +3954,18 @@ export function hydrateTelegramChatStateLocally(
   row: Record<string, unknown>,
   fallbackTs = new Date().toISOString()
 ): void {
+  const pendingPayloadJson =
+    typeof row.pending_input_payload === 'string'
+      ? row.pending_input_payload
+      : typeof row.pending_input_payload_json === 'string'
+        ? row.pending_input_payload_json
+        : JSON.stringify(row.pending_input_payload || {});
   db.prepare(
     `INSERT OR REPLACE INTO telegram_chat_states (
       workspace_id, telegram_chat_id, telegram_user_id, active_agent_id, active_session_id,
-      pending_action, last_menu_message_id, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      pending_action, pending_input_type, pending_input_payload_json, pending_input_expires_at,
+      last_menu_message_id, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     String(row.workspace_id),
     String(row.telegram_chat_id),
@@ -3941,6 +3973,9 @@ export function hydrateTelegramChatStateLocally(
     (row.active_agent_id as string) ?? null,
     (row.active_session_id as string) ?? null,
     (row.pending_action as string) ?? null,
+    (row.pending_input_type as string) ?? null,
+    pendingPayloadJson,
+    normalizeUtcIso(row.pending_input_expires_at),
     row.last_menu_message_id !== null && row.last_menu_message_id !== undefined
       ? Number(row.last_menu_message_id)
       : null,
@@ -3997,17 +4032,22 @@ export function hydrateTelegramPublishingApprovalLocally(
       : JSON.stringify(Array.isArray(row.account_ids) ? row.account_ids : []);
   db.prepare(
     `INSERT OR REPLACE INTO telegram_publishing_approvals (
-      id, workspace_id, agent_id, task_id, media_asset_id, telegram_chat_id, telegram_user_id,
-      telegram_message_id, caption, hashtags, account_ids_json, schedule_mode, scheduled_at,
-      privacy_status, payload_hash, status, expires_at, decided_by_telegram_user_id, decided_at,
-      post_id, error_message, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      id, workspace_id, agent_id, task_id, media_asset_id, content_item_id, batch_id, media_version_number,
+      telegram_chat_id, telegram_user_id, telegram_message_id, caption, hashtags, account_ids_json,
+      schedule_mode, scheduled_at, privacy_status, payload_hash, status, expires_at,
+      decided_by_telegram_user_id, decided_at, post_id, error_message, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     String(row.id),
     String(row.workspace_id),
     String(row.agent_id),
     (row.task_id as string) ?? null,
     String(row.media_asset_id),
+    (row.content_item_id as string) ?? null,
+    (row.batch_id as string) ?? null,
+    row.media_version_number !== null && row.media_version_number !== undefined
+      ? Number(row.media_version_number)
+      : null,
     String(row.telegram_chat_id),
     (row.telegram_user_id as string) ?? null,
     row.telegram_message_id !== null && row.telegram_message_id !== undefined
@@ -4673,5 +4713,465 @@ export async function refreshExpiredTelegramAttachmentsFromSupabase(): Promise<n
   }
 }
 
+// ============================================================================
+// PHASE 4: FEATURE FLAGS & CONTENT PRODUCTION HYDRATION (ADDITIVE, SAFE)
+// ============================================================================
 
+export interface Phase4FeatureFlags {
+  interactiveContentCards: boolean;
+  autoProject: boolean;
+  revisionTasks: boolean;
+  batchPublishing: boolean;
+  smartScheduling: boolean;
+}
 
+export const DEFAULT_PHASE4_FLAGS: Phase4FeatureFlags = {
+  interactiveContentCards: true,
+  autoProject: true,
+  revisionTasks: true,
+  batchPublishing: true,
+  smartScheduling: true,
+};
+
+export function getPhase4FeatureFlags(workspaceId: string): Phase4FeatureFlags {
+  try {
+    const row = db
+      .prepare(`SELECT phase4_flags_json FROM app_settings WHERE workspace_id = ? LIMIT 1`)
+      .get(workspaceId) as { phase4_flags_json?: string | null } | undefined;
+    const parsed = safeJsonParse<Partial<Phase4FeatureFlags>>(row?.phase4_flags_json, {});
+    return {
+      interactiveContentCards:
+        typeof parsed.interactiveContentCards === 'boolean'
+          ? parsed.interactiveContentCards
+          : DEFAULT_PHASE4_FLAGS.interactiveContentCards,
+      autoProject:
+        typeof parsed.autoProject === 'boolean' ? parsed.autoProject : DEFAULT_PHASE4_FLAGS.autoProject,
+      revisionTasks:
+        typeof parsed.revisionTasks === 'boolean' ? parsed.revisionTasks : DEFAULT_PHASE4_FLAGS.revisionTasks,
+      batchPublishing:
+        typeof parsed.batchPublishing === 'boolean' ? parsed.batchPublishing : DEFAULT_PHASE4_FLAGS.batchPublishing,
+      smartScheduling:
+        typeof parsed.smartScheduling === 'boolean' ? parsed.smartScheduling : DEFAULT_PHASE4_FLAGS.smartScheduling,
+    };
+  } catch {
+    return { ...DEFAULT_PHASE4_FLAGS };
+  }
+}
+
+export async function refreshPhase4FeatureFlagsFromSupabase(workspaceId: string): Promise<Phase4FeatureFlags> {
+  const admin = createSupabaseAdminClient();
+  if (admin) {
+    try {
+      const { data, error } = await admin
+        .from('app_settings')
+        .select('phase4_flags')
+        .eq('workspace_id', workspaceId)
+        .maybeSingle();
+      if (!error && data && (data as Record<string, unknown>).phase4_flags !== undefined) {
+        const flagsJson = JSON.stringify((data as Record<string, unknown>).phase4_flags || {});
+        db.prepare(`UPDATE app_settings SET phase4_flags_json = ? WHERE workspace_id = ?`).run(
+          flagsJson,
+          workspaceId
+        );
+      }
+    } catch {
+      // Graceful before Migration 010
+    }
+  }
+  return getPhase4FeatureFlags(workspaceId);
+}
+
+export async function savePhase4FeatureFlags(
+  workspaceId: string,
+  patch: Partial<Phase4FeatureFlags>
+): Promise<Phase4FeatureFlags> {
+  const current = getPhase4FeatureFlags(workspaceId);
+  const next: Phase4FeatureFlags = {
+    interactiveContentCards:
+      typeof patch.interactiveContentCards === 'boolean'
+        ? patch.interactiveContentCards
+        : current.interactiveContentCards,
+    autoProject: typeof patch.autoProject === 'boolean' ? patch.autoProject : current.autoProject,
+    revisionTasks: typeof patch.revisionTasks === 'boolean' ? patch.revisionTasks : current.revisionTasks,
+    batchPublishing: typeof patch.batchPublishing === 'boolean' ? patch.batchPublishing : current.batchPublishing,
+    smartScheduling: typeof patch.smartScheduling === 'boolean' ? patch.smartScheduling : current.smartScheduling,
+  };
+  const ts = new Date().toISOString();
+  const admin = createSupabaseAdminClient();
+  if (admin) {
+    const { error } = await admin
+      .from('app_settings')
+      .update({ phase4_flags: next, updated_at: ts })
+      .eq('workspace_id', workspaceId);
+    if (error && !/phase4_flags/i.test(error.message || '')) {
+      throw new Error(`Gagal menyimpan Phase 4 feature flags ke Supabase: ${sanitizeSupabaseErrorMessage(error.message)}`);
+    }
+  }
+  db.prepare(`UPDATE app_settings SET phase4_flags_json = ?, updated_at = ? WHERE workspace_id = ?`).run(
+    JSON.stringify(next),
+    ts,
+    workspaceId
+  );
+  return next;
+}
+
+export function hydrateContentProjectLocally(
+  row: Record<string, unknown>,
+  fallbackTs = new Date().toISOString()
+): void {
+  const toJson = (val: unknown, def: string): string => {
+    if (typeof val === 'string') return val;
+    if (val !== undefined && val !== null) return JSON.stringify(val);
+    return def;
+  };
+  db.prepare(
+    `INSERT OR REPLACE INTO content_projects (
+      id, workspace_id, name, slug, description, agent_id,
+      default_account_group_id, default_account_ids_json, default_hashtags,
+      status, is_auto_project, auto_project_key, workspace_type,
+      production_metadata_json, archived_at, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    String(row.id),
+    String(row.workspace_id),
+    String(row.name || 'Untitled Project'),
+    String(row.slug || `project-${String(row.id).slice(0, 8)}`),
+    String(row.description || ''),
+    (row.agent_id as string) ?? null,
+    (row.default_account_group_id as string) ?? null,
+    toJson(row.default_account_ids ?? row.default_account_ids_json, '[]'),
+    String(row.default_hashtags || ''),
+    String(row.status || 'active'),
+    row.is_auto_project === true || row.is_auto_project === 1 ? 1 : 0,
+    (row.auto_project_key as string) ?? null,
+    String(row.workspace_type || 'generic'),
+    toJson(row.production_metadata ?? row.production_metadata_json, '{}'),
+    normalizeUtcIso(row.archived_at),
+    normalizeUtcIso(row.created_at) || fallbackTs,
+    normalizeUtcIso(row.updated_at) || fallbackTs
+  );
+}
+
+export function hydrateContentBatchLocally(
+  row: Record<string, unknown>,
+  fallbackTs = new Date().toISOString()
+): void {
+  const toJson = (val: unknown, def: string): string => {
+    if (typeof val === 'string') return val;
+    if (val !== undefined && val !== null) return JSON.stringify(val);
+    return def;
+  };
+  db.prepare(
+    `INSERT OR REPLACE INTO content_batches (
+      id, workspace_id, project_id, agent_id, name, description, status,
+      default_account_group_id, target_account_ids_json, schedule_mode,
+      schedule_start_at, interval_minutes, approval_snapshot_json,
+      metadata_json, archived_at, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    String(row.id),
+    String(row.workspace_id),
+    (row.project_id as string) ?? null,
+    (row.agent_id as string) ?? null,
+    String(row.name || 'Untitled Batch'),
+    String(row.description || ''),
+    String(row.status || 'draft'),
+    (row.default_account_group_id as string) ?? null,
+    toJson(row.target_account_ids ?? row.target_account_ids_json, '[]'),
+    String(row.schedule_mode || 'draft'),
+    normalizeUtcIso(row.schedule_start_at),
+    Number(row.interval_minutes ?? 30),
+    toJson(row.approval_snapshot ?? row.approval_snapshot_json, '{}'),
+    toJson(row.metadata ?? row.metadata_json, '{}'),
+    normalizeUtcIso(row.archived_at),
+    normalizeUtcIso(row.created_at) || fallbackTs,
+    normalizeUtcIso(row.updated_at) || fallbackTs
+  );
+}
+
+export function hydrateContentItemLocally(
+  row: Record<string, unknown>,
+  fallbackTs = new Date().toISOString()
+): void {
+  const toJson = (val: unknown, def: string): string => {
+    if (typeof val === 'string') return val;
+    if (val !== undefined && val !== null) return JSON.stringify(val);
+    return def;
+  };
+  db.prepare(
+    `INSERT OR REPLACE INTO content_items (
+      id, workspace_id, project_id, batch_id, agent_id, source_task_id,
+      current_media_asset_id, current_version_number, title, caption, hashtags,
+      platform_captions_json, target_account_ids_json, privacy_status,
+      pipeline_stage, review_status, reviewed_by, reviewed_at, review_notes,
+      latest_approval_id, latest_post_id, scheduled_at, production_metadata_json,
+      telegram_card_chat_id, telegram_card_message_id, idempotency_key,
+      archived_at, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    String(row.id),
+    String(row.workspace_id),
+    (row.project_id as string) ?? null,
+    (row.batch_id as string) ?? null,
+    (row.agent_id as string) ?? null,
+    (row.source_task_id as string) ?? null,
+    (row.current_media_asset_id as string) ?? null,
+    Number(row.current_version_number ?? 0),
+    String(row.title || 'Konten Tanpa Judul'),
+    String(row.caption || ''),
+    String(row.hashtags || ''),
+    toJson(row.platform_captions ?? row.platform_captions_json, '{}'),
+    toJson(row.target_account_ids ?? row.target_account_ids_json, '[]'),
+    String(row.privacy_status || 'public'),
+    String(row.pipeline_stage || 'idea'),
+    String(row.review_status || 'pending'),
+    (row.reviewed_by as string) ?? null,
+    normalizeUtcIso(row.reviewed_at),
+    (row.review_notes as string) ?? null,
+    (row.latest_approval_id as string) ?? null,
+    (row.latest_post_id as string) ?? null,
+    normalizeUtcIso(row.scheduled_at),
+    toJson(row.production_metadata ?? row.production_metadata_json, '{}'),
+    (row.telegram_card_chat_id as string) ?? null,
+    row.telegram_card_message_id !== null && row.telegram_card_message_id !== undefined
+      ? Number(row.telegram_card_message_id)
+      : null,
+    (row.idempotency_key as string) ?? null,
+    normalizeUtcIso(row.archived_at),
+    normalizeUtcIso(row.created_at) || fallbackTs,
+    normalizeUtcIso(row.updated_at) || fallbackTs
+  );
+}
+
+export function hydrateMediaVersionLocally(
+  row: Record<string, unknown>,
+  fallbackTs = new Date().toISOString()
+): void {
+  const toJson = (val: unknown, def: string): string => {
+    if (typeof val === 'string') return val;
+    if (val !== undefined && val !== null) return JSON.stringify(val);
+    return def;
+  };
+  db.prepare(
+    `INSERT OR REPLACE INTO media_versions (
+      id, workspace_id, content_item_id, media_asset_id, version_number, is_current,
+      change_summary, source_task_id, revision_id, created_by_type, created_by_id,
+      metadata_json, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    String(row.id),
+    String(row.workspace_id),
+    String(row.content_item_id),
+    String(row.media_asset_id),
+    Number(row.version_number ?? 1),
+    row.is_current === true || row.is_current === 1 ? 1 : 0,
+    String(row.change_summary || ''),
+    (row.source_task_id as string) ?? null,
+    (row.revision_id as string) ?? null,
+    String(row.created_by_type || 'agent'),
+    (row.created_by_id as string) ?? null,
+    toJson(row.metadata ?? row.metadata_json, '{}'),
+    normalizeUtcIso(row.created_at) || fallbackTs
+  );
+}
+
+export function hydrateContentRevisionLocally(
+  row: Record<string, unknown>,
+  fallbackTs = new Date().toISOString()
+): void {
+  const toJson = (val: unknown, def: string): string => {
+    if (typeof val === 'string') return val;
+    if (val !== undefined && val !== null) return JSON.stringify(val);
+    return def;
+  };
+  db.prepare(
+    `INSERT OR REPLACE INTO content_revisions (
+      id, workspace_id, content_item_id, agent_id, source_version_number, target_version_number,
+      source_media_asset_id, result_media_asset_id, task_id, instructions, references_json,
+      requested_by_type, requested_by_id, status, resolution_notes, created_at, updated_at, completed_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    String(row.id),
+    String(row.workspace_id),
+    String(row.content_item_id),
+    (row.agent_id as string) ?? null,
+    Number(row.source_version_number ?? 1),
+    row.target_version_number !== null && row.target_version_number !== undefined
+      ? Number(row.target_version_number)
+      : null,
+    (row.source_media_asset_id as string) ?? null,
+    (row.result_media_asset_id as string) ?? null,
+    (row.task_id as string) ?? null,
+    String(row.instructions || ''),
+    toJson(row.references ?? row.references_json, '[]'),
+    String(row.requested_by_type || 'super_admin'),
+    (row.requested_by_id as string) ?? null,
+    String(row.status || 'requested'),
+    (row.resolution_notes as string) ?? null,
+    normalizeUtcIso(row.created_at) || fallbackTs,
+    normalizeUtcIso(row.updated_at) || fallbackTs,
+    normalizeUtcIso(row.completed_at)
+  );
+}
+
+export async function ensurePhase4ProductionHydrated(
+  workspaceId: string,
+  options?: {
+    includeProjects?: boolean;
+    includeBatches?: boolean;
+    includeItems?: boolean;
+    includeVersions?: boolean;
+    includeRevisions?: boolean;
+    includeMedia?: boolean;
+    includeJobs?: boolean;
+  }
+): Promise<void> {
+  const admin = createSupabaseAdminClient();
+  if (!admin) return;
+  const incProjects = options?.includeProjects !== false;
+  const incBatches = options?.includeBatches !== false;
+  const incItems = options?.includeItems !== false;
+  const incVersions = options?.includeVersions !== false;
+  const incRevisions = options?.includeRevisions !== false;
+  const incMedia = options?.includeMedia !== false;
+  const incJobs = options?.includeJobs !== false;
+
+  try {
+    const [projRes, batchRes, itemRes, verRes, revRes, agentsRes, mediaRes, jobsRes] = await Promise.all([
+      incProjects
+        ? admin.from('content_projects').select('*').eq('workspace_id', workspaceId).order('updated_at', { ascending: false }).limit(200)
+        : Promise.resolve({ data: null, error: null }),
+      incBatches
+        ? admin.from('content_batches').select('*').eq('workspace_id', workspaceId).order('updated_at', { ascending: false }).limit(200)
+        : Promise.resolve({ data: null, error: null }),
+      incItems
+        ? admin.from('content_items').select('*').eq('workspace_id', workspaceId).order('updated_at', { ascending: false }).limit(400)
+        : Promise.resolve({ data: null, error: null }),
+      incVersions
+        ? admin.from('media_versions').select('*').eq('workspace_id', workspaceId).order('created_at', { ascending: false }).limit(600)
+        : Promise.resolve({ data: null, error: null }),
+      incRevisions
+        ? admin.from('content_revisions').select('*').eq('workspace_id', workspaceId).order('created_at', { ascending: false }).limit(400)
+        : Promise.resolve({ data: null, error: null }),
+      admin.from('ai_agents').select('*').eq('workspace_id', workspaceId),
+      incMedia
+        ? admin.from('media_assets').select('*').eq('workspace_id', workspaceId).order('created_at', { ascending: false }).limit(300)
+        : Promise.resolve({ data: null, error: null }),
+      incJobs
+        ? admin.from('publish_jobs').select('*').eq('workspace_id', workspaceId).order('created_at', { ascending: false }).limit(400)
+        : Promise.resolve({ data: null, error: null }),
+    ]);
+
+    const fallbackTs = new Date().toISOString();
+    db.exec('PRAGMA foreign_keys = OFF;');
+    try {
+      if (!agentsRes.error && Array.isArray(agentsRes.data)) {
+        for (const ag of agentsRes.data as Array<Record<string, unknown>>) {
+          hydrateAiAgentRowLocally(ag, fallbackTs);
+        }
+      }
+      if (!mediaRes.error && Array.isArray(mediaRes.data)) {
+        for (const m of mediaRes.data as Array<Record<string, unknown>>) {
+          hydrateSingleMediaAssetRowLocally(m);
+        }
+      }
+      if (!projRes.error && Array.isArray(projRes.data)) {
+        for (const p of projRes.data as Array<Record<string, unknown>>) {
+          hydrateContentProjectLocally(p, fallbackTs);
+        }
+      }
+      if (!batchRes.error && Array.isArray(batchRes.data)) {
+        for (const b of batchRes.data as Array<Record<string, unknown>>) {
+          hydrateContentBatchLocally(b, fallbackTs);
+        }
+      }
+      if (!itemRes.error && Array.isArray(itemRes.data)) {
+        for (const it of itemRes.data as Array<Record<string, unknown>>) {
+          hydrateContentItemLocally(it, fallbackTs);
+        }
+      }
+      if (!verRes.error && Array.isArray(verRes.data)) {
+        for (const v of verRes.data as Array<Record<string, unknown>>) {
+          hydrateMediaVersionLocally(v, fallbackTs);
+        }
+      }
+      if (!revRes.error && Array.isArray(revRes.data)) {
+        for (const r of revRes.data as Array<Record<string, unknown>>) {
+          hydrateContentRevisionLocally(r, fallbackTs);
+        }
+      }
+      if (!jobsRes.error && Array.isArray(jobsRes.data)) {
+        for (const j of jobsRes.data as Array<Record<string, unknown>>) {
+          hydratePublishJobRowLocally(j, fallbackTs);
+        }
+      }
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON;');
+    }
+  } catch {
+    // Graceful before Migration 010 is executed in Supabase
+  }
+}
+
+export async function ensureSingleContentItemHydrated(
+  workspaceId: string,
+  contentItemId: string
+): Promise<boolean> {
+  const admin = createSupabaseAdminClient();
+  if (!admin) return Boolean(db.prepare(`SELECT id FROM content_items WHERE workspace_id = ? AND id = ?`).get(workspaceId, contentItemId));
+  try {
+    const [itemRes, verRes, revRes] = await Promise.all([
+      admin.from('content_items').select('*').eq('workspace_id', workspaceId).eq('id', contentItemId).maybeSingle(),
+      admin.from('media_versions').select('*').eq('workspace_id', workspaceId).eq('content_item_id', contentItemId).order('version_number', { ascending: false }),
+      admin.from('content_revisions').select('*').eq('workspace_id', workspaceId).eq('content_item_id', contentItemId).order('created_at', { ascending: false }),
+    ]);
+    if (itemRes.error || !itemRes.data) return false;
+    const item = itemRes.data as Record<string, unknown>;
+    const mediaIds = new Set<string>();
+    if (typeof item.current_media_asset_id === 'string') mediaIds.add(item.current_media_asset_id);
+    if (!verRes.error && Array.isArray(verRes.data)) {
+      for (const v of verRes.data as Array<Record<string, unknown>>) {
+        if (typeof v.media_asset_id === 'string') mediaIds.add(v.media_asset_id);
+      }
+    }
+    const [mediaRes, projRes, batchRes] = await Promise.all([
+      mediaIds.size > 0
+        ? admin.from('media_assets').select('*').eq('workspace_id', workspaceId).in('id', Array.from(mediaIds))
+        : Promise.resolve({ data: [], error: null }),
+      typeof item.project_id === 'string'
+        ? admin.from('content_projects').select('*').eq('workspace_id', workspaceId).eq('id', item.project_id).maybeSingle()
+        : Promise.resolve({ data: null, error: null }),
+      typeof item.batch_id === 'string'
+        ? admin.from('content_batches').select('*').eq('workspace_id', workspaceId).eq('id', item.batch_id).maybeSingle()
+        : Promise.resolve({ data: null, error: null }),
+    ]);
+
+    const fallbackTs = new Date().toISOString();
+    db.exec('PRAGMA foreign_keys = OFF;');
+    try {
+      if (!projRes.error && projRes.data) hydrateContentProjectLocally(projRes.data as Record<string, unknown>, fallbackTs);
+      if (!batchRes.error && batchRes.data) hydrateContentBatchLocally(batchRes.data as Record<string, unknown>, fallbackTs);
+      if (!mediaRes.error && Array.isArray(mediaRes.data)) {
+        for (const m of mediaRes.data as Array<Record<string, unknown>>) {
+          hydrateSingleMediaAssetRowLocally(m);
+        }
+      }
+      hydrateContentItemLocally(item, fallbackTs);
+      if (!verRes.error && Array.isArray(verRes.data)) {
+        for (const v of verRes.data as Array<Record<string, unknown>>) {
+          hydrateMediaVersionLocally(v, fallbackTs);
+        }
+      }
+      if (!revRes.error && Array.isArray(revRes.data)) {
+        for (const r of revRes.data as Array<Record<string, unknown>>) {
+          hydrateContentRevisionLocally(r, fallbackTs);
+        }
+      }
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON;');
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}

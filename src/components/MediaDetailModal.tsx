@@ -256,6 +256,60 @@ export function MediaDetailModal({
                         : 'Disimpan selamanya'}
                   </span>
                 </div>
+                {item.projectName && (
+                  <div className="flex justify-between gap-2">
+                    <span className="text-zinc-500">Proyek Produksi</span>
+                    <span className="font-medium truncate">{item.projectName}</span>
+                  </div>
+                )}
+                {item.batchName && (
+                  <div className="flex justify-between gap-2">
+                    <span className="text-zinc-500">Batch Konten</span>
+                    <span className="font-medium truncate">{item.batchName}</span>
+                  </div>
+                )}
+                {item.versionNumber != null && (
+                  <div className="flex justify-between gap-2">
+                    <span className="text-zinc-500">Versi Media</span>
+                    <span className="font-mono-tabular font-medium">
+                      v{item.versionNumber}
+                      {item.versionCount && item.versionCount > 1 ? ` dari ${item.versionCount}` : ''}{' '}
+                      {item.isCurrentVersion === false ? '(Versi Lama)' : '(Versi Aktif)'}
+                    </span>
+                  </div>
+                )}
+                {item.reviewStatus && (
+                  <div className="flex justify-between gap-2">
+                    <span className="text-zinc-500">Status Review</span>
+                    <span className="font-medium">
+                      {item.reviewStatus === 'approved'
+                        ? 'Review Disetujui'
+                        : item.reviewStatus === 'changes_requested'
+                          ? 'Perlu Revisi'
+                          : 'Menunggu Review'}
+                    </span>
+                  </div>
+                )}
+                {item.isDuplicate && (
+                  <div className="flex justify-between gap-2">
+                    <span className="text-zinc-500">Deteksi Duplikat</span>
+                    <span className="font-medium text-amber-700 dark:text-amber-400">
+                      {item.duplicateGroupCount || 2} salinan SHA-256 identik
+                    </span>
+                  </div>
+                )}
+                {item.protectedReasons && item.protectedReasons.length > 0 && (
+                  <div className="pt-1.5 border-t border-zinc-200 dark:border-zinc-800 space-y-1">
+                    <span className="text-[11px] font-medium text-amber-700 dark:text-amber-400">
+                      Alasan Perlindungan Hapus:
+                    </span>
+                    <ul className="list-disc pl-4 text-[11px] text-zinc-600 dark:text-zinc-400 space-y-0.5">
+                      {item.protectedReasons.map((r, idx) => (
+                        <li key={idx}>{r}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
                 {item.sha256Hash && (
                   <div className="flex justify-between gap-2">
                     <span className="text-zinc-500">SHA-256</span>

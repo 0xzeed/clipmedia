@@ -68,7 +68,10 @@ import {
   getWorkspaceAgent,
   getWorkspaceAgentDetail,
   listWorkspaceAgents,
+  pauseWorkspaceAgent,
+  resumeWorkspaceAgent,
   sanitizeAgentError,
+  updateAgentCapabilities,
   updateWorkspaceAgent,
 } from '../agents.ts';
 import {
@@ -131,15 +134,18 @@ import {
   checkSupabaseSyncParity,
   deleteRemoteRecordStrict,
   flushPendingSync,
+  getPhase4FeatureFlags,
   hydrateFromSupabase,
   persistNewPostAndJobsAuthoritative,
   refreshAccountGroupsFromSupabase,
   refreshAgentsFromSupabase,
   refreshAgentTasksFromSupabase,
   refreshMediaAssetsFromSupabase,
+  refreshPhase4FeatureFlagsFromSupabase,
   refreshPublishJobsFromSupabase,
   refreshSingleMediaAssetFromSupabase,
   resolvePrimaryWorkspaceIdFromSupabase,
+  savePhase4FeatureFlags,
   SupabasePersistenceError,
   syncAfterWriteStrict,
   syncProfilesAndWorkspacesFromSupabase,
@@ -147,6 +153,35 @@ import {
   syncWorkspaceToSupabase,
   upsertMediaAssetAuthoritative,
 } from '../sync.ts';
+import {
+  approveContentReview,
+  assignItemsToBatch,
+  buildBatchApprovalPreview,
+  createContentBatch,
+  createContentItem,
+  createContentProject,
+  createContentRevision,
+  detectScheduleConflicts,
+  executeBatchAction,
+  getContentCalendarEvents,
+  getContentItemDetail,
+  getContentProjectLocal,
+  getProductionMonitorSnapshot,
+  listContentBatches,
+  listContentItems,
+  listContentProjects,
+  listPublishingProviders,
+  PIPELINE_STAGES,
+  publishOrScheduleContentItem,
+  registerMediaVersion,
+  retryFailedTargetsOnly,
+  suggestSmartSlots,
+  switchContentMediaVersion,
+  updateContentItem,
+  updateContentProject,
+} from '../contentProduction.ts';
+import type { PipelineStage } from '../contentProduction.ts';
+import { sendInteractiveContentCard } from '../telegramContentCards.ts';
 import {
   BLOCKING_MEDIA_JOB_STATUS_SET,
   cleanDefaultTitle,
@@ -1569,6 +1604,15 @@ export function createAppRouter(): express.Router {
       sortBy: (typeof req.query.sortBy === 'string'
         ? req.query.sortBy
         : 'created_desc') as MediaLibraryQueryOptions['sortBy'],
+      projectId: typeof req.query.projectId === 'string' ? req.query.projectId : undefined,
+      batchId: typeof req.query.batchId === 'string' ? req.query.batchId : undefined,
+      versionFilter: (typeof req.query.versionFilter === 'string'
+        ? req.query.versionFilter
+        : 'all') as MediaLibraryQueryOptions['versionFilter'],
+      reviewStatus: (typeof req.query.reviewStatus === 'string'
+        ? req.query.reviewStatus
+        : 'all') as MediaLibraryQueryOptions['reviewStatus'],
+      duplicatesOnly: req.query.duplicatesOnly === '1' || req.query.duplicatesOnly === 'true',
       page: Number(req.query.page || 1) || 1,
       pageSize: Number(req.query.pageSize || 24) || 24,
     };
@@ -4027,7 +4071,7 @@ export function createAppRouter(): express.Router {
 
     const rows = db
       .prepare(
-        `SELECT j.id, j.social_account_id, p.title, p.universal_caption, p.hashtags, p.source_type,
+        `SELECT j.id, j.post_id, j.social_account_id, p.title, p.universal_caption, p.hashtags, p.source_type,
                 COALESCE(j.agent_id, p.agent_id) AS agent_id, ag.name AS agent_name,
                 j.platform, sa.display_name AS account_name, sa.username AS account_username,
                 j.status, j.published_url,
@@ -6507,6 +6551,953 @@ export function createAppRouter(): express.Router {
       res.json(result);
     } catch (err) {
       res.status(500).json({ error: sanitizeAgentError(err, 'Gagal menjalankan migrasi data lama.') });
+    }
+  });
+
+  // =========================================================================
+  // PHASE 4: CONTENT PRODUCTION & PUBLISHING CONTROL CENTER
+  // =========================================================================
+
+  // --- Feature Flags ---
+  router.get('/settings/phase4-flags', async (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    try {
+      const flags = await refreshPhase4FeatureFlagsFromSupabase(wsId);
+      res.json({ flags, providers: listPublishingProviders() });
+    } catch {
+      res.json({ flags: getPhase4FeatureFlags(wsId), providers: listPublishingProviders() });
+    }
+  });
+
+  router.put('/settings/phase4-flags', async (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    const schema = z.object({
+      contentPipeline: z.boolean().optional(),
+      interactiveContentCards: z.boolean().optional(),
+      revisionWorkflow: z.boolean().optional(),
+      batchPublishing: z.boolean().optional(),
+      contentCalendar: z.boolean().optional(),
+    });
+    const parsed = schema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Payload feature flags Phase 4 tidak valid.' });
+      return;
+    }
+    try {
+      const flags = await savePhase4FeatureFlags(wsId, parsed.data);
+      res.json({ ok: true, flags });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal menyimpan pengaturan feature flags Phase 4.');
+    }
+  });
+
+  // --- Agent Pause / Resume / Capabilities ---
+  router.post('/agents/:id/pause', async (req: AuthedRequest, res) => {
+    const idCheck = uuidParamSchema.safeParse(req.params.id);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'ID AI Agent tidak valid.' });
+      return;
+    }
+    const reason = typeof req.body?.reason === 'string' ? req.body.reason.slice(0, 300) : null;
+    try {
+      const result = await pauseWorkspaceAgent({
+        workspaceId: req.session!.workspaceId,
+        agentId: idCheck.data,
+        reason,
+      });
+      if (!result.ok) {
+        res.status(result.httpStatus).json({ error: result.error, errorCode: result.errorCode });
+        return;
+      }
+      res.json({ ok: true, agent: result.agent });
+    } catch (err) {
+      res.status(500).json({ error: sanitizeAgentError(err, 'Gagal menjeda AI Agent.') });
+    }
+  });
+
+  router.post('/agents/:id/resume', async (req: AuthedRequest, res) => {
+    const idCheck = uuidParamSchema.safeParse(req.params.id);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'ID AI Agent tidak valid.' });
+      return;
+    }
+    try {
+      const result = await resumeWorkspaceAgent({
+        workspaceId: req.session!.workspaceId,
+        agentId: idCheck.data,
+      });
+      if (!result.ok) {
+        res.status(result.httpStatus).json({ error: result.error, errorCode: result.errorCode });
+        return;
+      }
+      res.json({ ok: true, agent: result.agent });
+    } catch (err) {
+      res.status(500).json({ error: sanitizeAgentError(err, 'Gagal melanjutkan AI Agent.') });
+    }
+  });
+
+  router.patch('/agents/:id/capabilities', async (req: AuthedRequest, res) => {
+    const idCheck = uuidParamSchema.safeParse(req.params.id);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'ID AI Agent tidak valid.' });
+      return;
+    }
+    const schema = z.object({
+      capabilities: z.record(z.string(), z.boolean()),
+    });
+    const parsed = schema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Payload kapabilitas agen tidak valid.' });
+      return;
+    }
+    try {
+      const result = await updateAgentCapabilities({
+        workspaceId: req.session!.workspaceId,
+        agentId: idCheck.data,
+        capabilities: parsed.data.capabilities,
+      });
+      if (!result.ok) {
+        res.status(result.httpStatus).json({ error: result.error, errorCode: result.errorCode });
+        return;
+      }
+      res.json({ ok: true, agent: result.agent });
+    } catch (err) {
+      res.status(500).json({ error: sanitizeAgentError(err, 'Gagal memperbarui kapabilitas AI Agent.') });
+    }
+  });
+
+  // --- Content Projects ---
+  router.get('/projects', async (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    try {
+      const projects = await listContentProjects(wsId, {
+        agentId: typeof req.query.agentId === 'string' ? req.query.agentId : undefined,
+        includeArchived: req.query.includeArchived === '1' || req.query.includeArchived === 'true',
+      });
+      res.json({ projects });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal memuat daftar proyek konten.');
+    }
+  });
+
+  router.post('/projects', async (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    const schema = z.object({
+      name: z.string().min(1).max(160),
+      description: z.string().max(2000).optional(),
+      agentId: z.string().uuid().nullable().optional(),
+      defaultAccountGroupId: z.string().uuid().nullable().optional(),
+      defaultAccountIds: z.array(z.string().uuid()).optional(),
+      defaultHashtags: z.string().max(1000).optional(),
+      workspaceType: z.string().max(64).optional(),
+      productionMetadata: z.record(z.string(), z.unknown()).optional(),
+    });
+    const parsed = schema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Payload proyek tidak valid.', details: parsed.error.flatten() });
+      return;
+    }
+    try {
+      const created = await createContentProject({ workspaceId: wsId, ...parsed.data });
+      if (!created.ok) {
+        res.status(created.status).json({ error: created.error });
+        return;
+      }
+      res.status(201).json({ ok: true, project: created.project });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal membuat proyek produksi.');
+    }
+  });
+
+  router.get('/projects/:id', async (req: AuthedRequest, res) => {
+    const idCheck = uuidParamSchema.safeParse(req.params.id);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'ID proyek tidak valid.' });
+      return;
+    }
+    try {
+      await listContentProjects(req.session!.workspaceId, { includeArchived: true });
+      const project = getContentProjectLocal(req.session!.workspaceId, idCheck.data);
+      if (!project) {
+        res.status(404).json({ error: 'Proyek tidak ditemukan.' });
+        return;
+      }
+      res.json({ project });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal memuat detail proyek.');
+    }
+  });
+
+  router.patch('/projects/:id', async (req: AuthedRequest, res) => {
+    const idCheck = uuidParamSchema.safeParse(req.params.id);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'ID proyek tidak valid.' });
+      return;
+    }
+    const schema = z.object({
+      name: z.string().min(1).max(160).optional(),
+      description: z.string().max(2000).optional(),
+      agentId: z.string().uuid().nullable().optional(),
+      defaultAccountGroupId: z.string().uuid().nullable().optional(),
+      defaultAccountIds: z.array(z.string().uuid()).optional(),
+      defaultHashtags: z.string().max(1000).optional(),
+      status: z.enum(['active', 'paused', 'completed', 'archived']).optional(),
+      workspaceType: z.string().max(64).optional(),
+      productionMetadata: z.record(z.string(), z.unknown()).optional(),
+    });
+    const parsed = schema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Payload pembaruan proyek tidak valid.' });
+      return;
+    }
+    try {
+      const updated = await updateContentProject({
+        workspaceId: req.session!.workspaceId,
+        projectId: idCheck.data,
+        ...parsed.data,
+      });
+      if (!updated.ok) {
+        res.status(updated.status).json({ error: updated.error });
+        return;
+      }
+      res.json({ ok: true, project: updated.project });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal memperbarui proyek.');
+    }
+  });
+
+  router.post('/projects/:id/archive', async (req: AuthedRequest, res) => {
+    const idCheck = uuidParamSchema.safeParse(req.params.id);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'ID proyek tidak valid.' });
+      return;
+    }
+    try {
+      const updated = await updateContentProject({
+        workspaceId: req.session!.workspaceId,
+        projectId: idCheck.data,
+        status: 'archived',
+      });
+      if (!updated.ok) {
+        res.status(updated.status).json({ error: updated.error });
+        return;
+      }
+      res.json({ ok: true, project: updated.project });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal mengarsipkan proyek.');
+    }
+  });
+
+  // --- Content Items & Pipeline ---
+  router.get('/content-items', async (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    try {
+      const items = await listContentItems(wsId, {
+        search: typeof req.query.search === 'string' ? req.query.search : undefined,
+        agentId: typeof req.query.agentId === 'string' ? req.query.agentId : undefined,
+        projectId: typeof req.query.projectId === 'string' ? req.query.projectId : undefined,
+        batchId: typeof req.query.batchId === 'string' ? req.query.batchId : undefined,
+        stage: typeof req.query.stage === 'string' ? req.query.stage : undefined,
+        reviewStatus: typeof req.query.reviewStatus === 'string' ? req.query.reviewStatus : undefined,
+        includeArchived: req.query.includeArchived === '1' || req.query.includeArchived === 'true',
+      });
+      res.json({ items });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal memuat daftar konten pipeline.');
+    }
+  });
+
+  router.post('/content-items', async (req: AuthedRequest, res) => {
+    const wsId = req.session!.workspaceId;
+    const schema = z.object({
+      title: z.string().min(1).max(200),
+      projectId: z.string().uuid().nullable().optional(),
+      batchId: z.string().uuid().nullable().optional(),
+      agentId: z.string().uuid().nullable().optional(),
+      mediaAssetId: z.string().uuid().nullable().optional(),
+      caption: z.string().max(5000).optional(),
+      hashtags: z.string().max(1500).optional(),
+      platformCaptions: z.record(z.string(), z.string()).optional(),
+      targetAccountIds: z.array(z.string().uuid()).optional(),
+      privacyStatus: z.enum(['public', 'unlisted', 'private', 'followers_only']).optional(),
+      pipelineStage: z.enum(PIPELINE_STAGES).optional(),
+      productionMetadata: z.record(z.string(), z.unknown()).optional(),
+      changeSummary: z.string().max(500).optional(),
+    });
+    const parsed = schema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Payload item konten tidak valid.', details: parsed.error.flatten() });
+      return;
+    }
+    try {
+      const created = await createContentItem({
+        workspaceId: wsId,
+        ...parsed.data,
+        createdByType: 'super_admin',
+        createdById: req.session!.userId,
+      });
+      if (!created.ok) {
+        res.status(created.status).json({ error: created.error, code: created.code });
+        return;
+      }
+      res.status(201).json({ ok: true, item: created.item });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal membuat item konten.');
+    }
+  });
+
+  router.get('/content-items/:id', async (req: AuthedRequest, res) => {
+    const idCheck = uuidParamSchema.safeParse(req.params.id);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'ID item konten tidak valid.' });
+      return;
+    }
+    try {
+      const detail = await getContentItemDetail(req.session!.workspaceId, idCheck.data);
+      if (!detail) {
+        res.status(404).json({ error: 'Item konten tidak ditemukan.' });
+        return;
+      }
+      res.json(detail);
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal memuat detail item konten.');
+    }
+  });
+
+  router.patch('/content-items/:id', async (req: AuthedRequest, res) => {
+    const idCheck = uuidParamSchema.safeParse(req.params.id);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'ID item konten tidak valid.' });
+      return;
+    }
+    const schema = z.object({
+      title: z.string().min(1).max(200).optional(),
+      caption: z.string().max(5000).optional(),
+      hashtags: z.string().max(1500).optional(),
+      platformCaptions: z.record(z.string(), z.string()).optional(),
+      targetAccountIds: z.array(z.string().uuid()).optional(),
+      privacyStatus: z.enum(['public', 'unlisted', 'private', 'followers_only']).optional(),
+      projectId: z.string().uuid().nullable().optional(),
+      batchId: z.string().uuid().nullable().optional(),
+      pipelineStage: z.enum(PIPELINE_STAGES).optional(),
+      productionMetadata: z.record(z.string(), z.unknown()).optional(),
+      scheduledAt: z.string().nullable().optional(),
+    });
+    const parsed = schema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Payload pembaruan konten tidak valid.', details: parsed.error.flatten() });
+      return;
+    }
+    try {
+      const updated = await updateContentItem({
+        workspaceId: req.session!.workspaceId,
+        contentItemId: idCheck.data,
+        actor: 'admin',
+        ...parsed.data,
+      });
+      if (!updated.ok) {
+        res.status(updated.status).json({ error: updated.error, code: updated.code });
+        return;
+      }
+      res.json({ ok: true, item: updated.item, supersededApprovals: updated.supersededApprovals });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal memperbarui item konten.');
+    }
+  });
+
+  const handleAdminReviewApprove = async (req: AuthedRequest, res: Response) => {
+    const idCheck = uuidParamSchema.safeParse(req.params.id);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'ID item konten tidak valid.' });
+      return;
+    }
+    const notes = typeof req.body?.notes === 'string' ? req.body.notes.slice(0, 1000) : undefined;
+    try {
+      const out = await approveContentReview({
+        workspaceId: req.session!.workspaceId,
+        contentItemId: idCheck.data,
+        actorName: req.session!.email || 'Super Admin',
+        notes,
+      });
+      if (!out.ok) {
+        res.status(out.status).json({ error: out.error });
+        return;
+      }
+      res.json({ ok: true, item: out.item });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal menyetujui review konten.');
+    }
+  };
+  router.post('/content-items/:id/review-approve', handleAdminReviewApprove);
+  router.post('/content-items/:id/review', handleAdminReviewApprove);
+
+  router.post('/content-items/:id/versions', async (req: AuthedRequest, res) => {
+    const idCheck = uuidParamSchema.safeParse(req.params.id);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'ID item konten tidak valid.' });
+      return;
+    }
+    const schema = z.object({
+      mediaAssetId: z.string().uuid(),
+      changeSummary: z.string().max(500).optional(),
+      metadata: z.record(z.string(), z.unknown()).optional(),
+    });
+    const parsed = schema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'mediaAssetId wajib valid.' });
+      return;
+    }
+    try {
+      const out = await registerMediaVersion({
+        workspaceId: req.session!.workspaceId,
+        contentItemId: idCheck.data,
+        mediaAssetId: parsed.data.mediaAssetId,
+        changeSummary: parsed.data.changeSummary,
+        createdByType: 'super_admin',
+        createdById: req.session!.userId,
+        metadata: parsed.data.metadata,
+      });
+      if (!out.ok) {
+        res.status(out.status).json({ error: out.error });
+        return;
+      }
+      res.status(201).json({ ok: true, version: out.version, supersededApprovals: out.supersededApprovals });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal mendaftarkan versi media baru.');
+    }
+  });
+
+  router.post('/content-items/:id/versions/:versionNumber/restore', async (req: AuthedRequest, res) => {
+    const idCheck = uuidParamSchema.safeParse(req.params.id);
+    const versionNumber = Number(req.params.versionNumber);
+    if (!idCheck.success || !Number.isInteger(versionNumber) || versionNumber < 1) {
+      res.status(400).json({ error: 'Parameter item konten atau nomor versi tidak valid.' });
+      return;
+    }
+    try {
+      const out = await switchContentMediaVersion({
+        workspaceId: req.session!.workspaceId,
+        contentItemId: idCheck.data,
+        versionNumber,
+      });
+      if (!out.ok) {
+        res.status(out.status).json({ error: out.error });
+        return;
+      }
+      res.json({ ok: true, version: out.version, supersededApprovals: out.supersededApprovals });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal memulihkan versi media.');
+    }
+  });
+
+  router.post('/content-items/:id/revisions', async (req: AuthedRequest, res) => {
+    const idCheck = uuidParamSchema.safeParse(req.params.id);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'ID item konten tidak valid.' });
+      return;
+    }
+    const schema = z.object({
+      instructions: z.string().min(3).max(4000),
+      sourceVersionNumber: z.number().int().min(1).optional(),
+      references: z
+        .array(
+          z.object({
+            label: z.string().max(120).optional(),
+            url: z.string().max(1000).optional(),
+            note: z.string().max(500).optional(),
+          })
+        )
+        .optional(),
+      forceLegacyChatDispatch: z.boolean().optional(),
+    });
+    const parsed = schema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Instruksi revisi minimal 3 karakter.' });
+      return;
+    }
+    try {
+      const out = await createContentRevision({
+        workspaceId: req.session!.workspaceId,
+        contentItemId: idCheck.data,
+        instructions: parsed.data.instructions,
+        sourceVersionNumber: parsed.data.sourceVersionNumber,
+        references: parsed.data.references,
+        requestedByType: 'super_admin',
+        requestedById: req.session!.userId,
+        forceLegacyChatDispatch: parsed.data.forceLegacyChatDispatch,
+      });
+      if (!out.ok) {
+        res.status(out.status).json({ error: out.error });
+        return;
+      }
+      res.status(201).json(out);
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal mengirim permintaan revisi.');
+    }
+  });
+
+  router.post('/content-items/:id/publish', async (req: AuthedRequest, res) => {
+    const idCheck = uuidParamSchema.safeParse(req.params.id);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'ID item konten tidak valid.' });
+      return;
+    }
+    const schema = z.object({
+      mode: z.enum(['now', 'scheduled', 'draft']).default('now'),
+      scheduledAt: z.string().nullable().optional(),
+      accountIds: z.array(z.string().uuid()).optional(),
+      caption: z.string().max(5000).optional(),
+      hashtags: z.string().max(1500).optional(),
+      platformCaptions: z.record(z.string(), z.string()).optional(),
+      privacyStatus: z.enum(['public', 'unlisted', 'private', 'followers_only']).optional(),
+    });
+    const parsed = schema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Payload publikasi konten tidak valid.' });
+      return;
+    }
+    try {
+      const out = await publishOrScheduleContentItem({
+        workspaceId: req.session!.workspaceId,
+        contentItemId: idCheck.data,
+        mode: parsed.data.mode,
+        scheduledAt: parsed.data.scheduledAt ?? null,
+        accountIds: parsed.data.accountIds,
+        caption: parsed.data.caption,
+        hashtags: parsed.data.hashtags,
+        platformCaptions: parsed.data.platformCaptions,
+        privacyStatus: parsed.data.privacyStatus,
+        actorType: 'super_admin',
+        actorId: req.session!.userId,
+      });
+      if (!out.ok) {
+        res.status(out.status).json({ error: out.error, code: out.code });
+        return;
+      }
+      res.json(out);
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal mempublikasikan atau menjadwalkan konten.');
+    }
+  });
+
+  router.post('/content-items/:id/retry-failed', async (req: AuthedRequest, res) => {
+    const idCheck = uuidParamSchema.safeParse(req.params.id);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'ID item konten tidak valid.' });
+      return;
+    }
+    try {
+      const detail = await getContentItemDetail(req.session!.workspaceId, idCheck.data);
+      if (!detail || !detail.item.latest_post_id) {
+        res.status(404).json({ error: 'Item konten belum memiliki post publikasi untuk dicoba ulang.' });
+        return;
+      }
+      const out = await retryFailedTargetsOnly({
+        workspaceId: req.session!.workspaceId,
+        postId: detail.item.latest_post_id,
+      });
+      if (!out.ok) {
+        res.status(400).json({ error: out.error });
+        return;
+      }
+      res.json({
+        ok: true,
+        retriedCount: out.retriedJobIds.length,
+        retriedJobIds: out.retriedJobIds,
+        skippedPublishedCount: out.skippedPublishedCount,
+      });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal mengulang target yang gagal.');
+    }
+  });
+
+  router.post('/content-items/:id/send-telegram-card', async (req: AuthedRequest, res) => {
+    const idCheck = uuidParamSchema.safeParse(req.params.id);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'ID item konten tidak valid.' });
+      return;
+    }
+    const wsId = req.session!.workspaceId;
+    const requestedChatId = typeof req.body?.chatId === 'string' ? req.body.chatId.trim() : '';
+    const tgCfg = db
+      .prepare(`SELECT chat_id FROM telegram_configs WHERE workspace_id = ? LIMIT 1`)
+      .get(wsId) as { chat_id: string | null } | undefined;
+    const targetChatId = requestedChatId || tgCfg?.chat_id || '';
+    if (!targetChatId) {
+      res.status(400).json({ error: 'Chat ID Telegram belum dikonfigurasi pada halaman Integrasi.' });
+      return;
+    }
+    try {
+      const out = await sendInteractiveContentCard({
+        workspaceId: wsId,
+        contentItemId: idCheck.data,
+        chatId: targetChatId,
+      });
+      if (!out.ok) {
+        res.status(400).json({ error: out.error || 'Gagal mengirim kartu konten ke Telegram.' });
+        return;
+      }
+      res.json(out);
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal mengirim Kartu Konten Interaktif ke Telegram.');
+    }
+  });
+
+  // --- Partial Publish Retry (Per-Post, Failed Targets Only) ---
+  router.post('/posts/:postId/retry-failed', async (req: AuthedRequest, res) => {
+    const idCheck = uuidParamSchema.safeParse(req.params.postId);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'ID post tidak valid.' });
+      return;
+    }
+    try {
+      const out = await retryFailedTargetsOnly({
+        workspaceId: req.session!.workspaceId,
+        postId: idCheck.data,
+      });
+      if (!out.ok) {
+        res.status(400).json({ error: out.error });
+        return;
+      }
+      res.json({
+        ok: true,
+        retriedCount: out.retriedJobIds.length,
+        retriedJobIds: out.retriedJobIds,
+        skippedPublishedCount: out.skippedPublishedCount,
+      });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal mengulang target publikasi yang gagal.');
+    }
+  });
+
+  // --- Content Batches ---
+  router.get('/batches', async (req: AuthedRequest, res) => {
+    try {
+      const batches = await listContentBatches(req.session!.workspaceId, {
+        projectId: typeof req.query.projectId === 'string' ? req.query.projectId : undefined,
+        agentId: typeof req.query.agentId === 'string' ? req.query.agentId : undefined,
+      });
+      res.json({ batches });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal memuat daftar batch konten.');
+    }
+  });
+
+  router.post('/batches', async (req: AuthedRequest, res) => {
+    const schema = z.object({
+      name: z.string().min(1).max(160),
+      description: z.string().max(1500).optional(),
+      projectId: z.string().uuid().nullable().optional(),
+      agentId: z.string().uuid().nullable().optional(),
+      defaultAccountGroupId: z.string().uuid().nullable().optional(),
+      targetAccountIds: z.array(z.string().uuid()).optional(),
+      scheduleMode: z.enum(['now', 'scheduled', 'interval', 'draft']).optional(),
+      scheduleStartAt: z.string().nullable().optional(),
+      intervalMinutes: z.number().int().min(5).max(10080).optional(),
+      contentItemIds: z.array(z.string().uuid()).optional(),
+    });
+    const parsed = schema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Payload batch konten tidak valid.' });
+      return;
+    }
+    try {
+      const out = await createContentBatch({ workspaceId: req.session!.workspaceId, ...parsed.data });
+      if (!out.ok) {
+        res.status(out.status).json({ error: out.error });
+        return;
+      }
+      res.status(201).json({ ok: true, batch: out.batch });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal membuat batch konten.');
+    }
+  });
+
+  router.post('/batches/:id/items', async (req: AuthedRequest, res) => {
+    const idCheck = uuidParamSchema.safeParse(req.params.id);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'ID batch tidak valid.' });
+      return;
+    }
+    const schema = z.object({ contentItemIds: z.array(z.string().uuid()).min(1) });
+    const parsed = schema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'contentItemIds wajib berisi minimal satu item.' });
+      return;
+    }
+    try {
+      const assignedCount = await assignItemsToBatch(
+        req.session!.workspaceId,
+        idCheck.data,
+        parsed.data.contentItemIds
+      );
+      res.json({ ok: true, assignedCount });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal menambahkan item ke batch.');
+    }
+  });
+
+  const handleBatchApprovalPreview = async (req: AuthedRequest, res: Response) => {
+    const idCheck = uuidParamSchema.safeParse(req.params.id);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'ID batch tidak valid.' });
+      return;
+    }
+    const src = req.method === 'GET' ? req.query : req.body || {};
+    const modeRaw = typeof src.mode === 'string' ? src.mode : 'interval';
+    const mode = (['now', 'scheduled', 'interval'].includes(modeRaw) ? modeRaw : 'interval') as
+      | 'now'
+      | 'scheduled'
+      | 'interval';
+    const scheduleStartAt = typeof src.scheduleStartAt === 'string' ? src.scheduleStartAt : null;
+    const intervalMinutes = src.intervalMinutes ? Number(src.intervalMinutes) : undefined;
+    const targetAccountIds = Array.isArray(src.targetAccountIds)
+      ? (src.targetAccountIds as string[]).filter((s) => typeof s === 'string')
+      : undefined;
+
+    try {
+      const preview = await buildBatchApprovalPreview({
+        workspaceId: req.session!.workspaceId,
+        batchId: idCheck.data,
+        mode,
+        scheduleStartAt,
+        intervalMinutes,
+        targetAccountIds,
+      });
+      if (!preview) {
+        res.status(404).json({ error: 'Batch konten tidak ditemukan.' });
+        return;
+      }
+      res.json(preview);
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal membangun pratinjau persetujuan batch.');
+    }
+  };
+  router.get('/batches/:id/approval-preview', handleBatchApprovalPreview);
+  router.post('/batches/:id/approval-preview', handleBatchApprovalPreview);
+
+  router.post('/batches/:id/action', async (req: AuthedRequest, res) => {
+    const idCheck = uuidParamSchema.safeParse(req.params.id);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'ID batch tidak valid.' });
+      return;
+    }
+    const schema = z.object({
+      action: z.enum(['approve_review', 'publish_now', 'schedule_interval', 'cancel']),
+      scheduleStartAt: z.string().nullable().optional(),
+      intervalMinutes: z.number().int().min(5).max(10080).optional(),
+      targetAccountIds: z.array(z.string().uuid()).optional(),
+    });
+    const parsed = schema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Payload aksi batch tidak valid.' });
+      return;
+    }
+    try {
+      const out = await executeBatchAction({
+        workspaceId: req.session!.workspaceId,
+        batchId: idCheck.data,
+        action: parsed.data.action,
+        actorName: req.session!.email || 'Super Admin',
+        scheduleStartAt: parsed.data.scheduleStartAt ?? null,
+        intervalMinutes: parsed.data.intervalMinutes,
+        targetAccountIds: parsed.data.targetAccountIds,
+      });
+      if (!out.ok) {
+        res.status(out.status).json({ error: out.error });
+        return;
+      }
+      res.json(out);
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal mengeksekusi aksi batch.');
+    }
+  });
+
+  router.post('/batches/:id/approve-publish', async (req: AuthedRequest, res) => {
+    const idCheck = uuidParamSchema.safeParse(req.params.id);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'ID batch tidak valid.' });
+      return;
+    }
+    const mode = req.body?.mode === 'now' ? 'publish_now' : 'schedule_interval';
+    try {
+      const out = await executeBatchAction({
+        workspaceId: req.session!.workspaceId,
+        batchId: idCheck.data,
+        action: mode,
+        actorName: req.session!.email || 'Super Admin',
+        scheduleStartAt: typeof req.body?.scheduleStartAt === 'string' ? req.body.scheduleStartAt : null,
+        intervalMinutes: req.body?.intervalMinutes ? Number(req.body.intervalMinutes) : undefined,
+        targetAccountIds: Array.isArray(req.body?.targetAccountIds) ? req.body.targetAccountIds : undefined,
+      });
+      if (!out.ok) {
+        res.status(out.status).json({ error: out.error });
+        return;
+      }
+      res.json(out);
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal menyetujui publikasi batch.');
+    }
+  });
+
+  router.post('/batches/:id/cancel', async (req: AuthedRequest, res) => {
+    const idCheck = uuidParamSchema.safeParse(req.params.id);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'ID batch tidak valid.' });
+      return;
+    }
+    try {
+      const out = await executeBatchAction({
+        workspaceId: req.session!.workspaceId,
+        batchId: idCheck.data,
+        action: 'cancel',
+        actorName: req.session!.email || 'Super Admin',
+      });
+      if (!out.ok) {
+        res.status(out.status).json({ error: out.error });
+        return;
+      }
+      res.json(out);
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal membatalkan batch.');
+    }
+  });
+
+  // --- Content Calendar, Conflict Detection & Smart Slots ---
+  router.get('/calendar', async (req: AuthedRequest, res) => {
+    try {
+      const data = await getContentCalendarEvents(req.session!.workspaceId, {
+        from: typeof req.query.from === 'string' ? req.query.from : undefined,
+        to: typeof req.query.to === 'string' ? req.query.to : undefined,
+        agentId: typeof req.query.agentId === 'string' ? req.query.agentId : undefined,
+        projectId: typeof req.query.projectId === 'string' ? req.query.projectId : undefined,
+        batchId: typeof req.query.batchId === 'string' ? req.query.batchId : undefined,
+        platform: typeof req.query.platform === 'string' ? req.query.platform : undefined,
+        accountId: typeof req.query.accountId === 'string' ? req.query.accountId : undefined,
+        accountGroupId: typeof req.query.accountGroupId === 'string' ? req.query.accountGroupId : undefined,
+        status: typeof req.query.status === 'string' ? req.query.status : undefined,
+      });
+      res.json(data);
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal memuat kalender konten.');
+    }
+  });
+
+  const handleCalendarConflicts = (req: AuthedRequest, res: Response) => {
+    const src = req.method === 'GET' ? req.query : req.body || {};
+    const accountIds = Array.isArray(src.accountIds)
+      ? (src.accountIds as string[]).filter(Boolean)
+      : typeof src.accountIds === 'string'
+        ? src.accountIds.split(',').filter(Boolean)
+        : [];
+    const scheduledAt = typeof src.scheduledAt === 'string' ? src.scheduledAt : nowIso();
+    const conflicts = detectScheduleConflicts({
+      workspaceId: req.session!.workspaceId,
+      accountIds,
+      scheduledAt,
+      windowMinutes: src.windowMinutes ? Number(src.windowMinutes) : 30,
+      excludeContentItemId: typeof src.excludeContentItemId === 'string' ? src.excludeContentItemId : null,
+    });
+    res.json({ conflicts });
+  };
+  router.get('/calendar/conflicts', handleCalendarConflicts);
+  router.post('/calendar/conflicts', handleCalendarConflicts);
+
+  const handleCalendarSmartSlots = (req: AuthedRequest, res: Response) => {
+    const src = req.method === 'GET' ? req.query : req.body || {};
+    const accountIds = Array.isArray(src.accountIds)
+      ? (src.accountIds as string[]).filter(Boolean)
+      : typeof src.accountIds === 'string'
+        ? src.accountIds.split(',').filter(Boolean)
+        : [];
+    const count = Math.min(10, Math.max(1, Number(src.count || 5)));
+    const intervalMinutes = Math.min(720, Math.max(15, Number(src.minGapMinutes || src.intervalMinutes || 60)));
+    const slots = suggestSmartSlots({
+      workspaceId: req.session!.workspaceId,
+      accountIds,
+      count,
+      intervalMinutes,
+      startFromIso: typeof src.startFromIso === 'string' ? src.startFromIso : undefined,
+    });
+    res.json({
+      slots,
+      disclaimer:
+        'Saran slot dihitung dari kekosongan jadwal antrean lokal & riwayat jam terbit workspace — bukan prediksi algoritma platform sosial.',
+    });
+  };
+  router.get('/calendar/smart-slots', handleCalendarSmartSlots);
+  router.post('/calendar/smart-slots', handleCalendarSmartSlots);
+
+  router.post('/calendar/reschedule', async (req: AuthedRequest, res) => {
+    const schema = z.object({
+      jobId: z.string().uuid(),
+      scheduledFor: z.string().min(10),
+    });
+    const parsed = schema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'jobId dan scheduledFor wajib diisi.' });
+      return;
+    }
+    const wsId = req.session!.workspaceId;
+    const parsedDate = new Date(parsed.data.scheduledFor);
+    if (Number.isNaN(parsedDate.getTime()) || parsedDate.getTime() <= Date.now()) {
+      res.status(400).json({ error: 'Waktu penjadwalan ulang harus berada di masa depan.' });
+      return;
+    }
+    const nextIso = parsedDate.toISOString();
+    const job = db
+      .prepare(
+        `SELECT id, post_id, social_account_id, status FROM publish_jobs
+         WHERE workspace_id = ? AND id = ? LIMIT 1`
+      )
+      .get(wsId, parsed.data.jobId) as
+      | { id: string; post_id: string; social_account_id: string; status: string }
+      | undefined;
+
+    if (!job) {
+      res.status(404).json({ error: 'Tugas publikasi tidak ditemukan.' });
+      return;
+    }
+    if (!['Scheduled', 'Queued', 'Retry Scheduled', 'Draft'].includes(job.status)) {
+      res.status(409).json({
+        error: `Tugas dengan status "${job.status}" tidak dapat dijadwalkan ulang.`,
+      });
+      return;
+    }
+
+    const ts = nowIso();
+    db.prepare(
+      `UPDATE publish_jobs SET status = 'Scheduled', scheduled_for = ?, updated_at = ?
+       WHERE workspace_id = ? AND id = ?`
+    ).run(nextIso, ts, wsId, job.id);
+
+    try {
+      await syncPublishJobRowAuthoritative(job.id);
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal menyimpan jadwal baru ke Supabase.');
+      return;
+    }
+
+    const conflicts = detectScheduleConflicts({
+      workspaceId: wsId,
+      accountIds: [job.social_account_id],
+      scheduledAt: nextIso,
+      excludePostId: job.post_id,
+    });
+
+    res.json({ ok: true, jobId: job.id, scheduledFor: nextIso, conflicts });
+  });
+
+  // --- Production Monitor ---
+  router.get('/production/monitor', async (req: AuthedRequest, res) => {
+    try {
+      const snapshot = await getProductionMonitorSnapshot(req.session!.workspaceId, {
+        agentId: typeof req.query.agentId === 'string' ? req.query.agentId : undefined,
+        status: typeof req.query.status === 'string' ? req.query.status : undefined,
+      });
+      res.json(snapshot);
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal memuat snapshot Production Monitor.');
     }
   });
 

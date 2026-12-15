@@ -97,6 +97,11 @@ export interface MediaLibraryQueryOptions {
   dateTo?: string;
   sizeFilter?: 'all' | 'small' | 'medium' | 'large';
   sortBy?: 'created_desc' | 'created_asc' | 'size_desc' | 'size_asc' | 'title_asc';
+  projectId?: string;
+  batchId?: string;
+  versionFilter?: 'all' | 'latest_only' | 'old_versions';
+  reviewStatus?: 'all' | 'pending' | 'approved' | 'changes_requested';
+  duplicatesOnly?: boolean;
   page?: number;
   pageSize?: number;
 }
@@ -163,6 +168,20 @@ export interface MediaLibraryItemDTO {
   deleteBlockedReason: string | null;
   eligibleForCleanup: boolean;
   platformSummaries: MediaLibraryPlatformSummary[];
+  // Phase 4 Smart Media Library fields
+  projectId?: string | null;
+  projectName?: string | null;
+  batchId?: string | null;
+  batchName?: string | null;
+  contentItemId?: string | null;
+  contentItemTitle?: string | null;
+  reviewStatus?: 'pending' | 'approved' | 'changes_requested' | null;
+  versionNumber?: number | null;
+  versionCount?: number;
+  isCurrentVersion?: boolean;
+  isDuplicate?: boolean;
+  duplicateGroupCount?: number;
+  protectedReasons?: string[];
 }
 
 export interface MediaStorageStatsDTO {
@@ -683,6 +702,74 @@ export async function safeDeleteMediaAsset(params: {
     };
   }
 
+  // Phase 4 protection guards: block deletion if referenced by pending approval, active revision, or active pipeline item
+  const phase4BlockReasons: string[] = [];
+  try {
+    const pendingApproval = db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM telegram_publishing_approvals
+         WHERE workspace_id = ? AND media_asset_id = ? AND status IN ('pending', 'processing')`
+      )
+      .get(workspaceId, mediaAssetId) as { cnt: number } | undefined;
+    if ((pendingApproval?.cnt || 0) > 0) {
+      phase4BlockReasons.push('menunggu persetujuan publikasi Telegram');
+    }
+  } catch {
+    // Table may not exist yet
+  }
+  try {
+    const activeRevision = db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM content_revisions
+         WHERE workspace_id = ? AND source_media_asset_id = ? AND status IN ('requested', 'queued', 'in_progress')`
+      )
+      .get(workspaceId, mediaAssetId) as { cnt: number } | undefined;
+    if ((activeRevision?.cnt || 0) > 0) {
+      phase4BlockReasons.push('sedang dalam proses revisi AI Agent');
+    }
+  } catch {
+    // Table may not exist yet
+  }
+  try {
+    const activeContent = db
+      .prepare(
+        `SELECT title, pipeline_stage FROM content_items
+         WHERE workspace_id = ? AND current_media_asset_id = ? AND archived_at IS NULL
+           AND pipeline_stage IN ('in_review', 'revision_requested', 'approved', 'scheduled', 'publishing')
+         LIMIT 1`
+      )
+      .get(workspaceId, mediaAssetId) as { title: string; pipeline_stage: string } | undefined;
+    if (activeContent) {
+      phase4BlockReasons.push(`menjadi versi aktif item konten "${activeContent.title}" (${activeContent.pipeline_stage})`);
+    }
+  } catch {
+    // Table may not exist yet
+  }
+
+  if (phase4BlockReasons.length > 0) {
+    const message = `Video "${asset.title || asset.original_filename}" dilindungi dan tidak dapat dihapus karena ${phase4BlockReasons.join('; ')}.`;
+    await recordMediaAuditLog({
+      workspaceId,
+      mediaAssetId,
+      actorId,
+      actorType,
+      action: 'delete_blocked',
+      status: 'blocked',
+      summary: message,
+      details: { reason, phase4BlockReasons },
+    });
+    return {
+      ok: false,
+      deleted: false,
+      alreadyDeleted: false,
+      blocked: true,
+      partialFailure: false,
+      mediaAssetId,
+      message,
+      blockingJobs: [],
+    };
+  }
+
   const prevMeta = parseMetadataObj(asset.metadata_json);
 
   // Step 1: Verify deletion from Cloudflare R2 / local storage BEFORE marking database as deleted
@@ -989,6 +1076,160 @@ export async function getMediaLibraryData(params: {
     jobsByAsset.set(j.media_asset_id, list);
   }
 
+  // Phase 4 enrichment maps: content items, versions, pending approvals, active revisions, SHA-256 duplicates
+  const duplicateHashCounts = new Map<string, number>();
+  for (const row of assetRows) {
+    const isDel = Boolean(row.deleted_at || row.status === 'deleted' || row.storage_status === 'deleted');
+    const hash = (row.sha256_hash || '').trim();
+    if (!isDel && hash) {
+      duplicateHashCounts.set(hash, (duplicateHashCounts.get(hash) || 0) + 1);
+    }
+  }
+
+  interface Phase4AssetLink {
+    contentItemId: string;
+    contentItemTitle: string;
+    projectId: string | null;
+    projectName: string | null;
+    batchId: string | null;
+    batchName: string | null;
+    reviewStatus: 'pending' | 'approved' | 'changes_requested' | null;
+    pipelineStage: string;
+    versionNumber: number | null;
+    versionCount: number;
+    isCurrentVersion: boolean;
+  }
+
+  const phase4LinkByAsset = new Map<string, Phase4AssetLink>();
+  const pendingApprovalAssetSet = new Set<string>();
+  const activeRevisionAssetSet = new Set<string>();
+
+  try {
+    const versionCounts = new Map<string, number>();
+    const mvRows = db
+      .prepare(
+        `SELECT mv.media_asset_id, mv.content_item_id, mv.version_number, mv.is_current,
+                ci.title AS content_title, ci.project_id, ci.batch_id, ci.review_status, ci.pipeline_stage,
+                ci.archived_at AS ci_archived_at,
+                cp.name AS project_name, cb.name AS batch_name
+         FROM media_versions mv
+         JOIN content_items ci ON ci.id = mv.content_item_id
+         LEFT JOIN content_projects cp ON cp.id = ci.project_id
+         LEFT JOIN content_batches cb ON cb.id = ci.batch_id
+         WHERE mv.workspace_id = ?
+         ORDER BY mv.is_current DESC, mv.version_number DESC`
+      )
+      .all(workspaceId) as Array<{
+      media_asset_id: string;
+      content_item_id: string;
+      version_number: number;
+      is_current: number;
+      content_title: string;
+      project_id: string | null;
+      batch_id: string | null;
+      review_status: string | null;
+      pipeline_stage: string;
+      ci_archived_at: string | null;
+      project_name: string | null;
+      batch_name: string | null;
+    }>;
+
+    for (const r of mvRows) {
+      versionCounts.set(r.content_item_id, (versionCounts.get(r.content_item_id) || 0) + 1);
+    }
+    for (const r of mvRows) {
+      if (!phase4LinkByAsset.has(r.media_asset_id)) {
+        phase4LinkByAsset.set(r.media_asset_id, {
+          contentItemId: r.content_item_id,
+          contentItemTitle: r.content_title,
+          projectId: r.project_id,
+          projectName: r.project_name,
+          batchId: r.batch_id,
+          batchName: r.batch_name,
+          reviewStatus:
+            r.review_status === 'approved' || r.review_status === 'changes_requested' || r.review_status === 'pending'
+              ? r.review_status
+              : null,
+          pipelineStage: r.ci_archived_at ? 'archived' : r.pipeline_stage,
+          versionNumber: Number(r.version_number || 1),
+          versionCount: versionCounts.get(r.content_item_id) || 1,
+          isCurrentVersion: Boolean(r.is_current),
+        });
+      }
+    }
+
+    // Fallback for content_items referencing current_media_asset_id without media_versions row
+    const ciRows = db
+      .prepare(
+        `SELECT ci.id, ci.title, ci.current_media_asset_id, ci.current_version_number,
+                ci.project_id, ci.batch_id, ci.review_status, ci.pipeline_stage, ci.archived_at,
+                cp.name AS project_name, cb.name AS batch_name
+         FROM content_items ci
+         LEFT JOIN content_projects cp ON cp.id = ci.project_id
+         LEFT JOIN content_batches cb ON cb.id = ci.batch_id
+         WHERE ci.workspace_id = ? AND ci.current_media_asset_id IS NOT NULL`
+      )
+      .all(workspaceId) as Array<{
+      id: string;
+      title: string;
+      current_media_asset_id: string;
+      current_version_number: number;
+      project_id: string | null;
+      batch_id: string | null;
+      review_status: string | null;
+      pipeline_stage: string;
+      archived_at: string | null;
+      project_name: string | null;
+      batch_name: string | null;
+    }>;
+    for (const ci of ciRows) {
+      if (!phase4LinkByAsset.has(ci.current_media_asset_id)) {
+        phase4LinkByAsset.set(ci.current_media_asset_id, {
+          contentItemId: ci.id,
+          contentItemTitle: ci.title,
+          projectId: ci.project_id,
+          projectName: ci.project_name,
+          batchId: ci.batch_id,
+          batchName: ci.batch_name,
+          reviewStatus:
+            ci.review_status === 'approved' || ci.review_status === 'changes_requested' || ci.review_status === 'pending'
+              ? ci.review_status
+              : null,
+          pipelineStage: ci.archived_at ? 'archived' : ci.pipeline_stage,
+          versionNumber: Number(ci.current_version_number || 1),
+          versionCount: versionCounts.get(ci.id) || 1,
+          isCurrentVersion: true,
+        });
+      }
+    }
+  } catch {
+    // Phase 4 tables may not be hydrated yet
+  }
+
+  try {
+    const appRows = db
+      .prepare(
+        `SELECT DISTINCT media_asset_id FROM telegram_publishing_approvals
+         WHERE workspace_id = ? AND status IN ('pending', 'processing')`
+      )
+      .all(workspaceId) as Array<{ media_asset_id: string }>;
+    for (const r of appRows) pendingApprovalAssetSet.add(r.media_asset_id);
+  } catch {
+    // ignore
+  }
+
+  try {
+    const revRows = db
+      .prepare(
+        `SELECT DISTINCT source_media_asset_id FROM content_revisions
+         WHERE workspace_id = ? AND source_media_asset_id IS NOT NULL AND status IN ('requested', 'queued', 'in_progress')`
+      )
+      .all(workspaceId) as Array<{ source_media_asset_id: string }>;
+    for (const r of revRows) activeRevisionAssetSet.add(r.source_media_asset_id);
+  } catch {
+    // ignore
+  }
+
   let totalBytes = 0;
   let totalActiveFiles = 0;
   let museBytes = 0;
@@ -1122,13 +1363,35 @@ export async function getMediaLibraryData(params: {
       publicationStatus = 'failed';
     }
 
+    const phase4Link = phase4LinkByAsset.get(row.id) || null;
+    const protectedReasons: string[] = [];
+    if (activeJobCount > 0) {
+      protectedReasons.push(`Dipakai ${activeJobCount} tugas publikasi aktif/terjadwal`);
+    }
+    if (pendingApprovalAssetSet.has(row.id)) {
+      protectedReasons.push('Menunggu persetujuan publikasi Telegram');
+    }
+    if (activeRevisionAssetSet.has(row.id)) {
+      protectedReasons.push('Dalam proses revisi AI Agent');
+    }
+    if (
+      phase4Link &&
+      phase4Link.isCurrentVersion &&
+      ['in_review', 'revision_requested', 'approved', 'scheduled', 'publishing'].includes(phase4Link.pipelineStage)
+    ) {
+      protectedReasons.push(`Versi aktif konten "${phase4Link.contentItemTitle}"`);
+    }
+
+    const dupCount = (row.sha256_hash || '').trim() ? duplicateHashCounts.get(row.sha256_hash.trim()) || 1 : 1;
+    const isDuplicate = dupCount > 1;
+
     const protectFromAutoDelete = Boolean(row.protect_from_auto_delete);
-    const canDelete = storageStatus !== 'deleted' && activeJobCount === 0;
+    const canDelete = storageStatus !== 'deleted' && protectedReasons.length === 0;
     const deleteBlockedReason =
       storageStatus === 'deleted'
         ? 'File sudah dihapus dari penyimpanan.'
-        : activeJobCount > 0
-          ? `Sedang digunakan oleh ${activeJobCount} tugas publikasi aktif/terjadwal.`
+        : protectedReasons.length > 0
+          ? protectedReasons.join(' • ')
           : null;
 
     const isExpiredByRetention = Boolean(row.expires_at && row.expires_at <= nowStr);
@@ -1138,7 +1401,7 @@ export async function getMediaLibraryData(params: {
       isActiveInStorage &&
       storageStatus === 'available' &&
       !protectFromAutoDelete &&
-      activeJobCount === 0 &&
+      protectedReasons.length === 0 &&
       (isExpiredByRetention || allPublishedNoFailures);
 
     if (isActiveInStorage) {
@@ -1222,6 +1485,19 @@ export async function getMediaLibraryData(params: {
       deleteBlockedReason,
       eligibleForCleanup,
       platformSummaries: Array.from(latestByAccount.values()),
+      projectId: phase4Link?.projectId ?? null,
+      projectName: phase4Link?.projectName ?? null,
+      batchId: phase4Link?.batchId ?? null,
+      batchName: phase4Link?.batchName ?? null,
+      contentItemId: phase4Link?.contentItemId ?? null,
+      contentItemTitle: phase4Link?.contentItemTitle ?? null,
+      reviewStatus: phase4Link?.reviewStatus ?? null,
+      versionNumber: phase4Link?.versionNumber ?? null,
+      versionCount: phase4Link?.versionCount ?? 0,
+      isCurrentVersion: phase4Link ? phase4Link.isCurrentVersion : true,
+      isDuplicate,
+      duplicateGroupCount: dupCount,
+      protectedReasons,
     });
   }
 
@@ -1310,6 +1586,33 @@ export async function getMediaLibraryData(params: {
     );
   } else if (query.sizeFilter === 'large') {
     filtered = filtered.filter((i) => i.fileSizeBytes > 100 * 1024 * 1024);
+  }
+
+  // Phase 4 Smart Media Library filters
+  if (query.projectId && query.projectId !== 'all') {
+    if (query.projectId === 'unassigned') {
+      filtered = filtered.filter((i) => !i.projectId);
+    } else {
+      filtered = filtered.filter((i) => i.projectId === query.projectId);
+    }
+  }
+  if (query.batchId && query.batchId !== 'all') {
+    if (query.batchId === 'unassigned') {
+      filtered = filtered.filter((i) => !i.batchId);
+    } else {
+      filtered = filtered.filter((i) => i.batchId === query.batchId);
+    }
+  }
+  if (query.versionFilter === 'latest_only') {
+    filtered = filtered.filter((i) => i.isCurrentVersion !== false);
+  } else if (query.versionFilter === 'old_versions') {
+    filtered = filtered.filter((i) => Boolean(i.contentItemId) && i.isCurrentVersion === false);
+  }
+  if (query.reviewStatus && query.reviewStatus !== 'all') {
+    filtered = filtered.filter((i) => i.reviewStatus === query.reviewStatus);
+  }
+  if (query.duplicatesOnly) {
+    filtered = filtered.filter((i) => Boolean(i.isDuplicate));
   }
 
   // Sort

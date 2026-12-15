@@ -10,6 +10,7 @@ import type {
   InfraStatus,
   InfraTestResponse,
   MediaAssetItem,
+  Phase4FeatureFlags,
   R2CorsRule,
   SupabaseSyncResult,
   SyncParityReport,
@@ -46,6 +47,14 @@ export function SettingsPage({
   const [loading, setLoading] = useState(true);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [phase4Flags, setPhase4Flags] = useState<Phase4FeatureFlags>({
+    contentPipeline: true,
+    interactiveContentCards: true,
+    revisionWorkflow: true,
+    batchPublishing: true,
+    contentCalendar: true,
+  });
+  const [savingPhase4Flags, setSavingPhase4Flags] = useState(false);
 
   const loadAll = async () => {
     setLoading(true);
@@ -89,6 +98,11 @@ export function SettingsPage({
       if (medRes.status === 'fulfilled') {
         setMedia(Array.isArray(medRes.value?.media) ? medRes.value.media : []);
       }
+      apiRequest<{ flags?: Phase4FeatureFlags }>('/api/settings/phase4-flags')
+        .then((res) => {
+          if (res?.flags) setPhase4Flags(res.flags);
+        })
+        .catch(() => undefined);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal memuat pengaturan.');
     } finally {
@@ -128,6 +142,24 @@ export function SettingsPage({
       setNotice('Pengaturan workspace berhasil disimpan.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal menyimpan pengaturan.');
+    }
+  };
+
+  const handleSavePhase4Flags = async () => {
+    setSavingPhase4Flags(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiRequest<{ ok: boolean; flags: Phase4FeatureFlags }>('/api/settings/phase4-flags', {
+        method: 'PUT',
+        body: JSON.stringify(phase4Flags),
+      });
+      if (res?.flags) setPhase4Flags(res.flags);
+      setNotice('Pengaturan fitur Control Center (Phase 4) berhasil disimpan.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Gagal menyimpan pengaturan Phase 4.');
+    } finally {
+      setSavingPhase4Flags(false);
     }
   };
 
@@ -471,6 +503,74 @@ export function SettingsPage({
           </button>
         </div>
       </form>
+
+      {/* Phase 4 Control Center Feature Flags */}
+      <div className="p-5 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-semibold">Fitur Control Center Produksi Konten (Phase 4)</h2>
+            <p className="text-xs text-zinc-500 mt-0.5">
+              Aktifkan atau nonaktifkan fitur Phase 4 secara independen tanpa mengganggu workflow Phase 1–3 yang berjalan.
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={savingPhase4Flags}
+            onClick={() => void handleSavePhase4Flags()}
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-yellow-400 hover:bg-yellow-300 text-zinc-950 disabled:opacity-50 shrink-0"
+          >
+            <Save className="w-3.5 h-3.5" />
+            <span>{savingPhase4Flags ? 'Menyimpan...' : 'Simpan Pengaturan Phase 4'}</span>
+          </button>
+        </div>
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5 text-xs">
+          {(
+            [
+              {
+                key: 'contentPipeline',
+                label: 'Pipeline Konten & Proyek',
+                desc: 'Papan Kanban produksi, proyek, dan versi media v1/v2/v3.',
+              },
+              {
+                key: 'interactiveContentCards',
+                label: 'Kartu Konten Interaktif Telegram',
+                desc: 'Kirim kartu review interaktif + tombol aksi saat agen selesai.',
+              },
+              {
+                key: 'revisionWorkflow',
+                label: 'Alur Revisi Terstruktur',
+                desc: 'Kirim revisi terhubung versi media ke antrean tugas AI Agent.',
+              },
+              {
+                key: 'batchPublishing',
+                label: 'Publikasi Batch & Interval',
+                desc: 'Kelompokkan beberapa konten untuk review & jadwal berjeda.',
+              },
+              {
+                key: 'contentCalendar',
+                label: 'Kalender Konten & Deteksi Konflik',
+                desc: 'Tampilan kalender, drag-reschedule, dan saran slot kosong.',
+              },
+            ] as Array<{ key: keyof Phase4FeatureFlags; label: string; desc: string }>
+          ).map((item) => (
+            <label
+              key={item.key}
+              className="flex items-start gap-2.5 p-3 rounded-lg bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 cursor-pointer"
+            >
+              <input
+                type="checkbox"
+                checked={phase4Flags[item.key]}
+                onChange={(e) => setPhase4Flags((prev) => ({ ...prev, [item.key]: e.target.checked }))}
+                className="mt-0.5"
+              />
+              <span className="space-y-0.5">
+                <span className="block font-medium text-zinc-900 dark:text-zinc-100">{item.label}</span>
+                <span className="block text-[11px] text-zinc-500">{item.desc}</span>
+              </span>
+            </label>
+          ))}
+        </div>
+      </div>
 
       {/* API Key Management */}
       <div className="p-5 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800">

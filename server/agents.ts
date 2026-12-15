@@ -29,6 +29,10 @@ export interface AiAgentRecord {
   agent_type: AiAgentType;
   avatar_icon: string;
   is_enabled: boolean;
+  is_paused: boolean;
+  paused_at: string | null;
+  pause_reason: string | null;
+  capabilities: Record<string, boolean>;
   connection_status: AgentConnectionStatus;
   allowed_group_ids: string[];
   allowed_account_ids: string[];
@@ -170,6 +174,16 @@ function normalizeAgentRow(raw: Record<string, unknown>): AiAgentRecord {
     ? (rawType as AiAgentType)
     : 'custom_agent';
 
+  const rawCaps = safeJsonObject(raw.capabilities ?? raw.capabilities_json);
+  const capabilities: Record<string, boolean> = {
+    revision: Boolean(rawCaps.revision),
+    batch: Boolean(rawCaps.batch),
+    usage_metrics: Boolean(rawCaps.usage_metrics),
+  };
+  for (const [k, v] of Object.entries(rawCaps)) {
+    if (typeof v === 'boolean') capabilities[k] = v;
+  }
+
   return {
     id: String(raw.id),
     workspace_id: String(raw.workspace_id),
@@ -179,6 +193,10 @@ function normalizeAgentRow(raw: Record<string, unknown>): AiAgentRecord {
     agent_type: agentType,
     avatar_icon: String(raw.avatar_icon || 'bot'),
     is_enabled: isEnabled,
+    is_paused: raw.is_paused === true || raw.is_paused === 1,
+    paused_at: normalizeUtcIso(raw.paused_at),
+    pause_reason: typeof raw.pause_reason === 'string' && raw.pause_reason.trim() ? raw.pause_reason : null,
+    capabilities,
     connection_status: computeAgentConnectionStatus({
       isEnabled,
       archivedAt,
@@ -728,6 +746,10 @@ export async function createWorkspaceAgent(params: {
     agent_type: agentType,
     avatar_icon: (params.avatarIcon || 'bot').trim() || 'bot',
     is_enabled: params.isEnabled !== false,
+    is_paused: false,
+    paused_at: null,
+    pause_reason: null,
+    capabilities: {},
     connection_status: params.isEnabled === false ? 'disabled' : 'never_connected',
     allowed_group_ids: allowedGroupIds,
     allowed_account_ids: allowedAccountIds,
@@ -1371,3 +1393,179 @@ export async function getWorkspaceAgentDetail(params: {
 export function sanitizeAgentError(err: unknown, fallback: string): string {
   return sanitizeSupabaseErrorMessage(err instanceof Error ? err.message : fallback, fallback);
 }
+
+export async function pauseWorkspaceAgent(params: {
+  workspaceId: string;
+  agentId: string;
+  reason?: string | null;
+}): Promise<AgentOperationResult<{ agent: AiAgentSummaryDTO }>> {
+  await refreshAgentsFromSupabase(params.workspaceId).catch(() => undefined);
+  const existing = getLocalAgentById(params.workspaceId, params.agentId);
+  if (!existing || existing.archived_at) {
+    return {
+      ok: false,
+      httpStatus: 404,
+      error: 'AI Agent tidak ditemukan pada workspace ini.',
+      errorCode: 'AGENT_NOT_FOUND',
+      errorCategory: 'not_found',
+    };
+  }
+  const ts = nowIso();
+  const reason = (params.reason || '').trim() || 'Dijeda sementara oleh Super Admin';
+  const admin = createSupabaseAdminClient();
+  if (admin) {
+    const { data, error } = await admin
+      .from('ai_agents')
+      .update({
+        is_paused: true,
+        paused_at: ts,
+        pause_reason: reason,
+        updated_at: ts,
+      })
+      .eq('workspace_id', params.workspaceId)
+      .eq('id', params.agentId)
+      .select('*')
+      .maybeSingle();
+    if (error && !/is_paused|pause_reason/i.test(error.message || '')) {
+      return {
+        ok: false,
+        httpStatus: 503,
+        error: `Gagal menjeda AI Agent di Supabase: ${sanitizeSupabaseErrorMessage(error.message)}`,
+        errorCode: 'SUPABASE_PERSISTENCE_ERROR',
+        errorCategory: 'database',
+      };
+    }
+    if (data) {
+      db.exec('PRAGMA foreign_keys = OFF;');
+      try {
+        hydrateAiAgentRowLocally(data as Record<string, unknown>, ts);
+      } finally {
+        db.exec('PRAGMA foreign_keys = ON;');
+      }
+    }
+  }
+  db.prepare(
+    `UPDATE ai_agents SET is_paused = 1, paused_at = ?, pause_reason = ?, updated_at = ? WHERE workspace_id = ? AND id = ?`
+  ).run(ts, reason, ts, params.workspaceId, params.agentId);
+
+  const updated = getLocalAgentById(params.workspaceId, params.agentId)!;
+  return { ok: true, agent: enrichAgentSummary(params.workspaceId, updated) };
+}
+
+export async function resumeWorkspaceAgent(params: {
+  workspaceId: string;
+  agentId: string;
+}): Promise<AgentOperationResult<{ agent: AiAgentSummaryDTO }>> {
+  await refreshAgentsFromSupabase(params.workspaceId).catch(() => undefined);
+  const existing = getLocalAgentById(params.workspaceId, params.agentId);
+  if (!existing || existing.archived_at) {
+    return {
+      ok: false,
+      httpStatus: 404,
+      error: 'AI Agent tidak ditemukan pada workspace ini.',
+      errorCode: 'AGENT_NOT_FOUND',
+      errorCategory: 'not_found',
+    };
+  }
+  const ts = nowIso();
+  const admin = createSupabaseAdminClient();
+  if (admin) {
+    const { data, error } = await admin
+      .from('ai_agents')
+      .update({
+        is_paused: false,
+        paused_at: null,
+        pause_reason: null,
+        updated_at: ts,
+      })
+      .eq('workspace_id', params.workspaceId)
+      .eq('id', params.agentId)
+      .select('*')
+      .maybeSingle();
+    if (error && !/is_paused|pause_reason/i.test(error.message || '')) {
+      return {
+        ok: false,
+        httpStatus: 503,
+        error: `Gagal melanjutkan AI Agent di Supabase: ${sanitizeSupabaseErrorMessage(error.message)}`,
+        errorCode: 'SUPABASE_PERSISTENCE_ERROR',
+        errorCategory: 'database',
+      };
+    }
+    if (data) {
+      db.exec('PRAGMA foreign_keys = OFF;');
+      try {
+        hydrateAiAgentRowLocally(data as Record<string, unknown>, ts);
+      } finally {
+        db.exec('PRAGMA foreign_keys = ON;');
+      }
+    }
+  }
+  db.prepare(
+    `UPDATE ai_agents SET is_paused = 0, paused_at = NULL, pause_reason = NULL, updated_at = ? WHERE workspace_id = ? AND id = ?`
+  ).run(ts, params.workspaceId, params.agentId);
+
+  const updated = getLocalAgentById(params.workspaceId, params.agentId)!;
+  return { ok: true, agent: enrichAgentSummary(params.workspaceId, updated) };
+}
+
+export async function updateAgentCapabilities(params: {
+  workspaceId: string;
+  agentId: string;
+  capabilities: Record<string, boolean>;
+}): Promise<AgentOperationResult<{ agent: AiAgentSummaryDTO }>> {
+  await refreshAgentsFromSupabase(params.workspaceId).catch(() => undefined);
+  const existing = getLocalAgentById(params.workspaceId, params.agentId);
+  if (!existing || existing.archived_at) {
+    return {
+      ok: false,
+      httpStatus: 404,
+      error: 'AI Agent tidak ditemukan pada workspace ini.',
+      errorCode: 'AGENT_NOT_FOUND',
+      errorCategory: 'not_found',
+    };
+  }
+  const merged: Record<string, boolean> = {
+    ...existing.capabilities,
+  };
+  for (const [k, v] of Object.entries(params.capabilities)) {
+    if (typeof v === 'boolean') merged[k] = v;
+  }
+  const ts = nowIso();
+  const admin = createSupabaseAdminClient();
+  if (admin) {
+    const { data, error } = await admin
+      .from('ai_agents')
+      .update({
+        capabilities: merged,
+        updated_at: ts,
+      })
+      .eq('workspace_id', params.workspaceId)
+      .eq('id', params.agentId)
+      .select('*')
+      .maybeSingle();
+    if (error && !/capabilities/i.test(error.message || '')) {
+      return {
+        ok: false,
+        httpStatus: 503,
+        error: `Gagal memperbarui kapabilitas AI Agent di Supabase: ${sanitizeSupabaseErrorMessage(error.message)}`,
+        errorCode: 'SUPABASE_PERSISTENCE_ERROR',
+        errorCategory: 'database',
+      };
+    }
+    if (data) {
+      db.exec('PRAGMA foreign_keys = OFF;');
+      try {
+        hydrateAiAgentRowLocally(data as Record<string, unknown>, ts);
+      } finally {
+        db.exec('PRAGMA foreign_keys = ON;');
+      }
+    }
+  }
+  db.prepare(
+    `UPDATE ai_agents SET capabilities_json = ?, updated_at = ? WHERE workspace_id = ? AND id = ?`
+  ).run(JSON.stringify(merged), ts, params.workspaceId, params.agentId);
+
+  const updated = getLocalAgentById(params.workspaceId, params.agentId)!;
+  return { ok: true, agent: enrichAgentSummary(params.workspaceId, updated) };
+}
+

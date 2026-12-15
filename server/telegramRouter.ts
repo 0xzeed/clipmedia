@@ -39,10 +39,17 @@ import {
   type TelegramPublishingApprovalRecord,
 } from './agentTasks.ts';
 import { getTemporaryDownloadUrl } from './storage.ts';
+import {
+  handlePhase4PendingTextInput,
+  handlePhase4TelegramCallback,
+} from './telegramContentCards.ts';
 
 type RouterTelegramMethod =
   | 'sendMessage'
   | 'editMessageText'
+  | 'editMessageCaption'
+  | 'sendVideo'
+  | 'sendPhoto'
   | 'answerCallbackQuery'
   | 'setWebhook'
   | 'deleteWebhook'
@@ -94,7 +101,7 @@ export interface TelegramRouterPublicConfig {
   updatedAt: string | null;
 }
 
-interface InlineButton {
+export interface InlineButton {
   text: string;
   callback_data?: string;
   url?: string;
@@ -846,6 +853,91 @@ export async function editRouterTelegramMessage(params: {
   return { ok: res.ok, error: res.description };
 }
 
+export async function editRouterTelegramCaption(params: {
+  workspaceId: string;
+  chatId: string;
+  messageId: number;
+  caption: string;
+  inlineKeyboard?: InlineButton[][];
+}): Promise<{ ok: boolean; error?: string }> {
+  const bot = await getWorkspaceTelegramBotTokenAuthoritative(params.workspaceId);
+  if (!bot.botToken) return { ok: false, error: 'Bot Token Telegram belum dikonfigurasi.' };
+
+  const payload: Record<string, unknown> = {
+    chat_id: params.chatId,
+    message_id: params.messageId,
+    caption: params.caption.slice(0, 1020),
+    parse_mode: 'HTML',
+  };
+  if (params.inlineKeyboard) {
+    payload.reply_markup = { inline_keyboard: params.inlineKeyboard };
+  }
+  const res = await callRouterTelegramApi(bot.botToken, 'editMessageCaption', payload);
+  if (!res.ok && res.description && /message is not modified/i.test(res.description)) {
+    return { ok: true };
+  }
+  return { ok: res.ok, error: res.description };
+}
+
+export async function sendRouterTelegramVideo(params: {
+  workspaceId: string;
+  chatId: string;
+  videoUrl: string;
+  caption?: string;
+  inlineKeyboard?: InlineButton[][];
+  replyToMessageId?: number | null;
+}): Promise<{ ok: boolean; messageId?: number; error?: string }> {
+  const bot = await getWorkspaceTelegramBotTokenAuthoritative(params.workspaceId);
+  if (!bot.botToken) return { ok: false, error: 'Bot Token Telegram belum dikonfigurasi.' };
+
+  const payload: Record<string, unknown> = {
+    chat_id: params.chatId,
+    video: params.videoUrl,
+    supports_streaming: true,
+    parse_mode: 'HTML',
+  };
+  if (params.caption) payload.caption = params.caption.slice(0, 1020);
+  if (params.replyToMessageId) payload.reply_to_message_id = params.replyToMessageId;
+  if (params.inlineKeyboard && params.inlineKeyboard.length > 0) {
+    payload.reply_markup = { inline_keyboard: params.inlineKeyboard };
+  }
+
+  const res = await callRouterTelegramApi<{ message_id?: number }>(bot.botToken, 'sendVideo', payload);
+  if (!res.ok) {
+    return { ok: false, error: res.description || 'Gagal mengirim pratinjau video ke Telegram.' };
+  }
+  return { ok: true, messageId: res.result?.message_id ? Number(res.result.message_id) : undefined };
+}
+
+export async function sendRouterTelegramPhoto(params: {
+  workspaceId: string;
+  chatId: string;
+  photoUrl: string;
+  caption?: string;
+  inlineKeyboard?: InlineButton[][];
+  replyToMessageId?: number | null;
+}): Promise<{ ok: boolean; messageId?: number; error?: string }> {
+  const bot = await getWorkspaceTelegramBotTokenAuthoritative(params.workspaceId);
+  if (!bot.botToken) return { ok: false, error: 'Bot Token Telegram belum dikonfigurasi.' };
+
+  const payload: Record<string, unknown> = {
+    chat_id: params.chatId,
+    photo: params.photoUrl,
+    parse_mode: 'HTML',
+  };
+  if (params.caption) payload.caption = params.caption.slice(0, 1020);
+  if (params.replyToMessageId) payload.reply_to_message_id = params.replyToMessageId;
+  if (params.inlineKeyboard && params.inlineKeyboard.length > 0) {
+    payload.reply_markup = { inline_keyboard: params.inlineKeyboard };
+  }
+
+  const res = await callRouterTelegramApi<{ message_id?: number }>(bot.botToken, 'sendPhoto', payload);
+  if (!res.ok) {
+    return { ok: false, error: res.description || 'Gagal mengirim thumbnail foto ke Telegram.' };
+  }
+  return { ok: true, messageId: res.result?.message_id ? Number(res.result.message_id) : undefined };
+}
+
 export async function answerRouterCallbackQuery(params: {
   workspaceId: string;
   callbackQueryId: string;
@@ -1124,15 +1216,29 @@ export async function deliverPublishingApprovalToTelegram(params: {
 // 4. CHAT STATE & DYNAMIC MENUS (ZERO AI TOKENS!)
 // ============================================================================
 
-interface ChatStateRow {
+export interface ChatStateRow {
   workspace_id: string;
   telegram_chat_id: string;
   telegram_user_id: string;
   active_agent_id: string | null;
   active_session_id: string | null;
   pending_action: string | null;
+  pending_input_type?: string | null;
+  pending_input_payload_json?: string | null;
+  pending_input_expires_at?: string | null;
+  pending_payload_json?: string | null;
+  pending_expires_at?: string | null;
   last_menu_message_id: number | null;
   updated_at: string;
+}
+
+function normalizeChatStateRow(row: ChatStateRow | undefined): ChatStateRow | null {
+  if (!row) return null;
+  return {
+    ...row,
+    pending_payload_json: row.pending_input_payload_json ?? row.pending_payload_json ?? null,
+    pending_expires_at: row.pending_input_expires_at ?? row.pending_expires_at ?? null,
+  };
 }
 
 function getChatState(workspaceId: string, chatId: string, userId: string): ChatStateRow | null {
@@ -1142,7 +1248,7 @@ function getChatState(workspaceId: string, chatId: string, userId: string): Chat
        WHERE workspace_id = ? AND telegram_chat_id = ? AND telegram_user_id = ?`
     )
     .get(workspaceId, chatId, userId) as ChatStateRow | undefined;
-  return row || null;
+  return normalizeChatStateRow(row);
 }
 
 async function getChatStateAuthoritative(
@@ -1175,13 +1281,15 @@ async function getChatStateAuthoritative(
   return getChatState(workspaceId, chatId, userId);
 }
 
-async function upsertChatState(params: {
+export async function upsertChatState(params: {
   workspaceId: string;
   chatId: string;
   userId: string;
   activeAgentId?: string | null;
   activeSessionId?: string | null;
   pendingAction?: string | null;
+  pendingPayload?: Record<string, unknown> | null;
+  pendingExpiresAt?: string | null;
   lastMenuMessageId?: number | null;
 }): Promise<void> {
   const existing = await getChatStateAuthoritative(params.workspaceId, params.chatId, params.userId);
@@ -1192,18 +1300,37 @@ async function upsertChatState(params: {
     params.activeSessionId !== undefined ? params.activeSessionId : existing?.active_session_id ?? null;
   const nextPending =
     params.pendingAction !== undefined ? params.pendingAction : existing?.pending_action ?? null;
+  const nextPendingPayload =
+    params.pendingPayload !== undefined
+      ? params.pendingPayload || {}
+      : existing?.pending_input_payload_json
+        ? (() => {
+            try {
+              return JSON.parse(existing.pending_input_payload_json);
+            } catch {
+              return {};
+            }
+          })()
+        : {};
+  const nextPendingExpiresAt =
+    params.pendingExpiresAt !== undefined
+      ? params.pendingExpiresAt
+      : existing?.pending_input_expires_at ?? null;
   const nextMenuId =
     params.lastMenuMessageId !== undefined
       ? params.lastMenuMessageId
       : existing?.last_menu_message_id ?? null;
 
-  const stateRow = {
+  const stateRow: Record<string, unknown> = {
     workspace_id: params.workspaceId,
     telegram_chat_id: params.chatId,
     telegram_user_id: params.userId,
     active_agent_id: nextAgentId,
     active_session_id: nextSessionId,
     pending_action: nextPending,
+    pending_input_type: nextPending,
+    pending_input_payload: nextPendingPayload,
+    pending_input_expires_at: nextPendingExpiresAt,
     last_menu_message_id: nextMenuId,
     updated_at: ts,
   };
@@ -1211,9 +1338,19 @@ async function upsertChatState(params: {
   // Authoritative Supabase write FIRST — never swallow so active-agent switching is consistent across instances
   const admin = createSupabaseAdminClient();
   if (admin) {
-    const { error } = await admin
+    let { error } = await admin
       .from('telegram_chat_states')
       .upsert([stateRow], { onConflict: 'workspace_id,telegram_chat_id,telegram_user_id' });
+    if (error && /pending_input_/i.test(error.message || '')) {
+      const legacyRow = { ...stateRow };
+      delete legacyRow.pending_input_type;
+      delete legacyRow.pending_input_payload;
+      delete legacyRow.pending_input_expires_at;
+      const retry = await admin
+        .from('telegram_chat_states')
+        .upsert([legacyRow], { onConflict: 'workspace_id,telegram_chat_id,telegram_user_id' });
+      error = retry.error;
+    }
     if (error) {
       throw new Error(
         `Gagal menyimpan status agen aktif Telegram ke Supabase: ${sanitizeSupabaseErrorMessage(error.message)}`
@@ -1222,7 +1359,7 @@ async function upsertChatState(params: {
   }
 
   runWithoutFk(() => {
-    hydrateTelegramChatStateLocally(stateRow as unknown as Record<string, unknown>);
+    hydrateTelegramChatStateLocally(stateRow);
   });
 }
 
@@ -1240,7 +1377,7 @@ function buildMainMenuView(workspaceId: string, activeAgent: AiAgentRecord | nul
     : `🎯 <b>Agen Aktif:</b> Belum dipilih\n<i>Pilih AI Agent di bawah untuk mulai mengobrol dengan bahasa alami.</i>`;
 
   const text = [
-    `⚡ <b>ClipMedia Multi-Agent Router</b>`,
+    `⚡ <b>ClipMedia Control Center</b>`,
     '',
     activeLine,
     '',
@@ -1251,14 +1388,18 @@ function buildMainMenuView(workspaceId: string, activeAgent: AiAgentRecord | nul
   const keyboard: InlineButton[][] = [
     [
       { text: '🤖 AI Agents', callback_data: 'menu:agents' },
-      { text: '📊 Status Semua Agen', callback_data: 'menu:status' },
+      { text: '🎬 Pipeline & Review', callback_data: 'menu:pipeline' },
     ],
     [
-      { text: '📋 Antrean Pekerjaan', callback_data: 'menu:queue' },
-      { text: '📅 Jadwal Publikasi', callback_data: 'menu:schedule' },
+      { text: '📦 Batch Konten', callback_data: 'menu:batches' },
+      { text: '📅 Kalender Konten', callback_data: 'menu:calendar' },
     ],
     [
+      { text: '📊 Monitor Produksi', callback_data: 'menu:monitor' },
       { text: '🎬 Pustaka Media', callback_data: 'menu:media' },
+    ],
+    [
+      { text: '📋 Antrean Kerja', callback_data: 'menu:queue' },
       { text: '⚙️ Pengaturan', callback_data: 'menu:settings' },
     ],
   ];
@@ -2460,9 +2601,39 @@ async function handleCallbackQuery(params: {
 
   if (data === 'menu:main') {
     await answerRouterCallbackQuery({ workspaceId, callbackQueryId });
-    await upsertChatState({ workspaceId, chatId, userId, pendingAction: null });
+    await upsertChatState({ workspaceId, chatId, userId, pendingAction: null, pendingPayload: null, pendingExpiresAt: null });
     await renderView(buildMainMenuView(workspaceId, activeAgent));
     return { httpStatus: 200, ok: true, handled: true, action: 'menu:main' };
+  }
+
+  // Phase 4 Interactive Content Cards & Control Center Callbacks
+  if (
+    data === 'menu:pipeline' ||
+    data === 'menu:batches' ||
+    data === 'menu:calendar' ||
+    data === 'menu:monitor' ||
+    data.startsWith('card:') ||
+    data.startsWith('batch:') ||
+    data.startsWith('mon:')
+  ) {
+    const phase4Cb = await handlePhase4TelegramCallback({
+      workspaceId,
+      chatId,
+      userId,
+      callbackQueryId,
+      messageId,
+      data,
+      activeAgent,
+    });
+    if (phase4Cb.handled) {
+      return {
+        httpStatus: 200,
+        ok: phase4Cb.ok,
+        handled: true,
+        action: phase4Cb.action || data,
+        reason: phase4Cb.reason,
+      };
+    }
   }
 
   if (data === 'menu:agents') {
@@ -2769,6 +2940,25 @@ async function handleIncomingMessage(params: {
   const currentActiveAgent = state?.active_agent_id
     ? getWorkspaceAgent(workspaceId, state.active_agent_id)
     : null;
+
+  // Phase 4 persistent multi-step text input handler (auto-expires after 15 min, never hijacks normal chat)
+  if (state?.pending_action && state.pending_action.startsWith('card:')) {
+    const phase4Text = await handlePhase4PendingTextInput({
+      workspaceId,
+      chatId,
+      userId,
+      rawText,
+      state,
+    });
+    if (phase4Text.handled) {
+      return {
+        httpStatus: 200,
+        ok: phase4Text.ok,
+        handled: true,
+        action: phase4Text.action || 'phase4_pending_input',
+      };
+    }
+  }
 
   // Deterministic commands (ZERO AI tokens spent!)
   if (rawText.startsWith('/')) {

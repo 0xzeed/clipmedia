@@ -1,5 +1,8 @@
 export type PageId =
   | 'dashboard'
+  | 'pipeline'
+  | 'calendar'
+  | 'production-monitor'
   | 'media'
   | 'upload'
   | 'queue'
@@ -196,6 +199,10 @@ export interface AiAgentSummary {
   agent_type: AiAgentType;
   avatar_icon: string;
   is_enabled: boolean;
+  is_paused?: boolean;
+  paused_at?: string | null;
+  pause_reason?: string | null;
+  capabilities?: Record<string, boolean>;
   connection_status: AgentConnectionStatus;
   allowed_group_ids: string[];
   allowed_account_ids: string[];
@@ -609,6 +616,7 @@ export interface QueueRunSummary {
 
 export interface HistoryItem {
   id: string;
+  post_id?: string;
   social_account_id?: string;
   title: string;
   universal_caption: string;
@@ -1103,6 +1111,20 @@ export interface MediaLibraryItem {
   deleteBlockedReason: string | null;
   eligibleForCleanup: boolean;
   platformSummaries: MediaLibraryPlatformSummary[];
+  // Phase 4 Smart Media Library fields
+  projectId?: string | null;
+  projectName?: string | null;
+  batchId?: string | null;
+  batchName?: string | null;
+  contentItemId?: string | null;
+  contentItemTitle?: string | null;
+  reviewStatus?: 'pending' | 'approved' | 'changes_requested' | null;
+  versionNumber?: number | null;
+  versionCount?: number;
+  isCurrentVersion?: boolean;
+  isDuplicate?: boolean;
+  duplicateGroupCount?: number;
+  protectedReasons?: string[];
 }
 
 export interface MediaStorageStats {
@@ -1309,5 +1331,391 @@ export interface StorageReconciliationReport {
   }>;
   appliedActions: string[];
   failedActions?: string[];
+}
+
+// ============================================================================
+// PHASE 4: CONTENT PRODUCTION & PUBLISHING CONTROL CENTER TYPES
+// ============================================================================
+
+export interface Phase4FeatureFlags {
+  contentPipeline: boolean;
+  interactiveContentCards: boolean;
+  revisionWorkflow: boolean;
+  batchPublishing: boolean;
+  contentCalendar: boolean;
+}
+
+export type PipelineStage =
+  | 'idea'
+  | 'queued'
+  | 'producing'
+  | 'in_review'
+  | 'revision_requested'
+  | 'approved'
+  | 'scheduled'
+  | 'publishing'
+  | 'published'
+  | 'failed'
+  | 'archived';
+
+export type ReviewStatus = 'pending' | 'approved' | 'changes_requested';
+
+export type BatchStatus =
+  | 'draft'
+  | 'in_review'
+  | 'revision_requested'
+  | 'approved'
+  | 'scheduled'
+  | 'publishing'
+  | 'published'
+  | 'partially_published'
+  | 'failed'
+  | 'cancelled';
+
+export interface WorkspaceSectionSpec {
+  key: string;
+  label: string;
+  type: 'url' | 'text' | 'textarea' | 'list' | 'checklist' | 'media_refs';
+  placeholder?: string;
+}
+
+export interface AgentWorkspaceSchema {
+  schemaKey: string;
+  title: string;
+  subtitle: string;
+  sections: WorkspaceSectionSpec[];
+}
+
+export interface ContentProject {
+  id: string;
+  workspace_id: string;
+  name: string;
+  slug: string;
+  description: string;
+  agent_id: string | null;
+  agent_name: string | null;
+  default_account_group_id: string | null;
+  default_account_ids: string[];
+  default_hashtags: string;
+  status: 'active' | 'paused' | 'completed' | 'archived';
+  is_auto_project: boolean;
+  auto_project_key: string | null;
+  workspace_type: string;
+  production_metadata: Record<string, unknown>;
+  archived_at: string | null;
+  created_at: string;
+  updated_at: string;
+  stats: {
+    totalItems: number;
+    inReviewCount: number;
+    approvedCount: number;
+    scheduledCount: number;
+    publishedCount: number;
+    failedCount: number;
+    batchCount: number;
+  };
+}
+
+export interface MediaVersion {
+  id: string;
+  workspace_id: string;
+  content_item_id: string;
+  media_asset_id: string;
+  version_number: number;
+  is_current: boolean;
+  change_summary: string;
+  source_task_id: string | null;
+  revision_id: string | null;
+  created_by_type: 'agent' | 'super_admin' | 'system';
+  created_by_id: string | null;
+  metadata: Record<string, unknown>;
+  created_at: string;
+  media?: {
+    id: string;
+    title: string | null;
+    original_filename: string;
+    mime_type: string;
+    file_size_bytes: number;
+    duration_seconds: number | null;
+    width: number | null;
+    height: number | null;
+    storage_status: string;
+    thumbnail_object_key: string | null;
+  } | null;
+}
+
+export interface ContentRevision {
+  id: string;
+  workspace_id: string;
+  content_item_id: string;
+  agent_id: string | null;
+  source_version_number: number;
+  target_version_number: number | null;
+  source_media_asset_id: string | null;
+  result_media_asset_id: string | null;
+  task_id: string | null;
+  instructions: string;
+  references: Array<{ label?: string; url?: string; note?: string }>;
+  requested_by_type: 'super_admin' | 'telegram' | 'system';
+  requested_by_id: string | null;
+  status: 'requested' | 'queued' | 'in_progress' | 'completed' | 'accepted' | 'rejected' | 'cancelled' | 'failed';
+  resolution_notes: string | null;
+  created_at: string;
+  updated_at: string;
+  completed_at: string | null;
+}
+
+export interface AggregatedPublishSummary {
+  status: 'Unpublished' | 'Draft' | 'Scheduled' | 'Publishing' | 'Published' | 'Partially Published' | 'Failed';
+  totalTargets: number;
+  publishedCount: number;
+  failedCount: number;
+  activeCount: number;
+  scheduledCount: number;
+  canRetryFailedOnly: boolean;
+  targets: Array<{
+    jobId: string;
+    postId: string;
+    accountId: string;
+    accountName: string;
+    platform: string;
+    status: string;
+    scheduledFor: string | null;
+    publishedUrl: string | null;
+    errorMessage: string | null;
+  }>;
+}
+
+export interface PipelineContentItem {
+  id: string;
+  workspace_id: string;
+  project_id: string | null;
+  project_name: string | null;
+  batch_id: string | null;
+  batch_name: string | null;
+  agent_id: string | null;
+  agent_name: string | null;
+  source_task_id: string | null;
+  current_media_asset_id: string | null;
+  current_version_number: number;
+  title: string;
+  caption: string;
+  hashtags: string;
+  platform_captions: Record<string, string>;
+  target_account_ids: string[];
+  privacy_status: string;
+  pipeline_stage: PipelineStage;
+  review_status: ReviewStatus;
+  reviewed_by: string | null;
+  reviewed_at: string | null;
+  review_notes: string | null;
+  latest_approval_id: string | null;
+  latest_approval_status: string | null;
+  latest_post_id: string | null;
+  scheduled_at: string | null;
+  production_metadata: Record<string, unknown>;
+  telegram_card_chat_id: string | null;
+  telegram_card_message_id: number | null;
+  archived_at: string | null;
+  created_at: string;
+  updated_at: string;
+  media: {
+    id: string;
+    title: string | null;
+    original_filename: string;
+    mime_type: string;
+    file_size_bytes: number;
+    duration_seconds: number | null;
+    width: number | null;
+    height: number | null;
+    storage_status: string;
+    thumbnail_object_key: string | null;
+  } | null;
+  version_count: number;
+  revision_count: number;
+  publish_summary: AggregatedPublishSummary;
+}
+
+export interface ContentItemDetailResponse {
+  item: PipelineContentItem;
+  versions: MediaVersion[];
+  revisions: ContentRevision[];
+  workspaceSchema: AgentWorkspaceSchema;
+}
+
+export interface ContentBatch {
+  id: string;
+  workspace_id: string;
+  project_id: string | null;
+  project_name: string | null;
+  agent_id: string | null;
+  agent_name: string | null;
+  name: string;
+  description: string;
+  status: BatchStatus;
+  default_account_group_id: string | null;
+  target_account_ids: string[];
+  schedule_mode: 'now' | 'scheduled' | 'interval' | 'draft';
+  schedule_start_at: string | null;
+  interval_minutes: number;
+  approval_snapshot: Record<string, unknown>;
+  metadata: Record<string, unknown>;
+  archived_at: string | null;
+  created_at: string;
+  updated_at: string;
+  stats: {
+    totalItems: number;
+    readyForReview: number;
+    approvedItems: number;
+    scheduledItems: number;
+    publishedItems: number;
+    partiallyPublishedItems: number;
+    failedItems: number;
+  };
+}
+
+export interface ScheduleConflict {
+  accountId: string;
+  accountName: string;
+  platform: string;
+  conflictingAt: string;
+  conflictSource: 'publish_job' | 'content_item';
+  referenceId: string;
+  title: string;
+  diffMinutes: number;
+}
+
+export interface BatchApprovalPreview {
+  ok: true;
+  batch: ContentBatch;
+  items: Array<{
+    contentItemId: string;
+    title: string;
+    versionNumber: number;
+    mediaAssetId: string | null;
+    caption: string;
+    hashtags: string;
+    accountIds: string[];
+    accountNames: string[];
+    scheduledAt: string | null;
+    conflicts: ScheduleConflict[];
+    reviewStatus: ReviewStatus;
+    ready: boolean;
+    blockingReason: string | null;
+  }>;
+  totalConflicts: number;
+  readyCount: number;
+}
+
+export interface CalendarEvent {
+  id: string;
+  source: 'publish_job' | 'content_item';
+  jobId: string | null;
+  postId: string | null;
+  contentItemId: string | null;
+  mediaAssetId: string | null;
+  title: string;
+  caption: string;
+  platform: string;
+  accountId: string | null;
+  accountName: string | null;
+  agentId: string | null;
+  agentName: string | null;
+  projectId: string | null;
+  projectName: string | null;
+  batchId: string | null;
+  batchName: string | null;
+  status: string;
+  scheduledAt: string;
+  publishedUrl: string | null;
+  errorMessage: string | null;
+  hasConflict: boolean;
+}
+
+export interface SmartSlotSuggestion {
+  scheduledAt: string;
+  localLabel: string;
+  reason: string;
+  basis: 'queue_gap' | 'historical_publish_hour';
+}
+
+export interface ProductionMonitorSnapshot {
+  generatedAt: string;
+  kpis: {
+    totalAgents: number;
+    activeAgents: number;
+    idleAgents: number;
+    pausedAgents: number;
+    disabledAgents: number;
+    pendingTasks: number;
+    runningTasks: number;
+    completed24h: number;
+    failed24h: number;
+    apiRequests24h: number;
+  };
+  agents: Array<{
+    id: string;
+    name: string;
+    slug: string;
+    agentType: string;
+    isEnabled: boolean;
+    isPaused: boolean;
+    pausedAt: string | null;
+    pauseReason: string | null;
+    connectivityStatus: 'online' | 'idle' | 'never_connected' | 'disabled';
+    taskStatus: 'working' | 'queued' | 'paused' | 'idle';
+    lastHeartbeatAt: string | null;
+    lastActivityAt: string | null;
+    capabilities: Record<string, unknown>;
+    queueDepth: number;
+    activeTask: {
+      id: string;
+      taskType: string;
+      status: string;
+      instruction: string;
+      progressPct: number;
+      progressMessage: string | null;
+      startedAt: string | null;
+      elapsedSeconds: number;
+      leaseExpiresAt: string | null;
+      leaseRemainingSeconds: number | null;
+      claimedBy: string | null;
+    } | null;
+    stats: {
+      completedTasks: number;
+      failedTasks: number;
+      apiRequests24h: number;
+      reportedTokensTotal: number | null;
+      reportedPromptTokens: number | null;
+      reportedCompletionTokens: number | null;
+      reportedModelName: string | null;
+      hasReportedTokenUsage: boolean;
+    };
+  }>;
+  recentTasks: Array<{
+    id: string;
+    agentId: string;
+    agentName: string;
+    taskType: string;
+    source: string;
+    status: string;
+    instruction: string;
+    progressPct: number;
+    progressMessage: string | null;
+    attemptCount: number;
+    maxAttempts: number;
+    claimedBy: string | null;
+    leaseExpiresAt: string | null;
+    startedAt: string | null;
+    completedAt: string | null;
+    elapsedSeconds: number | null;
+    errorCode: string | null;
+    errorMessage: string | null;
+    contentItemId: string | null;
+    projectId: string | null;
+    usageMetrics: Record<string, unknown> | null;
+    createdAt: string;
+    updatedAt: string;
+  }>;
 }
 

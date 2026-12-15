@@ -9,11 +9,14 @@ import {
 } from './lib/supabaseClient';
 import { AccountsPage } from './pages/AccountsPage';
 import { AgentsPage } from './pages/AgentsPage';
+import { ContentCalendarPage } from './pages/ContentCalendarPage';
+import { ContentPipelinePage } from './pages/ContentPipelinePage';
 import { DashboardPage } from './pages/DashboardPage';
 import { HistoryPage } from './pages/HistoryPage';
 import { IntegrationsPage } from './pages/IntegrationsPage';
 import { PrivacyPage, TermsPage } from './pages/LegalPages';
 import { MediaLibraryPage } from './pages/MediaLibraryPage';
+import { ProductionMonitorPage } from './pages/ProductionMonitorPage';
 import { QueuePage } from './pages/QueuePage';
 import { SettingsPage } from './pages/SettingsPage';
 import { UploadPage } from './pages/UploadPage';
@@ -364,6 +367,11 @@ export default function App() {
     >
       <PageErrorBoundary pageKey={activePage} onResetToDashboard={() => setActivePage('dashboard')}>
         {activePage === 'dashboard' && <DashboardPage onNavigate={setActivePage} timezone={timezone} />}
+        {activePage === 'pipeline' && <ContentPipelinePage onNavigate={setActivePage} timezone={timezone} />}
+        {activePage === 'calendar' && <ContentCalendarPage onNavigate={setActivePage} timezone={timezone} />}
+        {activePage === 'production-monitor' && (
+          <ProductionMonitorPage onNavigate={setActivePage} timezone={timezone} />
+        )}
         {activePage === 'media' && <MediaLibraryPage onNavigate={setActivePage} timezone={timezone} />}
         {activePage === 'upload' && <UploadPage onNavigate={setActivePage} timezone={timezone} />}
         {activePage === 'queue' && <QueuePage timezone={timezone} />}

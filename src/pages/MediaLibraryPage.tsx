@@ -34,6 +34,8 @@ import { StorageManagementModal } from '../components/StorageManagementModal';
 import type {
   AccountGroup,
   AiAgentSummary,
+  ContentBatch,
+  ContentProject,
   MediaLibraryItem,
   MediaLibraryResponse,
   MediaStorageStats,
@@ -123,6 +125,13 @@ export function MediaLibraryPage({
   const [agents, setAgents] = useState<AiAgentSummary[]>([]);
   const [groups, setGroups] = useState<AccountGroup[]>([]);
   const [accounts, setAccounts] = useState<SocialAccount[]>([]);
+  const [projects, setProjects] = useState<ContentProject[]>([]);
+  const [batches, setBatches] = useState<ContentBatch[]>([]);
+  const [projectFilter, setProjectFilter] = useState<string>('all');
+  const [batchFilter, setBatchFilter] = useState<string>('all');
+  const [versionFilter, setVersionFilter] = useState<'all' | 'latest_only' | 'old_versions'>('all');
+  const [reviewFilter, setReviewFilter] = useState<'all' | 'pending' | 'approved' | 'changes_requested'>('all');
+  const [duplicatesOnly, setDuplicatesOnly] = useState(false);
   const [pubFilter, setPubFilter] = useState<string>('all');
   const [storageFilter, setStorageFilter] = useState<string>('active');
   const [sizeFilter, setSizeFilter] = useState<'all' | 'small' | 'medium' | 'large'>('all');
@@ -165,11 +174,15 @@ export function MediaLibraryPage({
         accounts: [],
         groups: [],
       })),
+      apiRequest<{ projects: ContentProject[] }>('/api/projects').catch(() => ({ projects: [] })),
+      apiRequest<{ batches: ContentBatch[] }>('/api/batches').catch(() => ({ batches: [] })),
     ])
-      .then(([agRes, accRes]) => {
+      .then(([agRes, accRes, projRes, batchRes]) => {
         setAgents(Array.isArray(agRes?.agents) ? agRes.agents : []);
         setAccounts(Array.isArray(accRes?.accounts) ? accRes.accounts : []);
         setGroups(Array.isArray(accRes?.groups) ? accRes.groups : []);
+        setProjects(Array.isArray(projRes?.projects) ? projRes.projects : []);
+        setBatches(Array.isArray(batchRes?.batches) ? batchRes.batches : []);
       })
       .catch(() => undefined);
   }, []);
@@ -188,6 +201,11 @@ export function MediaLibraryPage({
       if (pubFilter !== 'all') qs.set('publicationStatus', pubFilter);
       if (storageFilter) qs.set('storageStatus', storageFilter);
       if (sizeFilter !== 'all') qs.set('sizeFilter', sizeFilter);
+      if (projectFilter !== 'all') qs.set('projectId', projectFilter);
+      if (batchFilter !== 'all') qs.set('batchId', batchFilter);
+      if (versionFilter !== 'all') qs.set('versionFilter', versionFilter);
+      if (reviewFilter !== 'all') qs.set('reviewStatus', reviewFilter);
+      if (duplicatesOnly) qs.set('duplicatesOnly', '1');
       if (dateFrom) qs.set('dateFrom', dateFrom);
       if (dateTo) qs.set('dateTo', dateTo);
       qs.set('sortBy', sortBy);
@@ -206,7 +224,7 @@ export function MediaLibraryPage({
     } finally {
       setLoading(false);
     }
-  }, [debouncedSearch, sourceFilter, agentFilter, groupFilter, accountFilter, platformFilter, pubFilter, storageFilter, sizeFilter, dateFrom, dateTo, sortBy, page]);
+  }, [debouncedSearch, sourceFilter, agentFilter, groupFilter, accountFilter, platformFilter, pubFilter, storageFilter, sizeFilter, projectFilter, batchFilter, versionFilter, reviewFilter, duplicatesOnly, dateFrom, dateTo, sortBy, page]);
 
   useEffect(() => {
     void loadLibrary();
@@ -754,6 +772,93 @@ export function MediaLibraryPage({
                 className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950"
               />
             </div>
+
+            <div className="space-y-1">
+              <label className="text-[11px] text-zinc-500">Proyek Produksi</label>
+              <select
+                value={projectFilter}
+                onChange={(e) => {
+                  setProjectFilter(e.target.value);
+                  setPage(1);
+                }}
+                className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950"
+              >
+                <option value="all">Semua Proyek</option>
+                <option value="unassigned">Tanpa Proyek</option>
+                {projects.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="space-y-1">
+              <label className="text-[11px] text-zinc-500">Batch Konten</label>
+              <select
+                value={batchFilter}
+                onChange={(e) => {
+                  setBatchFilter(e.target.value);
+                  setPage(1);
+                }}
+                className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950"
+              >
+                <option value="all">Semua Batch</option>
+                <option value="unassigned">Tanpa Batch</option>
+                {batches.map((b) => (
+                  <option key={b.id} value={b.id}>
+                    {b.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="space-y-1">
+              <label className="text-[11px] text-zinc-500">Versi Media</label>
+              <select
+                value={versionFilter}
+                onChange={(e) => {
+                  setVersionFilter(e.target.value as typeof versionFilter);
+                  setPage(1);
+                }}
+                className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950"
+              >
+                <option value="all">Semua Versi</option>
+                <option value="latest_only">Versi Terbaru Saja</option>
+                <option value="old_versions">Versi Lama / Riwayat</option>
+              </select>
+            </div>
+
+            <div className="space-y-1">
+              <label className="text-[11px] text-zinc-500">Status Review</label>
+              <select
+                value={reviewFilter}
+                onChange={(e) => {
+                  setReviewFilter(e.target.value as typeof reviewFilter);
+                  setPage(1);
+                }}
+                className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950"
+              >
+                <option value="all">Semua Review</option>
+                <option value="pending">Menunggu Review</option>
+                <option value="approved">Disetujui (Review)</option>
+                <option value="changes_requested">Perlu Revisi</option>
+              </select>
+            </div>
+
+            <div className="flex items-end pb-1">
+              <label className="inline-flex items-center gap-2 text-xs cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={duplicatesOnly}
+                  onChange={(e) => {
+                    setDuplicatesOnly(e.target.checked);
+                    setPage(1);
+                  }}
+                />
+                <span>Hanya Duplikat SHA-256</span>
+              </label>
+            </div>
           </div>
         )}
 
@@ -988,6 +1093,28 @@ export function MediaLibraryPage({
                       >
                         {item.publicationStatusLabel}
                       </span>
+                      {item.versionNumber != null && (
+                        <span
+                          className={`inline-flex items-center px-1.5 py-0.5 text-[10px] font-mono-tabular rounded-md border ${
+                            item.isCurrentVersion === false
+                              ? 'border-zinc-300 dark:border-zinc-700 text-zinc-500'
+                              : 'border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300'
+                          }`}
+                        >
+                          v{item.versionNumber}
+                          {item.isCurrentVersion === false ? ' (lama)' : ''}
+                        </span>
+                      )}
+                      {item.projectName && (
+                        <span className="inline-flex items-center px-1.5 py-0.5 text-[10px] rounded-md border border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 truncate max-w-[130px]">
+                          {item.projectName}
+                        </span>
+                      )}
+                      {item.isDuplicate && (
+                        <span className="inline-flex items-center px-1.5 py-0.5 text-[10px] rounded-md border border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300">
+                          Duplikat ×{item.duplicateGroupCount || 2}
+                        </span>
+                      )}
                       {item.publishedPlatforms.map((p) => (
                         <span
                           key={p}

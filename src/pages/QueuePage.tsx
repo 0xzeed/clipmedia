@@ -120,6 +120,40 @@ export function QueuePage({ timezone }: { timezone: string }) {
     });
   }, [jobs, statusFilter, platformFilter, accountFilter, dateFilter, search]);
 
+  const partialPosts = useMemo(() => {
+    const map = new Map<
+      string,
+      { postId: string; title: string; publishedCount: number; failedCount: number; totalCount: number }
+    >();
+    for (const j of jobs) {
+      if (!j.post_id) continue;
+      const cur = map.get(j.post_id) || {
+        postId: j.post_id,
+        title: j.title,
+        publishedCount: 0,
+        failedCount: 0,
+        totalCount: 0,
+      };
+      cur.totalCount += 1;
+      if (j.status === 'Published') cur.publishedCount += 1;
+      if (j.status === 'Failed' || j.status === 'Action Required') cur.failedCount += 1;
+      map.set(j.post_id, cur);
+    }
+    return Array.from(map.values()).filter((p) => p.publishedCount > 0 && p.failedCount > 0);
+  }, [jobs]);
+
+  const handleRetryFailedTargetsOnly = (postId: string, title: string) => {
+    void runAction(async () => {
+      const res = await apiRequest<{ ok: boolean; retriedCount: number; skippedPublishedCount: number }>(
+        `/api/posts/${postId}/retry-failed`,
+        { method: 'POST' }
+      );
+      setRunResultMsg(
+        `"${title}": ${res.retriedCount} target gagal dijadwalkan ulang (${res.skippedPublishedCount} target yang sudah terbit tetap aman dan tidak diulang).`
+      );
+    }, `Mengulang target gagal untuk "${title}"...`);
+  };
+
   const toggleSelect = (id: string) => {
     setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
   };
@@ -469,6 +503,37 @@ export function QueuePage({ timezone }: { timezone: string }) {
           </div>
         )}
       </div>
+
+      {/* Phase 4: Partially Published Post Summary & Safe Retry Failed Only */}
+      {partialPosts.length > 0 && (
+        <div className="p-4 rounded-xl bg-amber-50 dark:bg-amber-950/20 border border-amber-300/80 dark:border-amber-800/70 space-y-2.5">
+          <div className="flex items-center gap-2 text-xs font-semibold text-amber-900 dark:text-amber-200">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span>{partialPosts.length} Konten Berstatus Terbit Sebagian (Partially Published)</span>
+          </div>
+          <div className="divide-y divide-amber-200/70 dark:divide-amber-900/50">
+            {partialPosts.map((p) => (
+              <div key={p.postId} className="py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="min-w-0">
+                  <p className="font-semibold text-zinc-900 dark:text-zinc-100 truncate">{p.title}</p>
+                  <p className="text-[11px] text-amber-800 dark:text-amber-300 font-mono-tabular">
+                    {p.publishedCount} terbit · {p.failedCount} gagal · {p.totalCount} total target
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={Boolean(busyMsg)}
+                  onClick={() => handleRetryFailedTargetsOnly(p.postId, p.title)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-amber-600 hover:bg-amber-500 text-white disabled:opacity-50 shrink-0"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Ulangi Gagal Saja</span>
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Table */}
       <div className="rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 overflow-hidden">

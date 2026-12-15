@@ -19,6 +19,8 @@ import {
   ListTodo,
   Loader2,
   MessageSquare,
+  Pause,
+  Play,
   Plus,
   Power,
   RefreshCw,
@@ -232,6 +234,45 @@ export function AgentsPage({
       setAgentSessions([]);
     }
   }, [selectedAgentId]);
+
+  const handleTogglePauseAgent = async (ag: AiAgentSummary) => {
+    setError(null);
+    setNotice(null);
+    try {
+      if (ag.is_paused) {
+        await apiRequest(`/api/agents/${ag.id}/resume`, { method: 'POST' });
+        setNotice(`${ag.name} dilanjutkan kembali dan dapat mengambil tugas baru.`);
+      } else {
+        await apiRequest(`/api/agents/${ag.id}/pause`, {
+          method: 'POST',
+          body: JSON.stringify({ reason: 'Dijeda dari halaman AI Agents' }),
+        });
+        setNotice(`${ag.name} dijeda — tidak akan mengambil tugas baru hingga dilanjutkan.`);
+      }
+      await loadAll();
+      if (selectedAgentId === ag.id) await loadDetail(ag.id);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Gagal mengubah status jeda agen.');
+    }
+  };
+
+  const handleToggleAgentCapability = async (ag: AiAgentSummary, key: string, nextVal: boolean) => {
+    setError(null);
+    setNotice(null);
+    try {
+      await apiRequest(`/api/agents/${ag.id}/capabilities`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          capabilities: { ...(ag.capabilities || {}), [key]: nextVal },
+        }),
+      });
+      setNotice(`Kapabilitas "${key}" untuk ${ag.name} diperbarui.`);
+      await loadAll();
+      if (selectedAgentId === ag.id) await loadDetail(ag.id);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Gagal memperbarui kapabilitas agen.');
+    }
+  };
 
   const openCreateModal = (preset?: 'muse_clipping' | 'muse_3d') => {
     setEditingAgent(null);
@@ -700,7 +741,15 @@ export function AgentsPage({
                       )}
                     </div>
                   </div>
-                  <AgentConnectionBadge status={ag.connection_status} />
+                  <div className="flex flex-wrap items-center gap-1.5 justify-end">
+                    {ag.is_paused && (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded-full border bg-orange-50 dark:bg-orange-950/40 text-orange-700 dark:text-orange-300 border-orange-200 dark:border-orange-800">
+                        <Pause className="w-3 h-3" />
+                        <span>Dijeda</span>
+                      </span>
+                    )}
+                    <AgentConnectionBadge status={ag.connection_status} />
+                  </div>
                 </div>
 
                 {/* Stats Grid */}
@@ -789,14 +838,28 @@ export function AgentsPage({
                     <span>Edit</span>
                   </button>
                   {!ag.archived_at && (
-                    <button
-                      type="button"
-                      onClick={() => void handleToggleAgent(ag)}
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs rounded-lg border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-100 dark:hover:bg-zinc-800"
-                    >
-                      <Power className="w-3.5 h-3.5" />
-                      <span>{ag.is_enabled ? 'Nonaktifkan' : 'Aktifkan'}</span>
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => void handleTogglePauseAgent(ag)}
+                        className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs rounded-lg border ${
+                          ag.is_paused
+                            ? 'border-emerald-300 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/30'
+                            : 'border-orange-300 dark:border-orange-800 text-orange-700 dark:text-orange-300 hover:bg-orange-50 dark:hover:bg-orange-950/30'
+                        }`}
+                      >
+                        {ag.is_paused ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
+                        <span>{ag.is_paused ? 'Lanjutkan' : 'Jeda'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleToggleAgent(ag)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs rounded-lg border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                      >
+                        <Power className="w-3.5 h-3.5" />
+                        <span>{ag.is_enabled ? 'Nonaktifkan' : 'Aktifkan'}</span>
+                      </button>
+                    </>
                   )}
                   <button
                     type="button"
@@ -853,6 +916,58 @@ export function AgentsPage({
             </div>
           ) : (
             <div className="space-y-5">
+              {/* Phase 4 Worker Capabilities */}
+              <div className="p-4 rounded-xl bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-xs font-semibold">Kapabilitas Worker (Phase 4)</h3>
+                    <p className="text-[11px] text-zinc-500">
+                      Tentukan fitur terstruktur yang didukung worker agen ini. Jika revisi belum aktif, permintaan revisi otomatis dikirim sebagai pesan chat standar.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleTogglePauseAgent(detail.agent)}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-lg border ${
+                      detail.agent.is_paused
+                        ? 'border-emerald-300 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
+                        : 'border-orange-300 dark:border-orange-800 text-orange-700 dark:text-orange-300'
+                    }`}
+                  >
+                    {detail.agent.is_paused ? <Play className="w-3 h-3" /> : <Pause className="w-3 h-3" />}
+                    <span>{detail.agent.is_paused ? 'Lanjutkan Worker' : 'Jeda Worker'}</span>
+                  </button>
+                </div>
+                <div className="flex flex-wrap gap-2 text-xs">
+                  {(
+                    [
+                      { key: 'content_pipeline', label: 'Content Pipeline' },
+                      { key: 'revision', label: 'Revisi Terstruktur' },
+                      { key: 'batch_production', label: 'Produksi Batch' },
+                      { key: 'interactive_cards', label: 'Kartu Interaktif' },
+                      { key: 'usage_reporting', label: 'Laporan Token Aktual' },
+                    ] as Array<{ key: string; label: string }>
+                  ).map((cap) => {
+                    const checked = Boolean(detail.agent.capabilities?.[cap.key]);
+                    return (
+                      <label
+                        key={cap.key}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 cursor-pointer"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={(e) =>
+                            void handleToggleAgentCapability(detail.agent, cap.key, e.target.checked)
+                          }
+                        />
+                        <span>{cap.label}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+
               {/* Effective Accounts & API Keys 2-column grid */}
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
                 {/* API Keys for this Agent */}

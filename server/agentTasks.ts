@@ -82,6 +82,11 @@ export interface AgentTaskRecord {
   error_code: string | null;
   error_message: string | null;
   idempotency_key: string | null;
+  project_id: string | null;
+  content_item_id: string | null;
+  batch_id: string | null;
+  revision_id: string | null;
+  usage_metrics: Record<string, unknown>;
   started_at: string | null;
   completed_at: string | null;
   cancelled_at: string | null;
@@ -111,6 +116,9 @@ export interface TelegramPublishingApprovalRecord {
   agent_id: string;
   task_id: string | null;
   media_asset_id: string;
+  content_item_id?: string | null;
+  batch_id?: string | null;
+  media_version_number?: number | null;
   telegram_chat_id: string;
   telegram_user_id: string | null;
   telegram_message_id: number | null;
@@ -121,7 +129,7 @@ export interface TelegramPublishingApprovalRecord {
   scheduled_at: string | null;
   privacy_status: string;
   payload_hash: string;
-  status: 'pending' | 'processing' | 'approved' | 'rejected' | 'expired' | 'failed';
+  status: 'pending' | 'processing' | 'approved' | 'rejected' | 'expired' | 'failed' | 'superseded';
   expires_at: string;
   decided_by_telegram_user_id: string | null;
   decided_at: string | null;
@@ -185,6 +193,14 @@ function mapTaskRow(raw: Record<string, unknown>): AgentTaskRecord {
     error_code: raw.error_code ? String(raw.error_code) : null,
     error_message: raw.error_message ? String(raw.error_message) : null,
     idempotency_key: raw.idempotency_key ? String(raw.idempotency_key) : null,
+    project_id: raw.project_id ? String(raw.project_id) : null,
+    content_item_id: raw.content_item_id ? String(raw.content_item_id) : null,
+    batch_id: raw.batch_id ? String(raw.batch_id) : null,
+    revision_id: raw.revision_id ? String(raw.revision_id) : null,
+    usage_metrics: safeJsonParse<Record<string, unknown>>(
+      raw.usage_metrics ?? raw.usage_metrics_json,
+      {}
+    ),
     started_at: normalizeUtcIso(raw.started_at),
     completed_at: normalizeUtcIso(raw.completed_at),
     cancelled_at: normalizeUtcIso(raw.cancelled_at),
@@ -852,6 +868,10 @@ export async function createAgentTask(params: {
   priority?: number;
   maxAttempts?: number;
   idempotencyKey?: string | null;
+  projectId?: string | null;
+  contentItemId?: string | null;
+  batchId?: string | null;
+  revisionId?: string | null;
   strictPersistence?: boolean;
 }): Promise<{ task: AgentTaskRecord; deduplicated: boolean }> {
   const idempKey = params.idempotencyKey?.trim() || null;
@@ -890,33 +910,50 @@ export async function createAgentTask(params: {
 
   // Authoritative Supabase persistence BEFORE returning (Vercel Serverless safety!)
   if (admin) {
-    const { data: inserted, error } = await admin
+    const insertRow: Record<string, unknown> = {
+      id,
+      workspace_id: params.workspaceId,
+      agent_id: params.agentId,
+      session_id: params.sessionId ?? null,
+      source,
+      task_type: taskType,
+      telegram_chat_id: params.telegramChatId ?? null,
+      telegram_user_id: params.telegramUserId ?? null,
+      telegram_message_id: params.telegramMessageId ?? null,
+      instruction: params.instruction,
+      attachments,
+      context_snapshot: contextSnapshot,
+      status: 'pending',
+      priority,
+      attempt_count: 0,
+      max_attempts: maxAttempts,
+      progress_pct: 0,
+      result_payload: resultPayload,
+      idempotency_key: idempKey,
+      created_at: ts,
+      updated_at: ts,
+    };
+    if (params.projectId) insertRow.project_id = params.projectId;
+    if (params.contentItemId) insertRow.content_item_id = params.contentItemId;
+    if (params.batchId) insertRow.batch_id = params.batchId;
+    if (params.revisionId) insertRow.revision_id = params.revisionId;
+
+    let { data: inserted, error } = await admin
       .from('agent_tasks')
-      .insert({
-        id,
-        workspace_id: params.workspaceId,
-        agent_id: params.agentId,
-        session_id: params.sessionId ?? null,
-        source,
-        task_type: taskType,
-        telegram_chat_id: params.telegramChatId ?? null,
-        telegram_user_id: params.telegramUserId ?? null,
-        telegram_message_id: params.telegramMessageId ?? null,
-        instruction: params.instruction,
-        attachments,
-        context_snapshot: contextSnapshot,
-        status: 'pending',
-        priority,
-        attempt_count: 0,
-        max_attempts: maxAttempts,
-        progress_pct: 0,
-        result_payload: resultPayload,
-        idempotency_key: idempKey,
-        created_at: ts,
-        updated_at: ts,
-      })
+      .insert(insertRow)
       .select('*')
       .single();
+
+    // Backward compatibility before Migration 010 columns exist in Supabase
+    if (error && /project_id|content_item_id|batch_id|revision_id/i.test(error.message || '')) {
+      delete insertRow.project_id;
+      delete insertRow.content_item_id;
+      delete insertRow.batch_id;
+      delete insertRow.revision_id;
+      const retry = await admin.from('agent_tasks').insert(insertRow).select('*').single();
+      inserted = retry.data;
+      error = retry.error;
+    }
 
     if (error) {
       // Handle idempotency race condition gracefully
@@ -1100,9 +1137,29 @@ export async function claimNextAgentTask(params: {
 
   await touchAgentActivity({ workspaceId: params.workspaceId, agentId: params.agentId, isHeartbeat: true });
 
+  // Phase 4 Pause Guard: paused agents keep heartbeating but NEVER claim new tasks
+  const localAgent = getWorkspaceAgent(params.workspaceId, params.agentId);
+  if (localAgent?.is_paused) {
+    return null;
+  }
+
   // 1. Authoritative Supabase atomic RPC (FOR UPDATE SKIP LOCKED)
   const admin = createSupabaseAdminClient();
   if (admin) {
+    const { data: agentPauseRow } = await admin
+      .from('ai_agents')
+      .select('is_paused, is_enabled, archived_at')
+      .eq('workspace_id', params.workspaceId)
+      .eq('id', params.agentId)
+      .maybeSingle();
+    if (
+      agentPauseRow &&
+      ((agentPauseRow as Record<string, unknown>).is_paused === true ||
+        (agentPauseRow as Record<string, unknown>).is_enabled === false ||
+        Boolean((agentPauseRow as Record<string, unknown>).archived_at))
+    ) {
+      return null;
+    }
     const { data, error } = await admin.rpc('claim_next_agent_task', {
       p_workspace_id: params.workspaceId,
       p_agent_id: params.agentId,
@@ -1697,6 +1754,7 @@ export async function completeAgentTask(params: {
   taskId: string;
   resultText: string;
   resultPayload?: Record<string, unknown>;
+  usageMetrics?: Record<string, unknown> | null;
   leaseToken?: string | null;
   workerId?: string | null;
 }): Promise<{ ok: true; task: AgentTaskRecord; alreadyCompleted?: boolean } | { ok: false; status: number; error: string; code: string }> {
@@ -1730,29 +1788,46 @@ export async function completeAgentTask(params: {
     ...existing.result_payload,
     ...(params.resultPayload || {}),
   };
+  const usageMetrics =
+    params.usageMetrics && typeof params.usageMetrics === 'object'
+      ? { ...existing.usage_metrics, ...params.usageMetrics }
+      : existing.usage_metrics;
 
   const admin = createSupabaseAdminClient();
   if (admin) {
-    let q = admin
-      .from('agent_tasks')
-      .update({
-        status: 'completed',
-        progress_pct: 100,
-        progress_message: 'Selesai',
-        result_text: params.resultText,
-        result_payload: payload,
-        lease_expires_at: null,
-        completed_at: ts,
-        updated_at: ts,
-      })
-      .eq('id', existing.id)
-      .eq('workspace_id', params.workspaceId)
-      .eq('agent_id', params.agentId)
-      .in('status', ['claimed', 'processing', 'waiting_for_input', 'waiting_for_approval']);
-    if (existing.lease_token) {
-      q = q.eq('lease_token', existing.lease_token).eq('lease_version', existing.lease_version);
+    const updatePatch: Record<string, unknown> = {
+      status: 'completed',
+      progress_pct: 100,
+      progress_message: 'Selesai',
+      result_text: params.resultText,
+      result_payload: payload,
+      lease_expires_at: null,
+      completed_at: ts,
+      updated_at: ts,
+    };
+    if (params.usageMetrics && typeof params.usageMetrics === 'object') {
+      updatePatch.usage_metrics = usageMetrics;
     }
-    const { data: updatedRemote, error } = await q.select('*').maybeSingle();
+    const buildQuery = (patchObj: Record<string, unknown>) => {
+      let q = admin
+        .from('agent_tasks')
+        .update(patchObj)
+        .eq('id', existing.id)
+        .eq('workspace_id', params.workspaceId)
+        .eq('agent_id', params.agentId)
+        .in('status', ['claimed', 'processing', 'waiting_for_input', 'waiting_for_approval']);
+      if (existing.lease_token) {
+        q = q.eq('lease_token', existing.lease_token).eq('lease_version', existing.lease_version);
+      }
+      return q;
+    };
+    let { data: updatedRemote, error } = await buildQuery(updatePatch).select('*').maybeSingle();
+    if (error && /usage_metrics/i.test(error.message || '')) {
+      delete updatePatch.usage_metrics;
+      const retry = await buildQuery(updatePatch).select('*').maybeSingle();
+      updatedRemote = retry.data;
+      error = retry.error;
+    }
     if (error && (error as { code?: string }).code !== '42P01') {
       return {
         ok: false,
@@ -2108,6 +2183,9 @@ export async function createTelegramPublishingApproval(params: {
   agentId: string;
   taskId?: string | null;
   mediaAssetId: string;
+  contentItemId?: string | null;
+  batchId?: string | null;
+  mediaVersionNumber?: number | null;
   telegramChatId: string;
   telegramUserId?: string | null;
   caption: string;
@@ -2246,7 +2324,7 @@ export async function createTelegramPublishingApproval(params: {
   const ttlMins = Math.max(5, Math.min(1440, params.ttlMinutes ?? 60));
   const expiresAt = new Date(Date.now() + ttlMins * 60 * 1000).toISOString();
 
-  const remotePayload = {
+  const remotePayload: Record<string, unknown> = {
     id,
     workspace_id: params.workspaceId,
     agent_id: params.agentId,
@@ -2266,15 +2344,28 @@ export async function createTelegramPublishingApproval(params: {
     created_at: ts,
     updated_at: ts,
   };
+  if (params.contentItemId) remotePayload.content_item_id = params.contentItemId;
+  if (params.batchId) remotePayload.batch_id = params.batchId;
+  if (params.mediaVersionNumber !== undefined && params.mediaVersionNumber !== null) {
+    remotePayload.media_version_number = params.mediaVersionNumber;
+  }
 
   // Persist authoritatively to Supabase BEFORE reporting success (works across Vercel instances)
   const admin = createSupabaseAdminClient();
   if (admin) {
-    const { data: insertedApproval, error: insErr } = await admin
+    let { data: insertedApproval, error: insErr } = await admin
       .from('telegram_publishing_approvals')
       .insert(remotePayload)
       .select('*')
       .single();
+    if (insErr && /content_item_id|batch_id|media_version_number/i.test(insErr.message || '')) {
+      delete remotePayload.content_item_id;
+      delete remotePayload.batch_id;
+      delete remotePayload.media_version_number;
+      const retry = await admin.from('telegram_publishing_approvals').insert(remotePayload).select('*').single();
+      insertedApproval = retry.data;
+      insErr = retry.error;
+    }
     if (insErr && (insErr as { code?: string }).code !== '42P01') {
       return {
         ok: false,

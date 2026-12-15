@@ -1,9 +1,14 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
+  Activity,
   Bot,
+  CalendarDays,
+  ChevronDown,
+  ChevronRight,
   Clapperboard,
   FolderOpen,
   History,
+  KanbanSquare,
   LayoutDashboard,
   ListTodo,
   LogOut,
@@ -29,17 +34,81 @@ interface SidebarLayoutProps {
   children: React.ReactNode;
 }
 
-const NAV_ITEMS: Array<{ id: PageId; label: string; icon: typeof LayoutDashboard }> = [
-  { id: 'dashboard', label: 'Dasbor', icon: LayoutDashboard },
-  { id: 'media', label: 'Pustaka Media', icon: FolderOpen },
-  { id: 'upload', label: 'Konten', icon: Clapperboard },
-  { id: 'queue', label: 'Antrean', icon: ListTodo },
-  { id: 'accounts', label: 'Akun', icon: Users },
-  { id: 'agents', label: 'AI Agents', icon: Bot },
-  { id: 'history', label: 'Riwayat', icon: History },
-  { id: 'integrations', label: 'Integrasi', icon: Plug },
-  { id: 'settings', label: 'Pengaturan', icon: Settings },
+interface NavItem {
+  id: PageId;
+  label: string;
+  icon: typeof LayoutDashboard;
+}
+
+interface NavGroup {
+  id: string;
+  label: string;
+  items: NavItem[];
+}
+
+const NAV_GROUPS: NavGroup[] = [
+  {
+    id: 'overview',
+    label: 'Overview',
+    items: [{ id: 'dashboard', label: 'Dasbor', icon: LayoutDashboard }],
+  },
+  {
+    id: 'production',
+    label: 'Production',
+    items: [
+      { id: 'pipeline', label: 'Pipeline Konten', icon: KanbanSquare },
+      { id: 'production-monitor', label: 'Monitor Produksi', icon: Activity },
+    ],
+  },
+  {
+    id: 'content',
+    label: 'Content',
+    items: [
+      { id: 'media', label: 'Pustaka Media', icon: FolderOpen },
+      { id: 'upload', label: 'Kelola Konten', icon: Clapperboard },
+    ],
+  },
+  {
+    id: 'publishing',
+    label: 'Publishing',
+    items: [
+      { id: 'calendar', label: 'Kalender Konten', icon: CalendarDays },
+      { id: 'queue', label: 'Antrean Publikasi', icon: ListTodo },
+      { id: 'history', label: 'Riwayat', icon: History },
+    ],
+  },
+  {
+    id: 'ai_management',
+    label: 'AI Management',
+    items: [
+      { id: 'agents', label: 'AI Agents', icon: Bot },
+      { id: 'accounts', label: 'Akun & Grup', icon: Users },
+    ],
+  },
+  {
+    id: 'administration',
+    label: 'Administration',
+    items: [
+      { id: 'integrations', label: 'Integrasi', icon: Plug },
+      { id: 'settings', label: 'Pengaturan', icon: Settings },
+    ],
+  },
 ];
+
+const ALL_NAV_ITEMS: NavItem[] = NAV_GROUPS.flatMap((g) => g.items);
+const SIDEBAR_STORAGE_KEY = 'clipmedia_sidebar_groups';
+
+function loadInitialCollapsedState(): Record<string, boolean> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(SIDEBAR_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, boolean>) : {};
+  } catch {
+    return {};
+  }
+}
 
 export function SidebarLayout({
   activePage,
@@ -52,13 +121,104 @@ export function SidebarLayout({
   children,
 }: SidebarLayoutProps) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>(loadInitialCollapsedState);
 
-  const activeLabel = NAV_ITEMS.find((n) => n.id === activePage)?.label || 'Dasbor';
+  const activeItem = ALL_NAV_ITEMS.find((n) => n.id === activePage);
+  const activeGroup = NAV_GROUPS.find((g) => g.items.some((i) => i.id === activePage));
+  const activeLabel = activeItem?.label || 'Dasbor';
+
+  // Ensure the group containing activePage is expanded when navigating
+  useEffect(() => {
+    if (!activeGroup) return;
+    setCollapsedGroups((prev) => {
+      if (!prev[activeGroup.id]) return prev;
+      const next = { ...prev, [activeGroup.id]: false };
+      try {
+        window.localStorage.setItem(SIDEBAR_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+  }, [activeGroup]);
+
+  const toggleGroup = (groupId: string) => {
+    setCollapsedGroups((prev) => {
+      const next = { ...prev, [groupId]: !prev[groupId] };
+      try {
+        window.localStorage.setItem(SIDEBAR_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+  };
 
   const handleNav = (id: PageId) => {
     onNavigate(id);
     setMobileMenuOpen(false);
   };
+
+  const renderNavGroups = (isMobile = false) => (
+    <div className="space-y-3">
+      {NAV_GROUPS.map((group) => {
+        const isCollapsed = Boolean(collapsedGroups[group.id]);
+        const hasActiveChild = group.items.some((i) => i.id === activePage);
+
+        return (
+          <div key={group.id} className="space-y-0.5">
+            <button
+              type="button"
+              onClick={() => toggleGroup(group.id)}
+              aria-expanded={!isCollapsed}
+              className={`w-full flex items-center justify-between px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider rounded transition-colors ${
+                hasActiveChild
+                  ? 'text-zinc-800 dark:text-zinc-200'
+                  : 'text-zinc-400 dark:text-zinc-500 hover:text-zinc-700 dark:hover:text-zinc-300'
+              }`}
+            >
+              <span>{group.label}</span>
+              {isCollapsed ? (
+                <ChevronRight className="w-3 h-3 shrink-0" />
+              ) : (
+                <ChevronDown className="w-3 h-3 shrink-0" />
+              )}
+            </button>
+
+            {!isCollapsed && (
+              <div className="space-y-0.5">
+                {group.items.map((item) => {
+                  const Icon = item.icon;
+                  const active = activePage === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => handleNav(item.id)}
+                      className={`w-full flex items-center gap-3 px-3 ${
+                        isMobile ? 'py-2.5' : 'py-2'
+                      } text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
+                        active
+                          ? 'bg-yellow-400/15 text-zinc-950 dark:text-yellow-300 border border-yellow-400/40'
+                          : 'text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800/70 hover:text-zinc-900 dark:hover:text-zinc-100 border border-transparent'
+                      }`}
+                    >
+                      <Icon
+                        className={`w-4 h-4 shrink-0 ${
+                          active ? 'text-amber-600 dark:text-yellow-400' : ''
+                        }`}
+                      />
+                      <span className="truncate">{item.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
 
   return (
     <div className="min-h-screen bg-zinc-50 dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100 flex">
@@ -71,26 +231,8 @@ export function SidebarLayout({
           <span className="text-base font-bold tracking-tight truncate">{appName || 'ClipMedia'}</span>
         </div>
 
-        <nav className="flex-1 p-3 space-y-1 overflow-y-auto" aria-label="Navigasi Utama">
-          {NAV_ITEMS.map((item) => {
-            const Icon = item.icon;
-            const active = activePage === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => handleNav(item.id)}
-                className={`w-full flex items-center gap-3 px-3 py-2 text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
-                  active
-                    ? 'bg-yellow-400/15 text-zinc-950 dark:text-yellow-300 border border-yellow-400/40'
-                    : 'text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800/70 hover:text-zinc-900 dark:hover:text-zinc-100 border border-transparent'
-                }`}
-              >
-                <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-amber-600 dark:text-yellow-400' : ''}`} />
-                <span>{item.label}</span>
-              </button>
-            );
-          })}
+        <nav className="flex-1 p-3 overflow-y-auto" aria-label="Navigasi Utama">
+          {renderNavGroups(false)}
         </nav>
 
         <div className="p-3 border-t border-zinc-200 dark:border-zinc-800 space-y-2">
@@ -134,7 +276,7 @@ export function SidebarLayout({
             onClick={() => setMobileMenuOpen(false)}
             aria-hidden="true"
           />
-          <aside className="relative w-64 max-w-[80vw] bg-white dark:bg-zinc-900 border-r border-zinc-200 dark:border-zinc-800 flex flex-col z-10">
+          <aside className="relative w-64 max-w-[82vw] bg-white dark:bg-zinc-900 border-r border-zinc-200 dark:border-zinc-800 flex flex-col z-10">
             <div className="h-14 px-4 flex items-center justify-between border-b border-zinc-200 dark:border-zinc-800">
               <div className="flex items-center gap-2">
                 <div className="w-7 h-7 rounded-md bg-yellow-400 text-zinc-950 flex items-center justify-center">
@@ -150,27 +292,7 @@ export function SidebarLayout({
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <nav className="flex-1 p-3 space-y-1">
-              {NAV_ITEMS.map((item) => {
-                const Icon = item.icon;
-                const active = activePage === item.id;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => handleNav(item.id)}
-                    className={`w-full flex items-center gap-3 px-3 py-2.5 text-sm font-medium rounded-lg ${
-                      active
-                        ? 'bg-yellow-400/15 text-zinc-950 dark:text-yellow-300'
-                        : 'text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800'
-                    }`}
-                  >
-                    <Icon className="w-4 h-4 shrink-0" />
-                    <span>{item.label}</span>
-                  </button>
-                );
-              })}
-            </nav>
+            <nav className="flex-1 p-3 overflow-y-auto">{renderNavGroups(true)}</nav>
             <div className="p-3 border-t border-zinc-200 dark:border-zinc-800 space-y-2">
               <button
                 type="button"
@@ -207,7 +329,7 @@ export function SidebarLayout({
             </button>
             <div className="flex items-center gap-2 text-sm min-w-0">
               <span className="text-zinc-500 dark:text-zinc-400 hidden sm:inline">
-                {appName || 'ClipMedia'}
+                {activeGroup ? activeGroup.label : appName || 'ClipMedia'}
               </span>
               <span className="text-zinc-400 hidden sm:inline" aria-hidden="true">
                 /
@@ -216,7 +338,17 @@ export function SidebarLayout({
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
+            {activePage !== 'pipeline' && (
+              <button
+                type="button"
+                onClick={() => onNavigate('pipeline')}
+                className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors whitespace-nowrap shrink-0"
+              >
+                <KanbanSquare className="w-3.5 h-3.5 text-amber-600 dark:text-yellow-400" />
+                <span>Pipeline</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => onNavigate('upload')}

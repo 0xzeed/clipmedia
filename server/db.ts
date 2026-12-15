@@ -842,6 +842,163 @@ export function initDatabase(): void {
   ensureCol('agent_tasks', 'lease_token', 'TEXT');
   ensureCol('agent_tasks', 'lease_version', 'INTEGER NOT NULL DEFAULT 0');
 
+  // Phase 4: Content Production & Publishing Control Center (additive mirror of Migration 010)
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS content_projects (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      name TEXT NOT NULL,
+      slug TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      agent_id TEXT,
+      default_account_group_id TEXT,
+      default_account_ids_json TEXT NOT NULL DEFAULT '[]',
+      default_hashtags TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'active',
+      is_auto_project INTEGER NOT NULL DEFAULT 0,
+      auto_project_key TEXT,
+      workspace_type TEXT NOT NULL DEFAULT 'generic',
+      production_metadata_json TEXT NOT NULL DEFAULT '{}',
+      archived_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE (workspace_id, slug),
+      FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS content_batches (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      project_id TEXT,
+      agent_id TEXT,
+      name TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'draft',
+      default_account_group_id TEXT,
+      target_account_ids_json TEXT NOT NULL DEFAULT '[]',
+      schedule_mode TEXT NOT NULL DEFAULT 'draft',
+      schedule_start_at TEXT,
+      interval_minutes INTEGER NOT NULL DEFAULT 30,
+      approval_snapshot_json TEXT NOT NULL DEFAULT '{}',
+      metadata_json TEXT NOT NULL DEFAULT '{}',
+      archived_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS content_items (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      project_id TEXT,
+      batch_id TEXT,
+      agent_id TEXT,
+      source_task_id TEXT,
+      current_media_asset_id TEXT,
+      current_version_number INTEGER NOT NULL DEFAULT 0,
+      title TEXT NOT NULL,
+      caption TEXT NOT NULL DEFAULT '',
+      hashtags TEXT NOT NULL DEFAULT '',
+      platform_captions_json TEXT NOT NULL DEFAULT '{}',
+      target_account_ids_json TEXT NOT NULL DEFAULT '[]',
+      privacy_status TEXT NOT NULL DEFAULT 'public',
+      pipeline_stage TEXT NOT NULL DEFAULT 'idea',
+      review_status TEXT NOT NULL DEFAULT 'pending',
+      reviewed_by TEXT,
+      reviewed_at TEXT,
+      review_notes TEXT,
+      latest_approval_id TEXT,
+      latest_post_id TEXT,
+      scheduled_at TEXT,
+      production_metadata_json TEXT NOT NULL DEFAULT '{}',
+      telegram_card_chat_id TEXT,
+      telegram_card_message_id INTEGER,
+      idempotency_key TEXT,
+      archived_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS media_versions (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      content_item_id TEXT NOT NULL,
+      media_asset_id TEXT NOT NULL,
+      version_number INTEGER NOT NULL,
+      is_current INTEGER NOT NULL DEFAULT 0,
+      change_summary TEXT NOT NULL DEFAULT '',
+      source_task_id TEXT,
+      revision_id TEXT,
+      created_by_type TEXT NOT NULL DEFAULT 'agent',
+      created_by_id TEXT,
+      metadata_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL,
+      UNIQUE (content_item_id, version_number),
+      FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS content_revisions (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      content_item_id TEXT NOT NULL,
+      agent_id TEXT,
+      source_version_number INTEGER NOT NULL DEFAULT 1,
+      target_version_number INTEGER,
+      source_media_asset_id TEXT,
+      result_media_asset_id TEXT,
+      task_id TEXT,
+      instructions TEXT NOT NULL,
+      references_json TEXT NOT NULL DEFAULT '[]',
+      requested_by_type TEXT NOT NULL DEFAULT 'super_admin',
+      requested_by_id TEXT,
+      status TEXT NOT NULL DEFAULT 'requested',
+      resolution_notes TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      completed_at TEXT,
+      FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+    );
+  `);
+
+  // Phase 4 additive columns on existing tables
+  ensureCol('ai_agents', 'is_paused', 'INTEGER NOT NULL DEFAULT 0');
+  ensureCol('ai_agents', 'paused_at', 'TEXT');
+  ensureCol('ai_agents', 'pause_reason', 'TEXT');
+  ensureCol('ai_agents', 'capabilities_json', `TEXT NOT NULL DEFAULT '{"revision":false,"batch":false,"usage_metrics":false}'`);
+
+  ensureCol('media_assets', 'content_item_id', 'TEXT');
+  ensureCol('media_assets', 'project_id', 'TEXT');
+  ensureCol('media_assets', 'batch_id', 'TEXT');
+  ensureCol('media_assets', 'version_number', 'INTEGER');
+  ensureCol('media_assets', 'is_current_version', 'INTEGER NOT NULL DEFAULT 1');
+
+  ensureCol('agent_tasks', 'project_id', 'TEXT');
+  ensureCol('agent_tasks', 'content_item_id', 'TEXT');
+  ensureCol('agent_tasks', 'batch_id', 'TEXT');
+  ensureCol('agent_tasks', 'revision_id', 'TEXT');
+  ensureCol('agent_tasks', 'usage_metrics_json', `TEXT NOT NULL DEFAULT '{}'`);
+
+  ensureCol('telegram_chat_states', 'pending_input_type', 'TEXT');
+  ensureCol('telegram_chat_states', 'pending_input_payload_json', `TEXT NOT NULL DEFAULT '{}'`);
+  ensureCol('telegram_chat_states', 'pending_input_expires_at', 'TEXT');
+
+  ensureCol('telegram_publishing_approvals', 'content_item_id', 'TEXT');
+  ensureCol('telegram_publishing_approvals', 'batch_id', 'TEXT');
+  ensureCol('telegram_publishing_approvals', 'media_version_number', 'INTEGER');
+
+  ensureCol('posts', 'project_id', 'TEXT');
+  ensureCol('posts', 'content_item_id', 'TEXT');
+  ensureCol('posts', 'batch_id', 'TEXT');
+  ensureCol('posts', 'media_version_number', 'INTEGER');
+
+  ensureCol('app_settings', 'phase4_flags_json', `TEXT NOT NULL DEFAULT '{}'`);
+
+  ensureCol('telegram_outbound_outbox', 'message_type', `TEXT NOT NULL DEFAULT 'text'`);
+  ensureCol('telegram_outbound_outbox', 'media_url', 'TEXT');
+  ensureCol('telegram_outbound_outbox', 'reply_markup_json', `TEXT NOT NULL DEFAULT '{}'`);
+  ensureCol('telegram_outbound_outbox', 'parse_mode', `TEXT NOT NULL DEFAULT 'HTML'`);
+
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_jobs_ig_processing
       ON publish_jobs (platform, status, next_check_at);
@@ -855,6 +1012,18 @@ export function initDatabase(): void {
       ON publish_jobs (workspace_id, agent_id, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_api_keys_agent
       ON api_keys (workspace_id, agent_id);
+    CREATE INDEX IF NOT EXISTS idx_content_projects_ws_agent
+      ON content_projects (workspace_id, agent_id, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_content_batches_ws_status
+      ON content_batches (workspace_id, status, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_content_items_ws_stage
+      ON content_items (workspace_id, pipeline_stage, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_content_items_ws_project_batch
+      ON content_items (workspace_id, project_id, batch_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_media_versions_item
+      ON media_versions (workspace_id, content_item_id, version_number DESC);
+    CREATE INDEX IF NOT EXISTS idx_content_revisions_item
+      ON content_revisions (workspace_id, content_item_id, created_at DESC);
   `);
 }
 

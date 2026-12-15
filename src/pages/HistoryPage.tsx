@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Bot, Download, ExternalLink, RefreshCw, Search } from 'lucide-react';
+import { AlertTriangle, Bot, Download, ExternalLink, RefreshCw, RotateCcw, Search } from 'lucide-react';
 import { apiRequest, formatDateId } from '../api';
 import { PlatformIcon, platformLabel, StatusIndicator } from '../components/PlatformIcons';
 import type { AccountGroup, AiAgentSummary, HistoryItem, PlatformId, SocialAccount } from '../types';
@@ -29,6 +29,8 @@ export function HistoryPage({
   const [accountFilter, setAccountFilter] = useState(initialAccountId || 'all');
   const [statusFilter, setStatusFilter] = useState('all');
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [retryingPostId, setRetryingPostId] = useState<string | null>(null);
 
   useEffect(() => {
     if (initialAccountId) {
@@ -95,6 +97,48 @@ export function HistoryPage({
       return true;
     });
   }, [items, statusFilter, search]);
+
+  const partialPosts = useMemo(() => {
+    const map = new Map<
+      string,
+      { postId: string; title: string; publishedCount: number; failedCount: number; totalCount: number }
+    >();
+    for (const item of items) {
+      if (!item.post_id) continue;
+      const cur = map.get(item.post_id) || {
+        postId: item.post_id,
+        title: item.title,
+        publishedCount: 0,
+        failedCount: 0,
+        totalCount: 0,
+      };
+      cur.totalCount += 1;
+      if (item.status === 'Published') cur.publishedCount += 1;
+      if (item.status === 'Failed' || item.status === 'Action Required') cur.failedCount += 1;
+      map.set(item.post_id, cur);
+    }
+    return Array.from(map.values()).filter((p) => p.publishedCount > 0 && p.failedCount > 0);
+  }, [items]);
+
+  const handleRetryFailedTargetsOnly = async (postId: string, title: string) => {
+    setRetryingPostId(postId);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiRequest<{ ok: boolean; retriedCount: number; skippedPublishedCount: number }>(
+        `/api/posts/${postId}/retry-failed`,
+        { method: 'POST' }
+      );
+      setNotice(
+        `"${title}": ${res.retriedCount} target gagal dijadwalkan ulang ke antrean (${res.skippedPublishedCount} target yang sudah terbit tetap aman).`
+      );
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Gagal menjadwalkan ulang target yang gagal.');
+    } finally {
+      setRetryingPostId(null);
+    }
+  };
 
   const exportCsv = () => {
     const headers = [
@@ -175,6 +219,40 @@ export function HistoryPage({
       {error && (
         <div className="p-3 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-xs text-red-700 dark:text-red-300">
           {error}
+        </div>
+      )}
+      {notice && (
+        <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900 text-xs text-emerald-700 dark:text-emerald-300">
+          {notice}
+        </div>
+      )}
+      {partialPosts.length > 0 && (
+        <div className="p-4 rounded-xl bg-amber-50 dark:bg-amber-950/20 border border-amber-300/80 dark:border-amber-800/70 space-y-2.5">
+          <div className="flex items-center gap-2 text-xs font-semibold text-amber-900 dark:text-amber-200">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span>{partialPosts.length} Konten Berstatus Terbit Sebagian (Partially Published)</span>
+          </div>
+          <div className="divide-y divide-amber-200/70 dark:divide-amber-900/50">
+            {partialPosts.map((p) => (
+              <div key={p.postId} className="py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="min-w-0">
+                  <p className="font-semibold text-zinc-900 dark:text-zinc-100 truncate">{p.title}</p>
+                  <p className="text-[11px] text-amber-800 dark:text-amber-300 font-mono-tabular">
+                    {p.publishedCount} terbit · {p.failedCount} gagal · {p.totalCount} total target
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={retryingPostId === p.postId}
+                  onClick={() => void handleRetryFailedTargetsOnly(p.postId, p.title)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-amber-600 hover:bg-amber-500 text-white disabled:opacity-50 shrink-0"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>{retryingPostId === p.postId ? 'Menjadwalkan...' : 'Ulangi Gagal Saja'}</span>
+                </button>
+              </div>
+            ))}
+          </div>
         </div>
       )}
 
