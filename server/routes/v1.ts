@@ -6,6 +6,13 @@ import { z } from 'zod';
 import { db, getTrustedProductionUrl, IS_SERVERLESS, newId, normalizeUtcIso, nowIso } from '../db.ts';
 import { sha256Hex } from '../crypto.ts';
 import { getInfraStatus, getPreviewOrigin } from '../config.ts';
+import {
+  buildPaginationMeta,
+  isHighFrequencyPollingPath,
+  parsePaginationParams,
+  sendJsonWithEtag,
+  truncatePreview,
+} from '../httpUtils.ts';
 import { createPresignedUpload, resolveSafeLocalPath, verifyStoredObject } from '../storage.ts';
 import { validateExternalUrl } from '../ssrf.ts';
 import { dispatchWebhookEvent } from '../webhooks.ts';
@@ -184,7 +191,11 @@ function logApiActivity(
   } catch {
     // Non-blocking local audit log
   }
-  void recordApiActivityLogInSupabase(entry);
+  const isRoutinePollingSuccess =
+    statusCode >= 200 && statusCode < 300 && !errorMessage && isHighFrequencyPollingPath(req.method, req.originalUrl);
+  if (!isRoutinePollingSuccess) {
+    void recordApiActivityLogInSupabase(entry);
+  }
 }
 
 function requireApiKey(permission?: string | string[]) {
@@ -1185,32 +1196,37 @@ export function createV1Router(): express.Router {
 
   router.get('/agent/me', requireApiKey(), (req: AuthedApiRequest, res) => {
     const agent = req.agent || null;
-    res.json({
-      authenticated: true,
-      apiKey: {
-        id: req.apiKey!.id,
-        name: req.apiKey!.name,
-        keyPrefix: req.apiKey!.key_prefix,
+    sendJsonWithEtag(
+      req,
+      res,
+      {
+        authenticated: true,
+        apiKey: {
+          id: req.apiKey!.id,
+          name: req.apiKey!.name,
+          keyPrefix: req.apiKey!.key_prefix,
+        },
+        agent: agent
+          ? {
+              id: agent.id,
+              name: agent.name,
+              slug: agent.slug,
+              agentType: agent.agent_type,
+              description: agent.description,
+              isEnabled: agent.is_enabled,
+              approvalRequired: agent.approval_required,
+              lastActivityAt: agent.last_activity_at,
+              lastHeartbeatAt: agent.last_heartbeat_at,
+            }
+          : null,
+        isLegacyUnscoped: Boolean(req.isLegacyUnscoped),
+        effectivePermissions: req.apiPermissions || [],
+        allowedGroupIds: req.allowedGroupIds || [],
+        allowedAccountIds: req.allowedAccountIds || [],
+        allowedAccountCount: (req.allowedAccountIds || []).length,
       },
-      agent: agent
-        ? {
-            id: agent.id,
-            name: agent.name,
-            slug: agent.slug,
-            agentType: agent.agent_type,
-            description: agent.description,
-            isEnabled: agent.is_enabled,
-            approvalRequired: agent.approval_required,
-            lastActivityAt: agent.last_activity_at,
-            lastHeartbeatAt: agent.last_heartbeat_at,
-          }
-        : null,
-      isLegacyUnscoped: Boolean(req.isLegacyUnscoped),
-      effectivePermissions: req.apiPermissions || [],
-      allowedGroupIds: req.allowedGroupIds || [],
-      allowedAccountIds: req.allowedAccountIds || [],
-      allowedAccountCount: (req.allowedAccountIds || []).length,
-    });
+      15
+    );
   });
 
   router.post('/agent/heartbeat', requireApiKey(), async (req: AuthedApiRequest, res) => {
@@ -1241,9 +1257,8 @@ export function createV1Router(): express.Router {
       }
 
       const sourceParam = String(req.query.source || 'all').toLowerCase();
-      const page = Math.max(1, Number(req.query.page || 1) || 1);
-      const pageSize = Math.max(1, Math.min(100, Number(req.query.pageSize || req.query.limit || 24) || 24));
-      const offset = (page - 1) * pageSize;
+      const pagination = parsePaginationParams(req.query, 24, 100);
+      const { page, pageSize, offset } = pagination;
 
       let sourceClause = '';
       if (sourceParam === 'muse' || sourceParam === 'muse_agent') {
@@ -1294,7 +1309,7 @@ export function createV1Router(): express.Router {
           mediaAssetId: String(r.id),
           title: (r.title as string) || cleanDefaultTitle(String(r.original_filename || 'video')),
           original_filename: String(r.original_filename),
-          caption: String(r.caption || ''),
+          caption: truncatePreview(r.caption || '', 180),
           hashtags: String(r.hashtags || ''),
           tags: String(r.tags || ''),
           mime_type: String(r.mime_type),
@@ -1323,12 +1338,7 @@ export function createV1Router(): express.Router {
       const items = rows.map(formatV1Media);
       res.json({
         items,
-        pagination: {
-          page,
-          pageSize,
-          totalItems: Number(totalRow?.cnt || 0),
-          totalPages: Math.max(1, Math.ceil(Number(totalRow?.cnt || 0) / pageSize)),
-        },
+        pagination: buildPaginationMeta(Number(totalRow?.cnt || 0), pagination),
       });
     }
   );
@@ -2385,7 +2395,7 @@ export function createV1Router(): express.Router {
         token_expires_at: a.token_expires_at,
       };
     });
-    res.json({ accounts });
+    sendJsonWithEtag(req, res, { accounts }, 30);
   });
 
   router.get('/account-groups', requireApiKey('accounts:read'), (req: AuthedApiRequest, res) => {
@@ -2416,7 +2426,7 @@ export function createV1Router(): express.Router {
         : members.filter((m) => allowedAccountSet.has(String(m.id)));
       return { ...g, members: visibleMembers };
     });
-    res.json({ accountGroups: withMembers });
+    sendJsonWithEtag(req, res, { accountGroups: withMembers }, 30);
   });
 
   function isJobAuthorizedForRequest(
@@ -2457,17 +2467,41 @@ export function createV1Router(): express.Router {
       params.push(...allowedIds);
     }
 
+    const pagination = parsePaginationParams(req.query, 30, 100);
+    const totalRow = db
+      .prepare(
+        `SELECT COUNT(*) AS cnt
+         FROM publish_jobs j
+         JOIN posts p ON p.id = j.post_id
+         WHERE ${whereParts.join(' AND ')}`
+      )
+      .get(...params) as { cnt: number };
+
     const rawJobs = db
       .prepare(
-        `SELECT j.*, p.title, sa.display_name AS account_name
+        `SELECT j.id, j.post_id, j.post_target_id, j.media_asset_id, j.social_account_id,
+                j.platform, j.status, j.processing_stage, j.progress_pct,
+                j.scheduled_for, j.started_at, j.completed_at, j.next_retry_at,
+                j.retry_count, j.max_retries, j.external_container_id, j.external_container_status,
+                j.processing_started_at, j.last_checked_at, j.next_check_at,
+                j.processing_attempts, j.publish_submitted_at,
+                j.platform_post_id, j.published_url, j.duration_ms,
+                j.error_code, j.error_message, j.agent_id,
+                j.created_at, j.updated_at,
+                p.title, sa.display_name AS account_name
          FROM publish_jobs j
          JOIN posts p ON p.id = j.post_id
          JOIN social_accounts sa ON sa.id = j.social_account_id
          WHERE ${whereParts.join(' AND ')}
-         ORDER BY j.created_at DESC LIMIT 100`
+         ORDER BY j.created_at DESC
+         LIMIT ? OFFSET ?`
       )
-      .all(...params) as Array<Record<string, unknown>>;
-    res.json({ jobs: rawJobs.map(formatJobForMuse) });
+      .all(...params, pagination.limit, pagination.offset) as Array<Record<string, unknown>>;
+
+    res.json({
+      jobs: rawJobs.map(formatJobForMuse),
+      pagination: buildPaginationMeta(Number(totalRow?.cnt || 0), pagination),
+    });
   });
 
   router.get('/jobs/:id', requireApiKey('jobs:read'), async (req: AuthedApiRequest, res) => {
@@ -2688,6 +2722,7 @@ export function createV1Router(): express.Router {
 
   router.get('/content', requireApiKey('jobs:read'), (req: AuthedApiRequest, res) => {
     const wsId = req.apiKey!.workspace_id;
+    const pagination = parsePaginationParams(req.query, 30, 100);
     const params: Array<string | number | null> = [wsId];
     let scopeClause = '';
     if (req.agent) {
@@ -2697,9 +2732,13 @@ export function createV1Router(): express.Router {
       scopeClause = 'AND p.api_key_id = ?';
       params.push(req.apiKey!.id);
     }
-    const posts = db
+    const totalRow = db
+      .prepare(`SELECT COUNT(*) AS cnt FROM posts p WHERE p.workspace_id = ? ${scopeClause}`)
+      .get(...params) as { cnt: number };
+
+    const rawPosts = db
       .prepare(
-        `SELECT p.id, p.title, p.universal_caption, p.hashtags, p.tags, p.instructions_json, p.source_type, p.agent_id,
+        `SELECT p.id, p.title, p.universal_caption, p.hashtags, p.tags, p.source_type, p.agent_id,
                 ag.name AS agent_name, p.schedule_mode, p.scheduled_at, p.created_at, p.updated_at,
                 ma.id AS media_asset_id, ma.original_filename, ma.file_size_bytes,
                 ma.duration_seconds, ma.width, ma.height, ma.status AS media_status
@@ -2708,14 +2747,23 @@ export function createV1Router(): express.Router {
          LEFT JOIN ai_agents ag ON ag.id = p.agent_id
          WHERE p.workspace_id = ? ${scopeClause}
          ORDER BY p.created_at DESC
-         LIMIT 100`
+         LIMIT ? OFFSET ?`
       )
-      .all(...params);
-    res.json({ content: posts });
+      .all(...params, pagination.limit, pagination.offset) as Array<Record<string, unknown>>;
+
+    const posts = rawPosts.map((p) => ({
+      ...p,
+      universal_caption: truncatePreview(p.universal_caption, 200),
+    }));
+    res.json({
+      content: posts,
+      pagination: buildPaginationMeta(Number(totalRow?.cnt || 0), pagination),
+    });
   });
 
   router.get('/history', requireApiKey('history:read'), (req: AuthedApiRequest, res) => {
     const wsId = req.apiKey!.workspace_id;
+    const pagination = parsePaginationParams(req.query, 30, 100);
     const params: Array<string | number | null> = [wsId];
     let scopeClause = '';
     if (req.agent) {
@@ -2724,14 +2772,23 @@ export function createV1Router(): express.Router {
     } else if (!req.isLegacyUnscoped) {
       const allowedIds = req.allowedAccountIds || [];
       if (allowedIds.length === 0) {
-        res.json({ history: [] });
+        res.json({ history: [], pagination: buildPaginationMeta(0, pagination) });
         return;
       }
       scopeClause = `AND j.social_account_id IN (${allowedIds.map(() => '?').join(',')})`;
       params.push(...allowedIds);
     }
 
-    const rows = db
+    const totalRow = db
+      .prepare(
+        `SELECT COUNT(*) AS cnt
+         FROM publish_jobs j
+         JOIN posts p ON p.id = j.post_id
+         WHERE j.workspace_id = ? AND j.status IN ('Published', 'Failed', 'Cancelled', 'Action Required') ${scopeClause}`
+      )
+      .get(...params) as { cnt: number };
+
+    const rawRows = db
       .prepare(
         `SELECT j.id, p.title, p.universal_caption, p.source_type, COALESCE(j.agent_id, p.agent_id) AS agent_id,
                 ag.name AS agent_name, j.platform, j.social_account_id,
@@ -2743,10 +2800,19 @@ export function createV1Router(): express.Router {
          LEFT JOIN ai_agents ag ON ag.id = COALESCE(j.agent_id, p.agent_id)
          WHERE j.workspace_id = ? AND j.status IN ('Published', 'Failed', 'Cancelled', 'Action Required') ${scopeClause}
          ORDER BY COALESCE(j.completed_at, j.updated_at) DESC
-         LIMIT 200`
+         LIMIT ? OFFSET ?`
       )
-      .all(...params);
-    res.json({ history: rows });
+      .all(...params, pagination.limit, pagination.offset) as Array<Record<string, unknown>>;
+
+    const rows = rawRows.map((r) => ({
+      ...r,
+      universal_caption: truncatePreview(r.universal_caption, 160),
+      error_message: r.error_message ? truncatePreview(r.error_message, 240) : null,
+    }));
+    res.json({
+      history: rows,
+      pagination: buildPaginationMeta(Number(totalRow?.cnt || 0), pagination),
+    });
   });
 
   // =========================================================================
@@ -2769,15 +2835,20 @@ export function createV1Router(): express.Router {
     const agent = requireBoundAgent(req, res);
     if (!agent) return;
     const status = typeof req.query.status === 'string' ? req.query.status.trim() : undefined;
-    const limit = Math.max(1, Math.min(100, Number(req.query.limit) || 30));
+    const pagination = parsePaginationParams(req.query, 30, 100);
     try {
-      const tasks = await listAgentTasksAsync({
+      const allTasks = await listAgentTasksAsync({
         workspaceId: req.apiKey!.workspace_id,
         agentId: agent.id,
         status,
-        limit,
+        limit: Math.min(200, pagination.offset + pagination.limit),
       });
-      res.json({ agentId: agent.id, tasks });
+      const slice = allTasks.slice(pagination.offset, pagination.offset + pagination.limit);
+      res.json({
+        agentId: agent.id,
+        tasks: slice,
+        pagination: buildPaginationMeta(allTasks.length, pagination),
+      });
     } catch (err) {
       res.status(503).json({
         error: err instanceof Error ? err.message : 'Gagal memuat antrean tugas agen dari Supabase.',
@@ -3313,11 +3384,23 @@ export function createV1Router(): express.Router {
   router.get('/projects', requireApiKey(), async (req: AuthedApiRequest, res) => {
     const agent = requireBoundAgent(req, res);
     if (!agent) return;
-    const projects = await listContentProjects(req.apiKey!.workspace_id, {
+    const pagination = parsePaginationParams(req.query, 30, 100);
+    const allProjects = await listContentProjects(req.apiKey!.workspace_id, {
       agentId: agent.id,
       strictAgentIsolation: true,
     });
-    res.json({ projects });
+    const paged = allProjects
+      .slice(pagination.offset, pagination.offset + pagination.limit)
+      .map(({ production_metadata: _pm, ...summary }) => summary);
+    sendJsonWithEtag(
+      req,
+      res,
+      {
+        projects: paged,
+        pagination: buildPaginationMeta(allProjects.length, pagination),
+      },
+      20
+    );
   });
 
   router.post('/projects', requireApiKey(), async (req: AuthedApiRequest, res) => {
@@ -3365,7 +3448,8 @@ export function createV1Router(): express.Router {
   router.get('/content-items', requireApiKey(), async (req: AuthedApiRequest, res) => {
     const agent = requireBoundAgent(req, res);
     if (!agent) return;
-    const items = await listContentItems(req.apiKey!.workspace_id, {
+    const pagination = parsePaginationParams(req.query, 30, 100);
+    const allItems = await listContentItems(req.apiKey!.workspace_id, {
       agentId: agent.id,
       strictAgentIsolation: true,
       projectId: typeof req.query.projectId === 'string' ? req.query.projectId : undefined,
@@ -3373,7 +3457,16 @@ export function createV1Router(): express.Router {
       stage: typeof req.query.stage === 'string' ? req.query.stage : undefined,
       search: typeof req.query.search === 'string' ? req.query.search : undefined,
     });
-    res.json({ items });
+    const items = allItems
+      .slice(pagination.offset, pagination.offset + pagination.limit)
+      .map(({ production_metadata: _pm, platform_captions: _pc, ...summary }) => ({
+        ...summary,
+        caption: truncatePreview(summary.caption, 180),
+      }));
+    res.json({
+      items,
+      pagination: buildPaginationMeta(allItems.length, pagination),
+    });
   });
 
   router.post('/content-items', requireApiKey(), async (req: AuthedApiRequest, res) => {
@@ -3503,11 +3596,16 @@ export function createV1Router(): express.Router {
   router.get('/batches', requireApiKey(), async (req: AuthedApiRequest, res) => {
     const agent = requireBoundAgent(req, res);
     if (!agent) return;
-    const batches = await listContentBatches(req.apiKey!.workspace_id, {
+    const pagination = parsePaginationParams(req.query, 30, 100);
+    const allBatches = await listContentBatches(req.apiKey!.workspace_id, {
       agentId: agent.id,
       projectId: typeof req.query.projectId === 'string' ? req.query.projectId : undefined,
     });
-    res.json({ batches });
+    const batches = allBatches.slice(pagination.offset, pagination.offset + pagination.limit);
+    res.json({
+      batches,
+      pagination: buildPaginationMeta(allBatches.length, pagination),
+    });
   });
 
   router.post('/batches', requireApiKey(), async (req: AuthedApiRequest, res) => {

@@ -31,7 +31,7 @@ export function ensureBackendReady(forceHydrate = false): Promise<void> {
       }));
       if (hydrateRes.hydrated) {
         lastHydratedAt = Date.now();
-        if (hydrateRes.workspacesLoaded > 0) {
+        if (hydrateRes.workspacesLoaded > 0 && process.env.NODE_ENV !== 'production') {
           console.log(`[ClipMedia] ${hydrateRes.message}`);
         }
       } else {

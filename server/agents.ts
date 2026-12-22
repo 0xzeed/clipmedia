@@ -8,6 +8,7 @@ import {
 } from './supabase.ts';
 import { hydrateAiAgentRowLocally, refreshAccountGroupsFromSupabase, refreshAgentsFromSupabase } from './sync.ts';
 import { ALLOWED_API_KEY_SCOPES, computeApiKeyStatus } from './apiKeys.ts';
+import { shouldRunThrottledWrite } from './httpUtils.ts';
 
 export type AiAgentType = 'muse_ai' | 'custom_agent' | 'external_automation';
 export type AgentConnectionStatus = 'active' | 'idle' | 'never_connected' | 'disabled' | 'archived';
@@ -946,6 +947,12 @@ export async function touchAgentActivity(params: {
     }
   } catch {
     // Non-blocking local mirror
+  }
+
+  const throttleIntervalMs = params.isHeartbeat ? 2 * 60_000 : 5 * 60_000;
+  const throttleKey = `agent_activity:${params.agentId}:${params.isHeartbeat ? 'hb' : 'req'}`;
+  if (!shouldRunThrottledWrite(throttleKey, throttleIntervalMs)) {
+    return;
   }
 
   const admin = createSupabaseAdminClient();

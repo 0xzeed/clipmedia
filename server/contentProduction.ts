@@ -1,5 +1,6 @@
 import { db, newId, nowIso, normalizeUtcIso, PLATFORMS, type PlatformType } from './db.ts';
 import { createSupabaseAdminClient, sanitizeSupabaseErrorMessage } from './supabase.ts';
+import { runWithTtlDedup } from './httpUtils.ts';
 import {
   ensurePhase4ProductionHydrated,
   ensureSingleContentItemHydrated,
@@ -725,6 +726,8 @@ export async function listContentProjects(
       includeItems: true,
       includeVersions: false,
       includeRevisions: false,
+      includeMedia: false,
+      includeJobs: false,
     });
   }
 
@@ -1279,7 +1282,9 @@ export async function listContentItems(
       includeBatches: true,
       includeItems: true,
       includeVersions: true,
-      includeRevisions: true,
+      includeRevisions: false,
+      includeMedia: false,
+      includeJobs: false,
     });
   }
 
@@ -2839,6 +2844,8 @@ export async function listContentBatches(
       includeItems: true,
       includeVersions: false,
       includeRevisions: false,
+      includeMedia: false,
+      includeJobs: false,
     });
   }
   const conds = ['workspace_id = ?', 'archived_at IS NULL'];
@@ -3631,37 +3638,43 @@ export async function getProductionMonitorSnapshot(
   const nowMs = Date.now();
   const since24h = new Date(nowMs - 24 * 60 * 60 * 1000).toISOString();
 
-  // Lightweight targeted pull of agents + recent agent_tasks from Supabase when available
+  // Lightweight targeted pull of agents + recent agent_tasks from Supabase with 15s TTL dedup
   const admin = createSupabaseAdminClient();
   if (admin) {
-    try {
-      const [agRes, taskRes] = await Promise.all([
-        admin.from('ai_agents').select('*').eq('workspace_id', workspaceId).is('archived_at', null),
-        admin
-          .from('agent_tasks')
-          .select('*')
-          .eq('workspace_id', workspaceId)
-          .order('created_at', { ascending: false })
-          .limit(80),
-      ]);
-      if (!agRes.error && Array.isArray(agRes.data)) {
-        const { hydrateAiAgentRowLocally } = await import('./sync.ts');
-        mirrorLocallyWithoutFk(() => {
-          for (const a of agRes.data as Array<Record<string, unknown>>) {
-            hydrateAiAgentRowLocally(a);
+    await runWithTtlDedup(
+      `prod_monitor_pull:${workspaceId}`,
+      15_000,
+      async () => {
+        try {
+          const [agRes, taskRes] = await Promise.all([
+            admin.from('ai_agents').select('*').eq('workspace_id', workspaceId).is('archived_at', null),
+            admin
+              .from('agent_tasks')
+              .select('*')
+              .eq('workspace_id', workspaceId)
+              .order('created_at', { ascending: false })
+              .limit(40),
+          ]);
+          if (!agRes.error && Array.isArray(agRes.data)) {
+            const { hydrateAiAgentRowLocally } = await import('./sync.ts');
+            mirrorLocallyWithoutFk(() => {
+              for (const a of agRes.data as Array<Record<string, unknown>>) {
+                hydrateAiAgentRowLocally(a);
+              }
+            });
           }
-        });
-      }
-      if (!taskRes.error && Array.isArray(taskRes.data)) {
-        mirrorLocallyWithoutFk(() => {
-          for (const t of taskRes.data as Array<Record<string, unknown>>) {
-            hydrateAgentTaskLocally(t);
+          if (!taskRes.error && Array.isArray(taskRes.data)) {
+            mirrorLocallyWithoutFk(() => {
+              for (const t of taskRes.data as Array<Record<string, unknown>>) {
+                hydrateAgentTaskLocally(t);
+              }
+            });
           }
-        });
+        } catch {
+          // fall through to local SQLite snapshot
+        }
       }
-    } catch {
-      // fall through to local SQLite snapshot
-    }
+    );
   }
 
   const agents = (await listWorkspaceAgents({ workspaceId })).filter((a) => !a.archived_at);

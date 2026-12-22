@@ -29,6 +29,11 @@ import {
   verifyTokenEncryptionKey,
 } from '../config.ts';
 import {
+  buildPaginationMeta,
+  parsePaginationParams,
+  truncatePreview,
+} from '../httpUtils.ts';
+import {
   buildR2CorsPolicy,
   createPresignedThumbnailUpload,
   createPresignedUpload,
@@ -136,6 +141,7 @@ import {
   flushPendingSync,
   getPhase4FeatureFlags,
   hydrateFromSupabase,
+  invalidateApiKeyCache,
   persistNewPostAndJobsAuthoritative,
   refreshAccountGroupsFromSupabase,
   refreshAgentsFromSupabase,
@@ -1108,10 +1114,9 @@ export function createAppRouter(): express.Router {
           : 'external-cron'
         : 'super-admin-cron');
 
-    // Always pull latest scheduled jobs, OAuth tokens, and Telegram configs on serverless workers
-    if (IS_SERVERLESS) {
-      await hydrateFromSupabase().catch(() => undefined);
-    }
+    // processPendingQueue() atomically claims due jobs directly from Supabase and
+    // selectively hydrates only claimed job contexts (posts/targets/media/accounts/OAuth).
+    // Never call full hydrateFromSupabase() on every 1-minute cron tick.
 
     const workerId = `cron-worker-${newId().slice(0, 8)}`;
     const summary = await processPendingQueue(workerId, batchSize, triggerSource);
@@ -2995,15 +3000,22 @@ export function createAppRouter(): express.Router {
     if (getInfraStatus().supabaseConfigured) {
       await refreshMediaAssetsFromSupabase(wsId).catch(() => undefined);
     }
+    const pagination = parsePaginationParams(req.query, 30, 100);
+    const totalRow = db
+      .prepare(`SELECT COUNT(*) AS cnt FROM media_assets WHERE workspace_id = ?`)
+      .get(wsId) as { cnt: number };
     const rows = db
       .prepare(
         `SELECT id, original_filename, title, mime_type, file_size_bytes, duration_seconds, width, height,
                 storage_provider, source_type, status, storage_status, protect_from_auto_delete,
                 retention_hours, expires_at, deleted_at, created_at
-         FROM media_assets WHERE workspace_id = ? ORDER BY created_at DESC LIMIT 100`
+         FROM media_assets WHERE workspace_id = ? ORDER BY created_at DESC LIMIT ? OFFSET ?`
       )
-      .all(wsId);
-    res.json({ media: rows });
+      .all(wsId, pagination.limit, pagination.offset);
+    res.json({
+      media: rows,
+      pagination: buildPaginationMeta(Number(totalRow?.cnt || 0), pagination),
+    });
   });
 
   // =========================================================================
@@ -3262,20 +3274,26 @@ export function createAppRouter(): express.Router {
       await refreshPublishJobsFromSupabase(wsId).catch(() => undefined);
     }
     const baseUrl = getPreviewOrigin(req);
+    const pagination = parsePaginationParams(req.query, 30, 100);
+    const totalContentRow = db
+      .prepare(`SELECT COUNT(*) AS cnt FROM posts WHERE workspace_id = ?`)
+      .get(wsId) as { cnt: number };
 
     const posts = db
       .prepare(
-        `SELECT p.*, ag.name AS agent_name, ma.original_filename, ma.mime_type, ma.file_size_bytes, ma.duration_seconds,
-                ma.width, ma.height, ma.storage_provider, ma.object_key, ma.status AS media_status,
-                ma.deleted_at AS media_deleted_at
+        `SELECT p.id, p.workspace_id, p.media_asset_id, p.title, p.universal_caption, p.hashtags, p.tags,
+                p.source_type, p.agent_id, ag.name AS agent_name, p.schedule_mode, p.scheduled_at,
+                p.created_at, p.updated_at, ma.original_filename, ma.mime_type, ma.file_size_bytes,
+                ma.duration_seconds, ma.width, ma.height, ma.storage_provider, ma.object_key,
+                ma.status AS media_status, ma.deleted_at AS media_deleted_at
          FROM posts p
          JOIN media_assets ma ON ma.id = p.media_asset_id
          LEFT JOIN ai_agents ag ON ag.id = p.agent_id
          WHERE p.workspace_id = ?
          ORDER BY p.created_at DESC
-         LIMIT 150`
+         LIMIT ? OFFSET ?`
       )
-      .all(wsId) as Array<{
+      .all(wsId, pagination.limit, pagination.offset) as Array<{
       id: string;
       workspace_id: string;
       media_asset_id: string;
@@ -3426,6 +3444,7 @@ export function createAppRouter(): express.Router {
 
     res.json({
       items,
+      pagination: buildPaginationMeta(Number(totalContentRow?.cnt || 0), pagination),
       museStatus: {
         activeApiKeys,
         lastActivity,
@@ -3780,9 +3799,26 @@ export function createAppRouter(): express.Router {
       params.push(accountGroupId);
     }
 
+    const pagination = parsePaginationParams(req.query, 50, 150);
+    const totalQueueRow = db
+      .prepare(
+        `SELECT COUNT(*) AS cnt
+         FROM publish_jobs j
+         JOIN posts p ON p.id = j.post_id
+         WHERE ${whereParts.join(' AND ')}`
+      )
+      .get(...params) as { cnt: number };
+
     const jobs = db
       .prepare(
-        `SELECT j.*, p.title, p.universal_caption, p.hashtags, p.source_type,
+        `SELECT j.id, j.workspace_id, j.post_id, j.post_target_id, j.media_asset_id, j.social_account_id,
+                j.platform, j.status, j.processing_stage, j.progress_pct,
+                j.scheduled_for, j.started_at, j.completed_at, j.next_retry_at,
+                j.retry_count, j.max_retries, j.external_container_id, j.external_container_status,
+                j.platform_post_id, j.published_url, j.duration_ms,
+                j.error_code, j.error_message, j.locked_at, j.locked_by,
+                j.created_at, j.updated_at,
+                p.title, p.universal_caption, p.hashtags, p.source_type,
                 COALESCE(j.agent_id, p.agent_id) AS resolved_agent_id,
                 ag.name AS agent_name,
                 sa.display_name AS account_name, sa.username AS account_username,
@@ -3794,15 +3830,20 @@ export function createAppRouter(): express.Router {
          LEFT JOIN ai_agents ag ON ag.id = COALESCE(j.agent_id, p.agent_id)
          WHERE ${whereParts.join(' AND ')}
          ORDER BY j.created_at DESC
-         LIMIT 300`
+         LIMIT ? OFFSET ?`
       )
-      .all(...params) as Array<Record<string, unknown>>;
+      .all(...params, pagination.limit, pagination.offset) as Array<Record<string, unknown>>;
     const normalizedJobs = jobs.map((r) => ({
       ...r,
+      universal_caption: truncatePreview(r.universal_caption, 200),
       agent_id: (r.resolved_agent_id as string) ?? null,
     }));
-    const diagnostics = await getQueueDiagnostics(wsId).catch(() => null);
-    res.json({ jobs: normalizedJobs, diagnostics });
+    const diagnostics = await getQueueDiagnostics(wsId, { skipRefresh: true }).catch(() => null);
+    res.json({
+      jobs: normalizedJobs,
+      pagination: buildPaginationMeta(Number(totalQueueRow?.cnt || 0), pagination),
+      diagnostics,
+    });
   });
 
   router.get('/queue/diagnostics', async (req: AuthedRequest, res) => {
@@ -4020,12 +4061,9 @@ export function createAppRouter(): express.Router {
         : DEFAULT_WORKER_BATCH_SIZE;
 
     try {
-      if (IS_SERVERLESS) {
-        await hydrateFromSupabase().catch(() => undefined);
-      }
       const workerId = `manual-super-admin-${newId().slice(0, 8)}`;
       const summary = await processPendingQueue(workerId, batchSize, 'manual-ui');
-      const diagnostics = await getQueueDiagnostics(wsId).catch(() => null);
+      const diagnostics = await getQueueDiagnostics(wsId, { skipRefresh: false }).catch(() => null);
       res.json({ ok: true, summary, diagnostics });
     } catch (err) {
       sendRouteError(res, err, 'Gagal memproses atau menyinkronkan antrean publikasi.');
@@ -4069,7 +4107,17 @@ export function createAppRouter(): express.Router {
       params.push(accountGroupId);
     }
 
-    const rows = db
+    const pagination = parsePaginationParams(req.query, 50, 150);
+    const totalHistoryRow = db
+      .prepare(
+        `SELECT COUNT(*) AS cnt
+         FROM publish_jobs j
+         JOIN posts p ON p.id = j.post_id
+         WHERE ${whereParts.join(' AND ')}`
+      )
+      .get(...params) as { cnt: number };
+
+    const rawRows = db
       .prepare(
         `SELECT j.id, j.post_id, j.social_account_id, p.title, p.universal_caption, p.hashtags, p.source_type,
                 COALESCE(j.agent_id, p.agent_id) AS agent_id, ag.name AS agent_name,
@@ -4083,10 +4131,17 @@ export function createAppRouter(): express.Router {
          LEFT JOIN ai_agents ag ON ag.id = COALESCE(j.agent_id, p.agent_id)
          WHERE ${whereParts.join(' AND ')}
          ORDER BY COALESCE(j.completed_at, j.updated_at) DESC
-         LIMIT 500`
+         LIMIT ? OFFSET ?`
       )
-      .all(...params);
-    res.json({ history: rows });
+      .all(...params, pagination.limit, pagination.offset) as Array<Record<string, unknown>>;
+    const rows = rawRows.map((r) => ({
+      ...r,
+      universal_caption: truncatePreview(r.universal_caption, 180),
+    }));
+    res.json({
+      history: rows,
+      pagination: buildPaginationMeta(Number(totalHistoryRow?.cnt || 0), pagination),
+    });
   });
 
   // =========================================================================
@@ -5605,6 +5660,7 @@ export function createAppRouter(): express.Router {
         });
         return;
       }
+      invalidateApiKeyCache();
       res.json({
         ok: true,
         apiKey: result.apiKey,
@@ -6669,12 +6725,17 @@ export function createAppRouter(): express.Router {
   // --- Content Projects ---
   router.get('/projects', async (req: AuthedRequest, res) => {
     const wsId = req.session!.workspaceId;
+    const pagination = parsePaginationParams(req.query, 50, 100);
     try {
-      const projects = await listContentProjects(wsId, {
+      const allProjects = await listContentProjects(wsId, {
         agentId: typeof req.query.agentId === 'string' ? req.query.agentId : undefined,
         includeArchived: req.query.includeArchived === '1' || req.query.includeArchived === 'true',
       });
-      res.json({ projects });
+      const projects = allProjects.slice(pagination.offset, pagination.offset + pagination.limit);
+      res.json({
+        projects,
+        pagination: buildPaginationMeta(allProjects.length, pagination),
+      });
     } catch (err) {
       sendRouteError(res, err, 'Gagal memuat daftar proyek konten.');
     }
@@ -6791,8 +6852,9 @@ export function createAppRouter(): express.Router {
   // --- Content Items & Pipeline ---
   router.get('/content-items', async (req: AuthedRequest, res) => {
     const wsId = req.session!.workspaceId;
+    const pagination = parsePaginationParams(req.query, 50, 150);
     try {
-      const items = await listContentItems(wsId, {
+      const allItems = await listContentItems(wsId, {
         search: typeof req.query.search === 'string' ? req.query.search : undefined,
         agentId: typeof req.query.agentId === 'string' ? req.query.agentId : undefined,
         projectId: typeof req.query.projectId === 'string' ? req.query.projectId : undefined,
@@ -6801,7 +6863,11 @@ export function createAppRouter(): express.Router {
         reviewStatus: typeof req.query.reviewStatus === 'string' ? req.query.reviewStatus : undefined,
         includeArchived: req.query.includeArchived === '1' || req.query.includeArchived === 'true',
       });
-      res.json({ items });
+      const items = allItems.slice(pagination.offset, pagination.offset + pagination.limit);
+      res.json({
+        items,
+        pagination: buildPaginationMeta(allItems.length, pagination),
+      });
     } catch (err) {
       sendRouteError(res, err, 'Gagal memuat daftar konten pipeline.');
     }
@@ -7172,12 +7238,17 @@ export function createAppRouter(): express.Router {
 
   // --- Content Batches ---
   router.get('/batches', async (req: AuthedRequest, res) => {
+    const pagination = parsePaginationParams(req.query, 50, 100);
     try {
-      const batches = await listContentBatches(req.session!.workspaceId, {
+      const allBatches = await listContentBatches(req.session!.workspaceId, {
         projectId: typeof req.query.projectId === 'string' ? req.query.projectId : undefined,
         agentId: typeof req.query.agentId === 'string' ? req.query.agentId : undefined,
       });
-      res.json({ batches });
+      const batches = allBatches.slice(pagination.offset, pagination.offset + pagination.limit);
+      res.json({
+        batches,
+        pagination: buildPaginationMeta(allBatches.length, pagination),
+      });
     } catch (err) {
       sendRouteError(res, err, 'Gagal memuat daftar batch konten.');
     }

@@ -6,6 +6,7 @@ import {
   getSupabasePublicConfig,
   sanitizeSupabaseErrorMessage,
 } from './supabase.ts';
+import { invalidateTtlPrefix, runWithTtlDedup, shouldRunThrottledWrite } from './httpUtils.ts';
 
 export class SupabasePersistenceError extends Error {
   httpStatus: number;
@@ -1280,14 +1281,22 @@ export async function hydrateFromSupabase(): Promise<{
       return { hydrated: true, workspacesLoaded: 0, message: 'Belum ada workspace di Supabase.' };
     }
 
-    const pull = async (table: string): Promise<Record<string, unknown>[]> => {
-      const { data } = await admin.from(table).select('*');
+    const pull = async (table: string, limit?: number, orderCol = 'created_at'): Promise<Record<string, unknown>[]> => {
+      let q = admin.from(table).select('*');
+      if (limit) {
+        q = q.order(orderCol, { ascending: false }).limit(limit);
+      }
+      const { data } = await q;
       return (data || []) as Record<string, unknown>[];
     };
 
-    const pullOptional = async (table: string): Promise<Record<string, unknown>[]> => {
+    const pullOptional = async (table: string, limit?: number, orderCol = 'created_at'): Promise<Record<string, unknown>[]> => {
       try {
-        const { data, error } = await admin.from(table).select('*');
+        let q = admin.from(table).select('*');
+        if (limit) {
+          q = q.order(orderCol, { ascending: false }).limit(limit);
+        }
+        const { data, error } = await q;
         if (error) return [];
         return (data || []) as Record<string, unknown>[];
       } catch {
@@ -1326,20 +1335,20 @@ export async function hydrateFromSupabase(): Promise<{
       pull('account_groups'),
       pull('account_group_members'),
       pull('app_settings'),
-      pull('media_assets'),
-      pull('posts'),
-      pull('post_targets'),
-      pull('publish_jobs'),
-      pull('publish_attempts'),
-      pull('publish_logs'),
+      pull('media_assets', 150, 'created_at'),
+      pull('posts', 150, 'created_at'),
+      pull('post_targets', 300, 'created_at'),
+      pull('publish_jobs', 200, 'updated_at'),
+      pull('publish_attempts', 100, 'created_at'),
+      pull('publish_logs', 100, 'created_at'),
       pull('api_keys'),
-      pull('api_activity_logs'),
+      pull('api_activity_logs', 100, 'created_at'),
       pull('webhook_endpoints'),
-      pull('webhook_deliveries'),
+      pull('webhook_deliveries', 50, 'created_at'),
       pull('caption_templates'),
       pullOptional('telegram_configs'),
-      pullOptional('telegram_notification_logs'),
-      pullOptional('queue_worker_runs'),
+      pullOptional('telegram_notification_logs', 50, 'created_at'),
+      pullOptional('queue_worker_runs', 20, 'started_at'),
       pullOptional('ai_agents'),
     ]);
 
@@ -2060,6 +2069,17 @@ export async function hydrateApiKeyFromSupabase(keyHash: string): Promise<boolea
  * so revoked or permanently deleted keys are immediately rejected even across warm
  * serverless instances or cached local SQLite mirrors.
  */
+const API_KEY_VERIFY_TTL_MS = 30_000;
+const API_KEY_REMOTE_TOUCH_INTERVAL_MS = 5 * 60_000;
+
+export function invalidateApiKeyCache(keyHash?: string): void {
+  if (keyHash) {
+    invalidateTtlPrefix(`api_key_verify:${keyHash}`);
+  } else {
+    invalidateTtlPrefix('api_key_verify:');
+  }
+}
+
 export async function verifyApiKeyFromSupabase(keyHash: string): Promise<{
   checked: boolean;
   found: boolean;
@@ -2068,63 +2088,116 @@ export async function verifyApiKeyFromSupabase(keyHash: string): Promise<{
   if (!admin) {
     return { checked: false, found: false };
   }
-  try {
-    const { data, error } = await admin
-      .from('api_keys')
-      .select('*')
-      .eq('key_hash', keyHash)
-      .maybeSingle();
 
-    if (error) {
-      // Do not silently delete local state on transient network/DB errors
+  return runWithTtlDedup(`api_key_verify:${keyHash}`, API_KEY_VERIFY_TTL_MS, async () => {
+    try {
+      const { data, error } = await admin
+        .from('api_keys')
+        .select(
+          'id,workspace_id,agent_id,name,key_prefix,key_hash,permissions,allowed_group_ids,rate_limit_per_min,expires_at,last_used_at,revoked_at,created_at'
+        )
+        .eq('key_hash', keyHash)
+        .maybeSingle();
+
+      if (error) {
+        // Fallback if agent_id column is missing in legacy schema
+        if (/agent_id/i.test(error.message || '')) {
+          const legacyRes = await admin
+            .from('api_keys')
+            .select(
+              'id,workspace_id,name,key_prefix,key_hash,permissions,allowed_group_ids,rate_limit_per_min,expires_at,last_used_at,revoked_at,created_at'
+            )
+            .eq('key_hash', keyHash)
+            .maybeSingle();
+          if (legacyRes.error) return { checked: false, found: false };
+          if (!legacyRes.data) {
+            db.prepare(`DELETE FROM api_keys WHERE key_hash = ?`).run(keyHash);
+            return { checked: true, found: false };
+          }
+          const akLegacy = legacyRes.data as Record<string, unknown>;
+          const wsIdLegacy = String(akLegacy.workspace_id);
+          if (!db.prepare(`SELECT id FROM workspaces WHERE id = ?`).get(wsIdLegacy)) {
+            await ensureApiKeyRuntimeHydrated(wsIdLegacy);
+          }
+          db.exec('PRAGMA foreign_keys = OFF;');
+          try {
+            db.prepare(
+              `INSERT OR REPLACE INTO api_keys (
+                id, workspace_id, agent_id, name, key_prefix, key_hash, permissions_json,
+                allowed_group_ids_json, rate_limit_per_min, expires_at, last_used_at, revoked_at, created_at
+              ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            ).run(
+              akLegacy.id as string,
+              wsIdLegacy,
+              akLegacy.name as string,
+              akLegacy.key_prefix as string,
+              akLegacy.key_hash as string,
+              JSON.stringify(akLegacy.permissions || []),
+              JSON.stringify(akLegacy.allowed_group_ids || []),
+              Number(akLegacy.rate_limit_per_min ?? 60),
+              (akLegacy.expires_at as string) ?? null,
+              (akLegacy.last_used_at as string) ?? null,
+              (akLegacy.revoked_at as string) ?? null,
+              akLegacy.created_at as string
+            );
+          } finally {
+            db.exec('PRAGMA foreign_keys = ON;');
+          }
+          return { checked: true, found: true };
+        }
+        // Do not silently delete local state on transient network/DB errors
+        return { checked: false, found: false };
+      }
+
+      if (!data) {
+        // Key does not exist in Supabase (e.g. permanently deleted) -> evict stale local cache immediately
+        db.prepare(`DELETE FROM api_keys WHERE key_hash = ?`).run(keyHash);
+        return { checked: true, found: false };
+      }
+
+      const ak = data as Record<string, unknown>;
+      const wsId = String(ak.workspace_id);
+      const wsExists = db.prepare(`SELECT id FROM workspaces WHERE id = ?`).get(wsId);
+      if (!wsExists) {
+        await ensureApiKeyRuntimeHydrated(wsId);
+      }
+
+      db.exec('PRAGMA foreign_keys = OFF;');
+      try {
+        db.prepare(
+          `INSERT OR REPLACE INTO api_keys (
+            id, workspace_id, agent_id, name, key_prefix, key_hash, permissions_json,
+            allowed_group_ids_json, rate_limit_per_min, expires_at, last_used_at, revoked_at, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          ak.id as string,
+          ak.workspace_id as string,
+          (ak.agent_id as string) ?? null,
+          ak.name as string,
+          ak.key_prefix as string,
+          ak.key_hash as string,
+          JSON.stringify(ak.permissions || []),
+          JSON.stringify(ak.allowed_group_ids || []),
+          Number(ak.rate_limit_per_min ?? 60),
+          (ak.expires_at as string) ?? null,
+          (ak.last_used_at as string) ?? null,
+          (ak.revoked_at as string) ?? null,
+          ak.created_at as string
+        );
+      } finally {
+        db.exec('PRAGMA foreign_keys = ON;');
+      }
+      return { checked: true, found: true };
+    } catch {
       return { checked: false, found: false };
     }
-
-    if (!data) {
-      // Key does not exist in Supabase (e.g. permanently deleted) -> evict stale local cache immediately
-      db.prepare(`DELETE FROM api_keys WHERE key_hash = ?`).run(keyHash);
-      return { checked: true, found: false };
-    }
-
-    const ak = data as Record<string, unknown>;
-    const wsId = String(ak.workspace_id);
-    const wsExists = db.prepare(`SELECT id FROM workspaces WHERE id = ?`).get(wsId);
-    if (!wsExists) {
-      await ensureApiKeyRuntimeHydrated(wsId);
-    }
-
-    db.exec('PRAGMA foreign_keys = OFF;');
-    try {
-      db.prepare(
-        `INSERT OR REPLACE INTO api_keys (
-          id, workspace_id, agent_id, name, key_prefix, key_hash, permissions_json,
-          allowed_group_ids_json, rate_limit_per_min, expires_at, last_used_at, revoked_at, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      ).run(
-        ak.id as string,
-        ak.workspace_id as string,
-        (ak.agent_id as string) ?? null,
-        ak.name as string,
-        ak.key_prefix as string,
-        ak.key_hash as string,
-        JSON.stringify(ak.permissions || []),
-        JSON.stringify(ak.allowed_group_ids || []),
-        Number(ak.rate_limit_per_min ?? 60),
-        (ak.expires_at as string) ?? null,
-        (ak.last_used_at as string) ?? null,
-        (ak.revoked_at as string) ?? null,
-        ak.created_at as string
-      );
-    } finally {
-      db.exec('PRAGMA foreign_keys = ON;');
-    }
-    return { checked: true, found: true };
-  } catch {
-    return { checked: false, found: false };
-  }
+  });
 }
 
 export async function touchApiKeyLastUsedInSupabase(keyId: string, timestampIso: string): Promise<void> {
+  if (!shouldRunThrottledWrite(`api_key_touch:${keyId}`, API_KEY_REMOTE_TOUCH_INTERVAL_MS)) {
+    return;
+  }
   const admin = createSupabaseAdminClient();
   if (!admin) return;
   try {
@@ -2573,6 +2646,19 @@ export async function recordQueueWorkerRunAuthoritative(run: QueueWorkerRunRecor
     );
   } catch {
     // Non-blocking local mirror
+  }
+
+  const isIdleRun =
+    run.claimed_count === 0 &&
+    run.published_count === 0 &&
+    run.processing_count === 0 &&
+    run.retried_count === 0 &&
+    run.failed_count === 0 &&
+    run.recovered_count === 0 &&
+    run.cleaned_media_count === 0 &&
+    !run.error_message;
+  if (isIdleRun && !shouldRunThrottledWrite('queue_worker_idle_run', 15 * 60_000)) {
+    return;
   }
 
   const admin = createSupabaseAdminClient();
@@ -3141,38 +3227,50 @@ export async function refreshSingleMediaAssetFromSupabase(
  * media assets, and social accounts) from Supabase into local SQLite so serverless reads
  * (/api/queue, /api/v1/jobs, /api/queue/diagnostics, /api/content) never miss joined rows.
  */
-export async function refreshPublishJobsFromSupabase(workspaceId?: string): Promise<void> {
+export async function refreshPublishJobsFromSupabase(
+  workspaceId?: string,
+  options?: { force?: boolean; limit?: number }
+): Promise<void> {
   const admin = createSupabaseAdminClient();
   if (!admin) return;
-  try {
-    let q = admin.from('publish_jobs').select('*').order('updated_at', { ascending: false }).limit(400);
-    if (workspaceId) q = q.eq('workspace_id', workspaceId);
-    const { data, error } = await q;
-    if (error || !Array.isArray(data) || data.length === 0) return;
+  const limit = Math.max(10, Math.min(200, options?.limit ?? 120));
+  const cacheKey = `refresh_publish_jobs:${workspaceId || 'all'}:${limit}`;
+  await runWithTtlDedup(
+    cacheKey,
+    15_000,
+    async () => {
+      try {
+        let q = admin.from('publish_jobs').select('*').order('updated_at', { ascending: false }).limit(limit);
+        if (workspaceId) q = q.eq('workspace_id', workspaceId);
+        const { data, error } = await q;
+        if (error || !Array.isArray(data) || data.length === 0) return;
 
-    const jobsData = data as Array<Record<string, unknown>>;
-    const fallbackTs = new Date().toISOString();
-    db.exec('PRAGMA foreign_keys = OFF;');
-    try {
-      for (const pj of jobsData) {
-        hydratePublishJobRowLocally(pj, fallbackTs);
+        const jobsData = data as Array<Record<string, unknown>>;
+        const fallbackTs = new Date().toISOString();
+        db.exec('PRAGMA foreign_keys = OFF;');
+        try {
+          for (const pj of jobsData) {
+            hydratePublishJobRowLocally(pj, fallbackTs);
+          }
+        } finally {
+          db.exec('PRAGMA foreign_keys = ON;');
+        }
+
+        // Hydrate parent posts, post_targets, media_assets, and social_accounts referenced by these jobs
+        await hydrateClaimedJobsContextFromSupabase(
+          jobsData.map((pj) => ({
+            post_id: String(pj.post_id || ''),
+            post_target_id: String(pj.post_target_id || ''),
+            media_asset_id: String(pj.media_asset_id || ''),
+            social_account_id: String(pj.social_account_id || ''),
+          }))
+        );
+      } catch {
+        // Non-blocking refresh
       }
-    } finally {
-      db.exec('PRAGMA foreign_keys = ON;');
-    }
-
-    // Hydrate parent posts, post_targets, media_assets, and social_accounts referenced by these jobs
-    await hydrateClaimedJobsContextFromSupabase(
-      jobsData.map((pj) => ({
-        post_id: String(pj.post_id || ''),
-        post_target_id: String(pj.post_target_id || ''),
-        media_asset_id: String(pj.media_asset_id || ''),
-        social_account_id: String(pj.social_account_id || ''),
-      }))
-    );
-  } catch {
-    // Non-blocking refresh
-  }
+    },
+    options?.force === true
+  );
 }
 
 function mapLocalMediaAssetToRemote(m: Record<string, unknown>, legacyOnly: boolean): Record<string, unknown> {
@@ -3429,41 +3527,52 @@ export async function insertMediaAuditLogAuthoritative(entry: {
   }
 }
 
-export async function refreshMediaAssetsFromSupabase(workspaceId: string): Promise<void> {
+export async function refreshMediaAssetsFromSupabase(
+  workspaceId: string,
+  options?: { force?: boolean }
+): Promise<void> {
   const admin = createSupabaseAdminClient();
   if (!admin) return;
-  try {
-    const [mediaRes, postsRes, jobsRes, settingsRes] = await Promise.all([
-      admin
-        .from('media_assets')
-        .select('*')
-        .eq('workspace_id', workspaceId)
-        .order('created_at', { ascending: false })
-        .limit(1000),
-      admin
-        .from('posts')
-        .select('*')
-        .eq('workspace_id', workspaceId)
-        .order('created_at', { ascending: false })
-        .limit(500),
-      admin
-        .from('publish_jobs')
-        .select('*')
-        .eq('workspace_id', workspaceId)
-        .order('updated_at', { ascending: false })
-        .limit(1000),
-      admin.from('app_settings').select('*').eq('workspace_id', workspaceId).maybeSingle(),
-    ]);
+  await runWithTtlDedup(
+    `refresh_media:${workspaceId}`,
+    20_000,
+    async () => {
+      try {
+        const [mediaRes, postsRes, jobsRes, settingsRes] = await Promise.all([
+          admin
+            .from('media_assets')
+            .select('*')
+            .eq('workspace_id', workspaceId)
+            .order('created_at', { ascending: false })
+            .limit(150),
+          admin
+            .from('posts')
+            .select('*')
+            .eq('workspace_id', workspaceId)
+            .order('created_at', { ascending: false })
+            .limit(150),
+          admin
+            .from('publish_jobs')
+            .select('*')
+            .eq('workspace_id', workspaceId)
+            .order('updated_at', { ascending: false })
+            .limit(200),
+          admin
+            .from('app_settings')
+            .select('workspace_id,media_retention_mode,media_retention_days,auto_cleanup_enabled,updated_at')
+            .eq('workspace_id', workspaceId)
+            .maybeSingle(),
+        ]);
 
-    const postsData = (postsRes.data || []) as Record<string, unknown>[];
-    const postIds = postsData.map((p) => String(p.id)).filter(Boolean);
-    let postTargetsData: Record<string, unknown>[] = [];
-    if (postIds.length > 0) {
-      const targetsRes = await admin.from('post_targets').select('*').in('post_id', postIds);
-      if (!targetsRes.error && Array.isArray(targetsRes.data)) {
-        postTargetsData = targetsRes.data as Record<string, unknown>[];
-      }
-    }
+        const postsData = (postsRes.data || []) as Record<string, unknown>[];
+        const postIds = postsData.map((p) => String(p.id)).filter(Boolean);
+        let postTargetsData: Record<string, unknown>[] = [];
+        if (postIds.length > 0) {
+          const targetsRes = await admin.from('post_targets').select('*').in('post_id', postIds);
+          if (!targetsRes.error && Array.isArray(targetsRes.data)) {
+            postTargetsData = targetsRes.data as Record<string, unknown>[];
+          }
+        }
 
     const fallbackTs = new Date().toISOString();
     db.exec('PRAGMA foreign_keys = OFF;');
@@ -3506,107 +3615,130 @@ export async function refreshMediaAssetsFromSupabase(workspaceId: string): Promi
     } finally {
       db.exec('PRAGMA foreign_keys = ON;');
     }
-  } catch {
-    // Non-blocking refresh
-  }
+      } catch {
+        // Non-blocking refresh
+      }
+    },
+    options?.force === true
+  );
 }
 
-export async function refreshAccountGroupsFromSupabase(workspaceId: string): Promise<void> {
+export async function refreshAccountGroupsFromSupabase(
+  workspaceId: string,
+  options?: { force?: boolean }
+): Promise<void> {
   const admin = createSupabaseAdminClient();
   if (!admin) return;
-  try {
-    const { data: groups, error: grpErr } = await admin
-      .from('account_groups')
-      .select('*')
-      .eq('workspace_id', workspaceId);
-    if (grpErr || !Array.isArray(groups)) return;
-    const groupIds = groups.map((g) => String((g as Record<string, unknown>).id)).filter(Boolean);
-    let members: Array<Record<string, unknown>> = [];
-    if (groupIds.length > 0) {
-      const { data: memData } = await admin
-        .from('account_group_members')
-        .select('*')
-        .in('group_id', groupIds);
-      if (Array.isArray(memData)) members = memData as Array<Record<string, unknown>>;
-    }
-    const fallbackTs = new Date().toISOString();
-    db.exec('PRAGMA foreign_keys = OFF;');
-    try {
-      const existingIds = new Set(groupIds);
-      const localRows = db
-        .prepare(`SELECT id FROM account_groups WHERE workspace_id = ?`)
-        .all(workspaceId) as Array<{ id: string }>;
-      for (const lr of localRows) {
-        if (!existingIds.has(lr.id)) {
-          db.prepare(`DELETE FROM account_group_members WHERE group_id = ?`).run(lr.id);
-          db.prepare(`DELETE FROM account_groups WHERE id = ?`).run(lr.id);
+  await runWithTtlDedup(
+    `refresh_account_groups:${workspaceId}`,
+    45_000,
+    async () => {
+      try {
+        const { data: groups, error: grpErr } = await admin
+          .from('account_groups')
+          .select('id,workspace_id,name,description,is_default,archived_at,created_at,updated_at')
+          .eq('workspace_id', workspaceId);
+        if (grpErr || !Array.isArray(groups)) return;
+        const groupIds = groups.map((g) => String((g as Record<string, unknown>).id)).filter(Boolean);
+        let members: Array<Record<string, unknown>> = [];
+        if (groupIds.length > 0) {
+          const { data: memData } = await admin
+            .from('account_group_members')
+            .select('id,group_id,social_account_id,created_at')
+            .in('group_id', groupIds);
+          if (Array.isArray(memData)) members = memData as Array<Record<string, unknown>>;
         }
+        const fallbackTs = new Date().toISOString();
+        db.exec('PRAGMA foreign_keys = OFF;');
+        try {
+          const existingIds = new Set(groupIds);
+          const localRows = db
+            .prepare(`SELECT id FROM account_groups WHERE workspace_id = ?`)
+            .all(workspaceId) as Array<{ id: string }>;
+          for (const lr of localRows) {
+            if (!existingIds.has(lr.id)) {
+              db.prepare(`DELETE FROM account_group_members WHERE group_id = ?`).run(lr.id);
+              db.prepare(`DELETE FROM account_groups WHERE id = ?`).run(lr.id);
+            }
+          }
+          for (const g of groups as Array<Record<string, unknown>>) {
+            db.prepare(
+              `INSERT OR REPLACE INTO account_groups (id, workspace_id, name, description, is_default, archived_at, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+            ).run(
+              String(g.id),
+              String(g.workspace_id),
+              String(g.name),
+              (g.description as string) ?? null,
+              g.is_default ? 1 : 0,
+              normalizeUtcIso(g.archived_at),
+              normalizeUtcIso(g.created_at) || fallbackTs,
+              normalizeUtcIso(g.updated_at) || fallbackTs
+            );
+            db.prepare(`DELETE FROM account_group_members WHERE group_id = ?`).run(String(g.id));
+          }
+          for (const m of members) {
+            db.prepare(
+              `INSERT OR REPLACE INTO account_group_members (id, group_id, social_account_id, created_at)
+               VALUES (?, ?, ?, ?)`
+            ).run(
+              String(m.id),
+              String(m.group_id),
+              String(m.social_account_id),
+              normalizeUtcIso(m.created_at) || fallbackTs
+            );
+          }
+        } finally {
+          db.exec('PRAGMA foreign_keys = ON;');
+        }
+      } catch {
+        // Non-blocking refresh
       }
-      for (const g of groups as Array<Record<string, unknown>>) {
-        db.prepare(
-          `INSERT OR REPLACE INTO account_groups (id, workspace_id, name, description, is_default, archived_at, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-        ).run(
-          String(g.id),
-          String(g.workspace_id),
-          String(g.name),
-          (g.description as string) ?? null,
-          g.is_default ? 1 : 0,
-          normalizeUtcIso(g.archived_at),
-          normalizeUtcIso(g.created_at) || fallbackTs,
-          normalizeUtcIso(g.updated_at) || fallbackTs
-        );
-        db.prepare(`DELETE FROM account_group_members WHERE group_id = ?`).run(String(g.id));
-      }
-      for (const m of members) {
-        db.prepare(
-          `INSERT OR REPLACE INTO account_group_members (id, group_id, social_account_id, created_at)
-           VALUES (?, ?, ?, ?)`
-        ).run(
-          String(m.id),
-          String(m.group_id),
-          String(m.social_account_id),
-          normalizeUtcIso(m.created_at) || fallbackTs
-        );
-      }
-    } finally {
-      db.exec('PRAGMA foreign_keys = ON;');
-    }
-  } catch {
-    // Non-blocking refresh
-  }
+    },
+    options?.force === true
+  );
 }
 
-export async function refreshAgentsFromSupabase(workspaceId: string): Promise<void> {
+export async function refreshAgentsFromSupabase(
+  workspaceId: string,
+  options?: { force?: boolean }
+): Promise<void> {
   const admin = createSupabaseAdminClient();
   if (!admin) return;
-  try {
-    const { data, error } = await admin
-      .from('ai_agents')
-      .select('*')
-      .eq('workspace_id', workspaceId);
-    if (error || !Array.isArray(data)) return;
-    const fallbackTs = new Date().toISOString();
-    const remoteIds = new Set(data.map((r) => String((r as Record<string, unknown>).id)));
-    db.exec('PRAGMA foreign_keys = OFF;');
-    try {
-      const localRows = db
-        .prepare(`SELECT id FROM ai_agents WHERE workspace_id = ?`)
-        .all(workspaceId) as Array<{ id: string }>;
-      for (const lr of localRows) {
-        if (!remoteIds.has(lr.id)) {
-          db.prepare(`DELETE FROM ai_agents WHERE id = ?`).run(lr.id);
+  await runWithTtlDedup(
+    `refresh_agents:${workspaceId}`,
+    30_000,
+    async () => {
+      try {
+        const { data, error } = await admin
+          .from('ai_agents')
+          .select('*')
+          .eq('workspace_id', workspaceId);
+        if (error || !Array.isArray(data)) return;
+        const fallbackTs = new Date().toISOString();
+        const remoteIds = new Set(data.map((r) => String((r as Record<string, unknown>).id)));
+        db.exec('PRAGMA foreign_keys = OFF;');
+        try {
+          const localRows = db
+            .prepare(`SELECT id FROM ai_agents WHERE workspace_id = ?`)
+            .all(workspaceId) as Array<{ id: string }>;
+          for (const lr of localRows) {
+            if (!remoteIds.has(lr.id)) {
+              db.prepare(`DELETE FROM ai_agents WHERE id = ?`).run(lr.id);
+            }
+          }
+          for (const ag of data as Array<Record<string, unknown>>) {
+            hydrateAiAgentRowLocally(ag, fallbackTs);
+          }
+        } finally {
+          db.exec('PRAGMA foreign_keys = ON;');
         }
+      } catch {
+        // Non-blocking refresh (e.g., before Migration 007)
       }
-      for (const ag of data as Array<Record<string, unknown>>) {
-        hydrateAiAgentRowLocally(ag, fallbackTs);
-      }
-    } finally {
-      db.exec('PRAGMA foreign_keys = ON;');
-    }
-  } catch {
-    // Non-blocking refresh (e.g., before Migration 007)
-  }
+    },
+    options?.force === true
+  );
 }
 
 export function hydrateTelegramRouterConfigLocally(
@@ -3753,77 +3885,96 @@ export function hydrateTelegramSessionLocally(
 }
 
 export async function refreshTelegramRouterFromSupabase(
-  workspaceId: string
+  workspaceId: string,
+  options?: { force?: boolean }
 ): Promise<{ checked: boolean; found: boolean; fetchError: string | null }> {
   const admin = createSupabaseAdminClient();
   if (!admin) return { checked: false, found: false, fetchError: null };
-  try {
-    const { data, error } = await admin
-      .from('telegram_router_configs')
-      .select('*')
-      .eq('workspace_id', workspaceId)
-      .maybeSingle();
-    if (error) {
-      return { checked: true, found: false, fetchError: sanitizeSupabaseErrorMessage(error.message) };
-    }
-    if (!data) {
-      return { checked: true, found: false, fetchError: null };
-    }
-    db.exec('PRAGMA foreign_keys = OFF;');
-    try {
-      hydrateTelegramRouterConfigLocally(data as Record<string, unknown>);
-    } finally {
-      db.exec('PRAGMA foreign_keys = ON;');
-    }
-    return { checked: true, found: true, fetchError: null };
-  } catch (err) {
-    return {
-      checked: false,
-      found: false,
-      fetchError: err instanceof Error ? sanitizeSupabaseErrorMessage(err.message) : 'Gagal memuat konfigurasi Telegram Router.',
-    };
-  }
+  return runWithTtlDedup(
+    `refresh_tg_router:${workspaceId}`,
+    45_000,
+    async () => {
+      try {
+        const { data, error } = await admin
+          .from('telegram_router_configs')
+          .select('*')
+          .eq('workspace_id', workspaceId)
+          .maybeSingle();
+        if (error) {
+          return { checked: true, found: false, fetchError: sanitizeSupabaseErrorMessage(error.message) };
+        }
+        if (!data) {
+          return { checked: true, found: false, fetchError: null };
+        }
+        db.exec('PRAGMA foreign_keys = OFF;');
+        try {
+          hydrateTelegramRouterConfigLocally(data as Record<string, unknown>);
+        } finally {
+          db.exec('PRAGMA foreign_keys = ON;');
+        }
+        return { checked: true, found: true, fetchError: null };
+      } catch (err) {
+        return {
+          checked: false,
+          found: false,
+          fetchError: err instanceof Error ? sanitizeSupabaseErrorMessage(err.message) : 'Gagal memuat konfigurasi Telegram Router.',
+        };
+      }
+    },
+    options?.force === true
+  );
 }
 
-export async function refreshAgentTasksFromSupabase(workspaceId: string, agentId?: string): Promise<void> {
+export async function refreshAgentTasksFromSupabase(
+  workspaceId: string,
+  agentId?: string,
+  options?: { force?: boolean }
+): Promise<void> {
   const admin = createSupabaseAdminClient();
   if (!admin) return;
-  try {
-    let tasksQ = admin
-      .from('agent_tasks')
-      .select('*')
-      .eq('workspace_id', workspaceId)
-      .order('created_at', { ascending: false })
-      .limit(200);
-    if (agentId) tasksQ = tasksQ.eq('agent_id', agentId);
+  await runWithTtlDedup(
+    `refresh_agent_tasks:${workspaceId}:${agentId || 'all'}`,
+    15_000,
+    async () => {
+      try {
+        let tasksQ = admin
+          .from('agent_tasks')
+          .select('*')
+          .eq('workspace_id', workspaceId)
+          .order('created_at', { ascending: false })
+          .limit(50);
+        if (agentId) tasksQ = tasksQ.eq('agent_id', agentId);
 
-    let sessionsQ = admin
-      .from('telegram_conversation_sessions')
-      .select('*')
-      .eq('workspace_id', workspaceId)
-      .order('updated_at', { ascending: false })
-      .limit(100);
-    if (agentId) sessionsQ = sessionsQ.eq('agent_id', agentId);
+        let sessionsQ = admin
+          .from('telegram_conversation_sessions')
+          .select('*')
+          .eq('workspace_id', workspaceId)
+          .order('updated_at', { ascending: false })
+          .limit(30);
+        if (agentId) sessionsQ = sessionsQ.eq('agent_id', agentId);
 
-    const [tasksRes, sessionsRes] = await Promise.all([tasksQ, sessionsQ]);
-    db.exec('PRAGMA foreign_keys = OFF;');
-    try {
-      if (!tasksRes.error && Array.isArray(tasksRes.data)) {
-        for (const t of tasksRes.data as Array<Record<string, unknown>>) {
-          hydrateAgentTaskLocally(t);
+        const [tasksRes, sessionsRes] = await Promise.all([tasksQ, sessionsQ]);
+        db.exec('PRAGMA foreign_keys = OFF;');
+        try {
+          if (!tasksRes.error && Array.isArray(tasksRes.data)) {
+            for (const t of tasksRes.data as Array<Record<string, unknown>>) {
+              hydrateAgentTaskLocally(t);
+            }
+          }
+          if (!sessionsRes.error && Array.isArray(sessionsRes.data)) {
+            for (const s of sessionsRes.data as Array<Record<string, unknown>>) {
+              hydrateTelegramSessionLocally(s);
+            }
+          }
+        } finally {
+          db.exec('PRAGMA foreign_keys = ON;');
         }
+      } catch {
+        // Graceful before Migration 008
       }
-      if (!sessionsRes.error && Array.isArray(sessionsRes.data)) {
-        for (const s of sessionsRes.data as Array<Record<string, unknown>>) {
-          hydrateTelegramSessionLocally(s);
-        }
-      }
-    } finally {
-      db.exec('PRAGMA foreign_keys = ON;');
-    }
-  } catch {
-    // Graceful before Migration 008
-  }
+    },
+    options?.force === true
+  );
 }
 
 export function hydrateWorkspaceRowLocally(
@@ -4622,10 +4773,18 @@ export async function refreshTelegramOutboxFromSupabase(workspaceId?: string): P
 
     const rows = data as Array<Record<string, unknown>>;
     const wsIds = Array.from(new Set(rows.map((r) => String(r.workspace_id)).filter(Boolean)));
+    const missingWsIds = wsIds.filter(
+      (id) => !db.prepare(`SELECT id FROM workspaces WHERE id = ? LIMIT 1`).get(id)
+    );
+    const missingTgWsIds = wsIds.filter(
+      (id) => !db.prepare(`SELECT workspace_id FROM telegram_configs WHERE workspace_id = ? LIMIT 1`).get(id)
+    );
     const [wsRes, tgRes] = await Promise.all([
-      wsIds.length > 0 ? admin.from('workspaces').select('*').in('id', wsIds) : Promise.resolve({ data: [], error: null }),
-      wsIds.length > 0
-        ? admin.from('telegram_configs').select('*').in('workspace_id', wsIds)
+      missingWsIds.length > 0
+        ? admin.from('workspaces').select('*').in('id', missingWsIds)
+        : Promise.resolve({ data: [], error: null }),
+      missingTgWsIds.length > 0
+        ? admin.from('telegram_configs').select('*').in('workspace_id', missingTgWsIds)
         : Promise.resolve({ data: [], error: null }),
     ]);
 
@@ -5024,6 +5183,7 @@ export async function ensurePhase4ProductionHydrated(
     includeRevisions?: boolean;
     includeMedia?: boolean;
     includeJobs?: boolean;
+    force?: boolean;
   }
 ): Promise<void> {
   const admin = createSupabaseAdminClient();
@@ -5036,81 +5196,89 @@ export async function ensurePhase4ProductionHydrated(
   const incMedia = options?.includeMedia !== false;
   const incJobs = options?.includeJobs !== false;
 
-  try {
-    const [projRes, batchRes, itemRes, verRes, revRes, agentsRes, mediaRes, jobsRes] = await Promise.all([
-      incProjects
-        ? admin.from('content_projects').select('*').eq('workspace_id', workspaceId).order('updated_at', { ascending: false }).limit(200)
-        : Promise.resolve({ data: null, error: null }),
-      incBatches
-        ? admin.from('content_batches').select('*').eq('workspace_id', workspaceId).order('updated_at', { ascending: false }).limit(200)
-        : Promise.resolve({ data: null, error: null }),
-      incItems
-        ? admin.from('content_items').select('*').eq('workspace_id', workspaceId).order('updated_at', { ascending: false }).limit(400)
-        : Promise.resolve({ data: null, error: null }),
-      incVersions
-        ? admin.from('media_versions').select('*').eq('workspace_id', workspaceId).order('created_at', { ascending: false }).limit(600)
-        : Promise.resolve({ data: null, error: null }),
-      incRevisions
-        ? admin.from('content_revisions').select('*').eq('workspace_id', workspaceId).order('created_at', { ascending: false }).limit(400)
-        : Promise.resolve({ data: null, error: null }),
-      admin.from('ai_agents').select('*').eq('workspace_id', workspaceId),
-      incMedia
-        ? admin.from('media_assets').select('*').eq('workspace_id', workspaceId).order('created_at', { ascending: false }).limit(300)
-        : Promise.resolve({ data: null, error: null }),
-      incJobs
-        ? admin.from('publish_jobs').select('*').eq('workspace_id', workspaceId).order('created_at', { ascending: false }).limit(400)
-        : Promise.resolve({ data: null, error: null }),
-    ]);
+  const mask = `${incProjects ? 1 : 0}${incBatches ? 1 : 0}${incItems ? 1 : 0}${incVersions ? 1 : 0}${incRevisions ? 1 : 0}${incMedia ? 1 : 0}${incJobs ? 1 : 0}`;
+  await runWithTtlDedup(
+    `phase4_hydrate:${workspaceId}:${mask}`,
+    20_000,
+    async () => {
+      try {
+        const [projRes, batchRes, itemRes, verRes, revRes, agentsRes, mediaRes, jobsRes] = await Promise.all([
+          incProjects
+            ? admin.from('content_projects').select('*').eq('workspace_id', workspaceId).order('updated_at', { ascending: false }).limit(50)
+            : Promise.resolve({ data: null, error: null }),
+          incBatches
+            ? admin.from('content_batches').select('*').eq('workspace_id', workspaceId).order('updated_at', { ascending: false }).limit(50)
+            : Promise.resolve({ data: null, error: null }),
+          incItems
+            ? admin.from('content_items').select('*').eq('workspace_id', workspaceId).order('updated_at', { ascending: false }).limit(100)
+            : Promise.resolve({ data: null, error: null }),
+          incVersions
+            ? admin.from('media_versions').select('*').eq('workspace_id', workspaceId).order('created_at', { ascending: false }).limit(150)
+            : Promise.resolve({ data: null, error: null }),
+          incRevisions
+            ? admin.from('content_revisions').select('*').eq('workspace_id', workspaceId).order('created_at', { ascending: false }).limit(100)
+            : Promise.resolve({ data: null, error: null }),
+          admin.from('ai_agents').select('*').eq('workspace_id', workspaceId),
+          incMedia
+            ? admin.from('media_assets').select('*').eq('workspace_id', workspaceId).order('created_at', { ascending: false }).limit(100)
+            : Promise.resolve({ data: null, error: null }),
+          incJobs
+            ? admin.from('publish_jobs').select('*').eq('workspace_id', workspaceId).order('updated_at', { ascending: false }).limit(100)
+            : Promise.resolve({ data: null, error: null }),
+        ]);
 
-    const fallbackTs = new Date().toISOString();
-    db.exec('PRAGMA foreign_keys = OFF;');
-    try {
-      if (!agentsRes.error && Array.isArray(agentsRes.data)) {
-        for (const ag of agentsRes.data as Array<Record<string, unknown>>) {
-          hydrateAiAgentRowLocally(ag, fallbackTs);
+        const fallbackTs = new Date().toISOString();
+        db.exec('PRAGMA foreign_keys = OFF;');
+        try {
+          if (!agentsRes.error && Array.isArray(agentsRes.data)) {
+            for (const ag of agentsRes.data as Array<Record<string, unknown>>) {
+              hydrateAiAgentRowLocally(ag, fallbackTs);
+            }
+          }
+          if (!mediaRes.error && Array.isArray(mediaRes.data)) {
+            for (const m of mediaRes.data as Array<Record<string, unknown>>) {
+              hydrateSingleMediaAssetRowLocally(m);
+            }
+          }
+          if (!projRes.error && Array.isArray(projRes.data)) {
+            for (const p of projRes.data as Array<Record<string, unknown>>) {
+              hydrateContentProjectLocally(p, fallbackTs);
+            }
+          }
+          if (!batchRes.error && Array.isArray(batchRes.data)) {
+            for (const b of batchRes.data as Array<Record<string, unknown>>) {
+              hydrateContentBatchLocally(b, fallbackTs);
+            }
+          }
+          if (!itemRes.error && Array.isArray(itemRes.data)) {
+            for (const it of itemRes.data as Array<Record<string, unknown>>) {
+              hydrateContentItemLocally(it, fallbackTs);
+            }
+          }
+          if (!verRes.error && Array.isArray(verRes.data)) {
+            for (const v of verRes.data as Array<Record<string, unknown>>) {
+              hydrateMediaVersionLocally(v, fallbackTs);
+            }
+          }
+          if (!revRes.error && Array.isArray(revRes.data)) {
+            for (const r of revRes.data as Array<Record<string, unknown>>) {
+              hydrateContentRevisionLocally(r, fallbackTs);
+            }
+          }
+          if (!jobsRes.error && Array.isArray(jobsRes.data)) {
+            for (const j of jobsRes.data as Array<Record<string, unknown>>) {
+              hydratePublishJobRowLocally(j, fallbackTs);
+            }
+          }
+        } finally {
+          db.exec('PRAGMA foreign_keys = ON;');
         }
+      } catch {
+        // Graceful before Migration 010 is executed in Supabase
       }
-      if (!mediaRes.error && Array.isArray(mediaRes.data)) {
-        for (const m of mediaRes.data as Array<Record<string, unknown>>) {
-          hydrateSingleMediaAssetRowLocally(m);
-        }
-      }
-      if (!projRes.error && Array.isArray(projRes.data)) {
-        for (const p of projRes.data as Array<Record<string, unknown>>) {
-          hydrateContentProjectLocally(p, fallbackTs);
-        }
-      }
-      if (!batchRes.error && Array.isArray(batchRes.data)) {
-        for (const b of batchRes.data as Array<Record<string, unknown>>) {
-          hydrateContentBatchLocally(b, fallbackTs);
-        }
-      }
-      if (!itemRes.error && Array.isArray(itemRes.data)) {
-        for (const it of itemRes.data as Array<Record<string, unknown>>) {
-          hydrateContentItemLocally(it, fallbackTs);
-        }
-      }
-      if (!verRes.error && Array.isArray(verRes.data)) {
-        for (const v of verRes.data as Array<Record<string, unknown>>) {
-          hydrateMediaVersionLocally(v, fallbackTs);
-        }
-      }
-      if (!revRes.error && Array.isArray(revRes.data)) {
-        for (const r of revRes.data as Array<Record<string, unknown>>) {
-          hydrateContentRevisionLocally(r, fallbackTs);
-        }
-      }
-      if (!jobsRes.error && Array.isArray(jobsRes.data)) {
-        for (const j of jobsRes.data as Array<Record<string, unknown>>) {
-          hydratePublishJobRowLocally(j, fallbackTs);
-        }
-      }
-    } finally {
-      db.exec('PRAGMA foreign_keys = ON;');
-    }
-  } catch {
-    // Graceful before Migration 010 is executed in Supabase
-  }
+    },
+    options?.force === true
+  );
 }
 
 export async function ensureSingleContentItemHydrated(

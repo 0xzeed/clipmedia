@@ -71,8 +71,9 @@ export function UploadPage({
     const hasActive = items.some((i) => i.overallStatus === 'Queued' || i.overallStatus === 'Processing');
     if (!hasActive) return;
     const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       void loadContent(true);
-    }, 10000);
+    }, 30000);
     return () => clearInterval(timer);
   }, [items]);
 

@@ -177,11 +177,12 @@ export function TelegramRouterSettingsCard({ timezone }: { timezone: string }) {
     void loadRouter();
   }, []);
 
-  // Poll active isolated worker test every 3 seconds until terminal status
+  // Poll active isolated worker test every 5 seconds until terminal status (pauses when tab is hidden)
   useEffect(() => {
     if (!workerTest || TERMINAL_TEST_STATUSES.has(workerTest.status)) return;
     let active = true;
     const timer = window.setInterval(async () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       try {
         const res = await apiRequest<{ diagnostics: WorkerTestDiagnostics }>(
           `/api/telegram/router/worker-test/${workerTest.taskId}`
@@ -192,7 +193,7 @@ export function TelegramRouterSettingsCard({ timezone }: { timezone: string }) {
       } catch {
         // Keep last state on transient polling error
       }
-    }, 3000);
+    }, 5000);
     return () => {
       active = false;
       window.clearInterval(timer);

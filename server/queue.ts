@@ -910,8 +910,11 @@ export async function processPendingQueue(
   };
 }
 
-export async function getQueueDiagnostics(workspaceId: string): Promise<QueueDiagnosticsReport> {
-  if (IS_SERVERLESS && getInfraStatus().supabaseConfigured) {
+export async function getQueueDiagnostics(
+  workspaceId: string,
+  options?: { skipRefresh?: boolean }
+): Promise<QueueDiagnosticsReport> {
+  if (!options?.skipRefresh && IS_SERVERLESS && getInfraStatus().supabaseConfigured) {
     await refreshPublishJobsFromSupabase(workspaceId).catch(() => undefined);
   }
 

@@ -108,8 +108,9 @@ export function ProductionMonitorPage({ timezone, onNavigate }: Props) {
   useEffect(() => {
     if (!autoRefresh) return;
     const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       void loadSnapshot(true);
-    }, 10000);
+    }, 45000);
     return () => window.clearInterval(timer);
   }, [autoRefresh, loadSnapshot]);
 

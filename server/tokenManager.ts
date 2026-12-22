@@ -10,6 +10,7 @@ import {
   sanitizeSupabaseErrorMessage,
 } from './supabase.ts';
 import { requireSupabaseAdminIfConfigured, SupabasePersistenceError } from './sync.ts';
+import { runWithTtlDedup } from './httpUtils.ts';
 import {
   discoverMetaManagedPages,
   discoverSingleMetaPageDirect,
@@ -1260,115 +1261,125 @@ export async function loadAuthoritativeIntegrationConfig(
  * Pulls authoritative integration_configs, social_accounts, and oauth_credentials for a workspace
  * from Supabase into SQLite so cold-start or multi-instance serverless containers never serve stale data.
  */
-export async function syncAuthoritativeOAuthStateFromSupabase(workspaceId: string): Promise<{
+export async function syncAuthoritativeOAuthStateFromSupabase(
+  workspaceId: string,
+  options?: { force?: boolean }
+): Promise<{
   integrations: IntegrationConfigRecord[];
   accounts: SocialAccountRecord[];
 }> {
   const admin = getOptionalAdminClient();
   if (admin) {
-    const [intRes, accRes, credRes] = await Promise.all([
-      admin.from('integration_configs').select('*').eq('workspace_id', workspaceId),
-      admin
-        .from('social_accounts')
-        .select('*')
-        .eq('workspace_id', workspaceId)
-        .order('created_at', { ascending: false }),
-      admin.from('oauth_credentials').select('*').eq('workspace_id', workspaceId),
-    ]);
+    return runWithTtlDedup(
+      `oauth_state:${workspaceId}`,
+      30_000,
+      async () => {
+        const [intRes, accRes, credRes] = await Promise.all([
+          admin.from('integration_configs').select('*').eq('workspace_id', workspaceId),
+          admin
+            .from('social_accounts')
+            .select('*')
+            .eq('workspace_id', workspaceId)
+            .order('created_at', { ascending: false }),
+          admin.from('oauth_credentials').select('*').eq('workspace_id', workspaceId),
+        ]);
 
-    if (intRes.error) {
-      throwPostgrestError(intRes.error, 'memuat konfigurasi integrasi dari Supabase');
-    }
-    if (accRes.error) {
-      throwPostgrestError(accRes.error, 'memuat akun sosial dari Supabase');
-    }
-    if (credRes.error) {
-      throwPostgrestError(credRes.error, 'memuat kredensial OAuth dari Supabase');
-    }
+        if (intRes.error) {
+          throwPostgrestError(intRes.error, 'memuat konfigurasi integrasi dari Supabase');
+        }
+        if (accRes.error) {
+          throwPostgrestError(accRes.error, 'memuat akun sosial dari Supabase');
+        }
+        if (credRes.error) {
+          throwPostgrestError(credRes.error, 'memuat kredensial OAuth dari Supabase');
+        }
 
-    const remoteInts = (intRes.data || []) as Array<Record<string, unknown>>;
-    const remoteAccs = (accRes.data || []) as Array<Record<string, unknown>>;
-    const remoteCreds = (credRes.data || []) as Array<Record<string, unknown>>;
+        const remoteInts = (intRes.data || []) as Array<Record<string, unknown>>;
+        const remoteAccs = (accRes.data || []) as Array<Record<string, unknown>>;
+        const remoteCreds = (credRes.data || []) as Array<Record<string, unknown>>;
 
-    const integrations: IntegrationConfigRecord[] = [];
-    for (const rec of remoteInts) {
-      integrations.push(
-        mirrorIntegrationConfigLocally({
-          id: String(rec.id),
-          workspace_id: String(rec.workspace_id),
-          platform: String(rec.platform),
-          client_id_encrypted: (rec.client_id_encrypted as string | null) ?? null,
-          client_secret_encrypted: (rec.client_secret_encrypted as string | null) ?? null,
-          client_id_masked: (rec.client_id_masked as string | null) ?? null,
-          client_secret_masked: (rec.client_secret_masked as string | null) ?? null,
-          is_enabled: Boolean(rec.is_enabled),
-          status: String(rec.status || 'Not Configured'),
-          scopes: rec.scopes,
-          config_metadata: rec.config_metadata,
-          last_tested_at: (rec.last_tested_at as string | null) ?? null,
-          last_error: (rec.last_error as string | null) ?? null,
-          created_at: String(rec.created_at || nowIso()),
-          updated_at: String(rec.updated_at || nowIso()),
-        })
-      );
-    }
+        const integrations: IntegrationConfigRecord[] = [];
+        for (const rec of remoteInts) {
+          integrations.push(
+            mirrorIntegrationConfigLocally({
+              id: String(rec.id),
+              workspace_id: String(rec.workspace_id),
+              platform: String(rec.platform),
+              client_id_encrypted: (rec.client_id_encrypted as string | null) ?? null,
+              client_secret_encrypted: (rec.client_secret_encrypted as string | null) ?? null,
+              client_id_masked: (rec.client_id_masked as string | null) ?? null,
+              client_secret_masked: (rec.client_secret_masked as string | null) ?? null,
+              is_enabled: Boolean(rec.is_enabled),
+              status: String(rec.status || 'Not Configured'),
+              scopes: rec.scopes,
+              config_metadata: rec.config_metadata,
+              last_tested_at: (rec.last_tested_at as string | null) ?? null,
+              last_error: (rec.last_error as string | null) ?? null,
+              created_at: String(rec.created_at || nowIso()),
+              updated_at: String(rec.updated_at || nowIso()),
+            })
+          );
+        }
 
-    // Reconcile accounts: mirror all remote accounts and remove locally stale accounts that were deleted remotely
-    const remoteAccIds = new Set<string>();
-    const accounts: SocialAccountRecord[] = [];
-    for (const rec of remoteAccs) {
-      const id = String(rec.id);
-      remoteAccIds.add(id);
-      accounts.push(
-        mirrorSocialAccountLocally({
-          id,
-          workspace_id: String(rec.workspace_id),
-          platform: String(rec.platform),
-          platform_account_id: String(rec.platform_account_id),
-          username: (rec.username as string | null) ?? null,
-          display_name: String(rec.display_name || ''),
-          profile_picture_url: (rec.profile_picture_url as string | null) ?? null,
-          connection_status: String(rec.connection_status || 'Connected'),
-          is_default: Boolean(rec.is_default),
-          token_expires_at: (rec.token_expires_at as string | null) ?? null,
-          last_synced_at: (rec.last_synced_at as string | null) ?? null,
-          last_error: (rec.last_error as string | null) ?? null,
-          archived_at: (rec.archived_at as string | null) ?? null,
-          metadata: rec.metadata,
-          created_at: String(rec.created_at || nowIso()),
-          updated_at: String(rec.updated_at || nowIso()),
-        })
-      );
-    }
+        // Reconcile accounts: mirror all remote accounts and remove locally stale accounts that were deleted remotely
+        const remoteAccIds = new Set<string>();
+        const accounts: SocialAccountRecord[] = [];
+        for (const rec of remoteAccs) {
+          const id = String(rec.id);
+          remoteAccIds.add(id);
+          accounts.push(
+            mirrorSocialAccountLocally({
+              id,
+              workspace_id: String(rec.workspace_id),
+              platform: String(rec.platform),
+              platform_account_id: String(rec.platform_account_id),
+              username: (rec.username as string | null) ?? null,
+              display_name: String(rec.display_name || ''),
+              profile_picture_url: (rec.profile_picture_url as string | null) ?? null,
+              connection_status: String(rec.connection_status || 'Connected'),
+              is_default: Boolean(rec.is_default),
+              token_expires_at: (rec.token_expires_at as string | null) ?? null,
+              last_synced_at: (rec.last_synced_at as string | null) ?? null,
+              last_error: (rec.last_error as string | null) ?? null,
+              archived_at: (rec.archived_at as string | null) ?? null,
+              metadata: rec.metadata,
+              created_at: String(rec.created_at || nowIso()),
+              updated_at: String(rec.updated_at || nowIso()),
+            })
+          );
+        }
 
-    const localAccRows = db
-      .prepare(`SELECT id FROM social_accounts WHERE workspace_id = ?`)
-      .all(workspaceId) as Array<{ id: string }>;
-    for (const localAcc of localAccRows) {
-      if (!remoteAccIds.has(localAcc.id)) {
-        db.prepare(`DELETE FROM social_accounts WHERE id = ?`).run(localAcc.id);
-      }
-    }
+        const localAccRows = db
+          .prepare(`SELECT id FROM social_accounts WHERE workspace_id = ?`)
+          .all(workspaceId) as Array<{ id: string }>;
+        for (const localAcc of localAccRows) {
+          if (!remoteAccIds.has(localAcc.id)) {
+            db.prepare(`DELETE FROM social_accounts WHERE id = ?`).run(localAcc.id);
+          }
+        }
 
-    for (const rec of remoteCreds) {
-      if (!remoteAccIds.has(String(rec.social_account_id))) continue;
-      mirrorOAuthCredentialLocally({
-        id: String(rec.id),
-        workspace_id: String(rec.workspace_id),
-        social_account_id: String(rec.social_account_id),
-        access_token_encrypted: String(rec.access_token_encrypted),
-        refresh_token_encrypted: (rec.refresh_token_encrypted as string | null) ?? null,
-        token_type: String(rec.token_type || 'Bearer'),
-        scope: (rec.scope as string | null) ?? null,
-        expires_at: (rec.expires_at as string | null) ?? null,
-        refresh_expires_at: (rec.refresh_expires_at as string | null) ?? null,
-        rotated_at: (rec.rotated_at as string | null) ?? null,
-        created_at: String(rec.created_at || nowIso()),
-        updated_at: String(rec.updated_at || nowIso()),
-      });
-    }
+        for (const rec of remoteCreds) {
+          if (!remoteAccIds.has(String(rec.social_account_id))) continue;
+          mirrorOAuthCredentialLocally({
+            id: String(rec.id),
+            workspace_id: String(rec.workspace_id),
+            social_account_id: String(rec.social_account_id),
+            access_token_encrypted: String(rec.access_token_encrypted),
+            refresh_token_encrypted: (rec.refresh_token_encrypted as string | null) ?? null,
+            token_type: String(rec.token_type || 'Bearer'),
+            scope: (rec.scope as string | null) ?? null,
+            expires_at: (rec.expires_at as string | null) ?? null,
+            refresh_expires_at: (rec.refresh_expires_at as string | null) ?? null,
+            rotated_at: (rec.rotated_at as string | null) ?? null,
+            created_at: String(rec.created_at || nowIso()),
+            updated_at: String(rec.updated_at || nowIso()),
+          });
+        }
 
-    return { integrations, accounts };
+        return { integrations, accounts };
+      },
+      options?.force === true
+    );
   }
 
   const integrations = db
