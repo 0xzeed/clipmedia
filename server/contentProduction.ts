@@ -1,6 +1,6 @@
 import { db, newId, nowIso, normalizeUtcIso, PLATFORMS, type PlatformType } from './db.ts';
 import { createSupabaseAdminClient, sanitizeSupabaseErrorMessage } from './supabase.ts';
-import { runWithTtlDedup } from './httpUtils.ts';
+import { runWithTtlDedup, truncatePreview } from './httpUtils.ts';
 import {
   ensurePhase4ProductionHydrated,
   ensureSingleContentItemHydrated,
@@ -3419,6 +3419,16 @@ export async function getContentCalendarEvents(
     groupAccountSet = new Set(members.map((m) => m.social_account_id));
   }
 
+  const jobWhere: string[] = ['j.workspace_id = ?'];
+  const jobParams: Array<string | number> = [workspaceId];
+  if (filters?.from) {
+    jobWhere.push('j.scheduled_for >= ?');
+    jobParams.push(filters.from);
+  }
+  if (filters?.to) {
+    jobWhere.push('j.scheduled_for <= ?');
+    jobParams.push(filters.to);
+  }
   const jobRows = db
     .prepare(
       `SELECT j.id AS job_id, j.post_id, j.media_asset_id, j.social_account_id, j.agent_id,
@@ -3434,10 +3444,11 @@ export async function getContentCalendarEvents(
        LEFT JOIN ai_agents ag ON ag.id = COALESCE(j.agent_id, p.agent_id)
        LEFT JOIN content_projects cp ON cp.id = p.project_id
        LEFT JOIN content_batches cb ON cb.id = p.batch_id
-       WHERE j.workspace_id = ?
-       ORDER BY j.scheduled_for ASC`
+       WHERE ${jobWhere.join(' AND ')}
+       ORDER BY j.scheduled_for DESC
+       LIMIT 250`
     )
-    .all(workspaceId) as Array<Record<string, unknown>>;
+    .all(...jobParams) as Array<Record<string, unknown>>;
 
   const events: CalendarEventDTO[] = [];
   const seenContentItemsWithJobs = new Set<string>();
@@ -3452,8 +3463,8 @@ export async function getContentCalendarEvents(
       postId: String(r.post_id),
       contentItemId: r.content_item_id ? String(r.content_item_id) : null,
       mediaAssetId: r.media_asset_id ? String(r.media_asset_id) : null,
-      title: String(r.title || 'Publikasi'),
-      caption: String(r.universal_caption || ''),
+      title: truncatePreview(String(r.title || 'Publikasi'), 140),
+      caption: truncatePreview(String(r.universal_caption || ''), 180),
       platform: String(r.platform || 'youtube'),
       accountId: r.social_account_id ? String(r.social_account_id) : null,
       accountName: r.account_name ? String(r.account_name) : null,
@@ -3466,22 +3477,36 @@ export async function getContentCalendarEvents(
       status: String(r.status || 'Scheduled'),
       scheduledAt,
       publishedUrl: r.published_url ? String(r.published_url) : null,
-      errorMessage: r.error_message ? String(r.error_message) : null,
+      errorMessage: r.error_message ? truncatePreview(String(r.error_message), 200) : null,
       hasConflict: false,
     });
   }
 
   // Include scheduled content_items that don't yet have publish_jobs (e.g. planned drafts)
+  const plannedWhere: string[] = ['ci.workspace_id = ?', 'ci.scheduled_at IS NOT NULL', 'ci.archived_at IS NULL'];
+  const plannedParams: Array<string | number> = [workspaceId];
+  if (filters?.from) {
+    plannedWhere.push('ci.scheduled_at >= ?');
+    plannedParams.push(filters.from);
+  }
+  if (filters?.to) {
+    plannedWhere.push('ci.scheduled_at <= ?');
+    plannedParams.push(filters.to);
+  }
   const plannedItems = db
     .prepare(
-      `SELECT ci.*, ag.name AS agent_name, cp.name AS project_name, cb.name AS batch_name
+      `SELECT ci.id, ci.latest_post_id, ci.current_media_asset_id, ci.title, ci.caption,
+              ci.agent_id, ci.project_id, ci.batch_id, ci.pipeline_stage, ci.scheduled_at,
+              ag.name AS agent_name, cp.name AS project_name, cb.name AS batch_name
        FROM content_items ci
        LEFT JOIN ai_agents ag ON ag.id = ci.agent_id
        LEFT JOIN content_projects cp ON cp.id = ci.project_id
        LEFT JOIN content_batches cb ON cb.id = ci.batch_id
-       WHERE ci.workspace_id = ? AND ci.scheduled_at IS NOT NULL AND ci.archived_at IS NULL`
+       WHERE ${plannedWhere.join(' AND ')}
+       ORDER BY ci.scheduled_at DESC
+       LIMIT 150`
     )
-    .all(workspaceId) as Array<Record<string, unknown>>;
+    .all(...plannedParams) as Array<Record<string, unknown>>;
 
   for (const ci of plannedItems) {
     if (seenContentItemsWithJobs.has(String(ci.id))) continue;
@@ -3492,8 +3517,8 @@ export async function getContentCalendarEvents(
       postId: ci.latest_post_id ? String(ci.latest_post_id) : null,
       contentItemId: String(ci.id),
       mediaAssetId: ci.current_media_asset_id ? String(ci.current_media_asset_id) : null,
-      title: String(ci.title || 'Rencana Konten'),
-      caption: String(ci.caption || ''),
+      title: truncatePreview(String(ci.title || 'Rencana Konten'), 140),
+      caption: truncatePreview(String(ci.caption || ''), 180),
       platform: 'multi',
       accountId: null,
       accountName: null,
@@ -3685,7 +3710,7 @@ export async function getProductionMonitorSnapshot(
        LEFT JOIN ai_agents a ON a.id = t.agent_id
        WHERE t.workspace_id = ?
        ORDER BY t.created_at DESC
-       LIMIT 120`
+       LIMIT 60`
     )
     .all(workspaceId) as Array<Record<string, unknown>>;
 
@@ -3789,9 +3814,11 @@ export async function getProductionMonitorSnapshot(
             id: String(runningTask.id),
             taskType: String(runningTask.task_type || 'chat'),
             status: String(runningTask.status),
-            instruction: String(runningTask.instruction || ''),
+            instruction: truncatePreview(String(runningTask.instruction || ''), 200),
             progressPct: Number(runningTask.progress_pct || 0),
-            progressMessage: runningTask.progress_message ? String(runningTask.progress_message) : null,
+            progressMessage: runningTask.progress_message
+              ? truncatePreview(String(runningTask.progress_message), 160)
+              : null,
             startedAt: normalizeUtcIso(runningTask.started_at),
             elapsedSeconds: Number.isFinite(startedMs) ? Math.max(0, Math.round((nowMs - startedMs) / 1000)) : 0,
             leaseExpiresAt: normalizeUtcIso(runningTask.lease_expires_at),
@@ -3831,7 +3858,7 @@ export async function getProductionMonitorSnapshot(
     filteredTasks = filteredTasks.filter((t) => String(t.status) === options.status);
   }
 
-  const recentTasks = filteredTasks.slice(0, 60).map((t) => {
+  const recentTasks = filteredTasks.slice(0, 30).map((t) => {
     const startMs = t.started_at ? new Date(String(t.started_at)).getTime() : NaN;
     const endMs = t.completed_at ? new Date(String(t.completed_at)).getTime() : nowMs;
     const um = safeJsonParse<Record<string, unknown>>(t.usage_metrics_json, {});
@@ -3843,9 +3870,9 @@ export async function getProductionMonitorSnapshot(
       taskType: String(t.task_type || 'chat'),
       source: String(t.source || 'telegram'),
       status: String(t.status || 'pending'),
-      instruction: String(t.instruction || ''),
+      instruction: truncatePreview(String(t.instruction || ''), 200),
       progressPct: Number(t.progress_pct || 0),
-      progressMessage: t.progress_message ? String(t.progress_message) : null,
+      progressMessage: t.progress_message ? truncatePreview(String(t.progress_message), 160) : null,
       attemptCount: Number(t.attempt_count || 0),
       maxAttempts: Number(t.max_attempts || 3),
       claimedBy: t.claimed_by ? String(t.claimed_by) : null,
@@ -3854,7 +3881,7 @@ export async function getProductionMonitorSnapshot(
       completedAt: normalizeUtcIso(t.completed_at),
       elapsedSeconds: Number.isFinite(startMs) ? Math.max(0, Math.round((endMs - startMs) / 1000)) : null,
       errorCode: t.error_code ? String(t.error_code) : null,
-      errorMessage: t.error_message ? String(t.error_message) : null,
+      errorMessage: t.error_message ? truncatePreview(String(t.error_message), 200) : null,
       contentItemId: t.content_item_id ? String(t.content_item_id) : null,
       projectId: t.project_id ? String(t.project_id) : null,
       usageMetrics: hasUm ? um : null,

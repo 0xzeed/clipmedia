@@ -104,8 +104,10 @@ export function sendJsonWithEtag(
 }
 
 // Per-instance TTL & in-flight deduplication cache for Supabase hydration calls
+export type CacheOutcomeStatus = 'HIT' | 'MISS' | 'DEDUP' | 'BYPASS';
 const ttlCacheTimestamps = new Map<string, number>();
 const ttlCacheValues = new Map<string, unknown>();
+const ttlCacheLastOutcome = new Map<string, { status: CacheOutcomeStatus; at: number }>();
 const inFlightRequests = new Map<string, Promise<unknown>>();
 const MAX_CACHE_ENTRIES = 500;
 
@@ -115,6 +117,7 @@ function pruneCacheIfNeeded(map: Map<string, unknown>): void {
   if (oldestKey !== undefined) {
     map.delete(oldestKey);
     ttlCacheTimestamps.delete(oldestKey);
+    ttlCacheLastOutcome.delete(oldestKey);
   }
 }
 
@@ -128,10 +131,12 @@ export async function runWithTtlDedup<T>(
   if (!force) {
     const lastTs = ttlCacheTimestamps.get(key);
     if (lastTs !== undefined && now - lastTs < ttlMs && ttlCacheValues.has(key)) {
+      ttlCacheLastOutcome.set(key, { status: 'HIT', at: lastTs });
       return ttlCacheValues.get(key) as T;
     }
     const existing = inFlightRequests.get(key);
     if (existing) {
+      ttlCacheLastOutcome.set(key, { status: 'DEDUP', at: lastTs ?? now });
       return existing as Promise<T>;
     }
   }
@@ -139,8 +144,10 @@ export async function runWithTtlDedup<T>(
   const promise = (async () => {
     try {
       const result = await fn();
-      ttlCacheTimestamps.set(key, Date.now());
+      const finishedAt = Date.now();
+      ttlCacheTimestamps.set(key, finishedAt);
       ttlCacheValues.set(key, result);
+      ttlCacheLastOutcome.set(key, { status: 'MISS', at: finishedAt });
       pruneCacheIfNeeded(ttlCacheValues);
       return result;
     } finally {
@@ -152,11 +159,52 @@ export async function runWithTtlDedup<T>(
   return promise;
 }
 
+export function getTtlCacheMeta(key: string): { status: CacheOutcomeStatus; ageMs: number } {
+  const outcome = ttlCacheLastOutcome.get(key);
+  if (!outcome) return { status: 'BYPASS', ageMs: 0 };
+  const ts = ttlCacheTimestamps.get(key) ?? outcome.at;
+  return { status: outcome.status, ageMs: Math.max(0, Date.now() - ts) };
+}
+
+export function getTtlCacheMetaByPrefix(prefix: string): { status: CacheOutcomeStatus; ageMs: number } {
+  let latestKey: string | null = null;
+  let latestTs = -1;
+  for (const [k, outcome] of ttlCacheLastOutcome.entries()) {
+    if (k.startsWith(prefix) && outcome.at >= latestTs) {
+      latestTs = outcome.at;
+      latestKey = k;
+    }
+  }
+  return latestKey ? getTtlCacheMeta(latestKey) : { status: 'BYPASS', ageMs: 0 };
+}
+
+export function setCacheDiagnosticsHeaders(
+  res: Response,
+  options: { cacheKey?: string; cachePrefix?: string; limit?: number; count?: number }
+): void {
+  const meta = options.cacheKey
+    ? getTtlCacheMeta(options.cacheKey)
+    : options.cachePrefix
+      ? getTtlCacheMetaByPrefix(options.cachePrefix)
+      : null;
+  if (meta) {
+    res.setHeader('X-ClipMedia-Cache', meta.status);
+    res.setHeader('X-ClipMedia-Cache-Age', String(meta.ageMs));
+  }
+  if (typeof options.limit === 'number') {
+    res.setHeader('X-ClipMedia-List-Limit', String(options.limit));
+  }
+  if (typeof options.count === 'number') {
+    res.setHeader('X-ClipMedia-List-Count', String(options.count));
+  }
+}
+
 export function invalidateTtlPrefix(prefix: string): void {
   for (const key of Array.from(ttlCacheTimestamps.keys())) {
     if (key.startsWith(prefix)) {
       ttlCacheTimestamps.delete(key);
       ttlCacheValues.delete(key);
+      ttlCacheLastOutcome.delete(key);
     }
   }
 }

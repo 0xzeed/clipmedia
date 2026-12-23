@@ -11,6 +11,7 @@ import {
   isHighFrequencyPollingPath,
   parsePaginationParams,
   sendJsonWithEtag,
+  setCacheDiagnosticsHeaders,
   truncatePreview,
 } from '../httpUtils.ts';
 import { createPresignedUpload, resolveSafeLocalPath, verifyStoredObject } from '../storage.ts';
@@ -1196,6 +1197,9 @@ export function createV1Router(): express.Router {
 
   router.get('/agent/me', requireApiKey(), (req: AuthedApiRequest, res) => {
     const agent = req.agent || null;
+    setCacheDiagnosticsHeaders(res, {
+      cachePrefix: 'api_key_verify:',
+    });
     sendJsonWithEtag(
       req,
       res,
@@ -1257,8 +1261,8 @@ export function createV1Router(): express.Router {
       }
 
       const sourceParam = String(req.query.source || 'all').toLowerCase();
-      const pagination = parsePaginationParams(req.query, 24, 100);
-      const { page, pageSize, offset } = pagination;
+      const pagination = parsePaginationParams(req.query, 12, 100);
+      const { pageSize, offset } = pagination;
 
       let sourceClause = '';
       if (sourceParam === 'muse' || sourceParam === 'muse_agent') {
@@ -1286,10 +1290,9 @@ export function createV1Router(): express.Router {
 
       const rows = db
         .prepare(
-          `SELECT ma.id, ma.original_filename, ma.title, ma.caption, ma.hashtags, ma.tags, ma.mime_type,
-                  ma.file_size_bytes, ma.sha256_hash, ma.duration_seconds, ma.width, ma.height,
-                  ma.source_type, ma.agent_id, ag.name AS agent_name, ma.storage_provider, ma.status, ma.storage_status,
-                  ma.protect_from_auto_delete, ma.retention_hours, ma.expires_at, ma.created_at, ma.updated_at
+          `SELECT ma.id, ma.original_filename, ma.title, ma.file_size_bytes,
+                  ma.duration_seconds, ma.agent_id, ag.name AS agent_name,
+                  ma.status, ma.storage_status, ma.created_at
            FROM media_assets ma
            LEFT JOIN ai_agents ag ON ag.id = ma.agent_id
            WHERE ma.workspace_id = ? AND ma.deleted_at IS NULL AND ma.status != 'aborted' ${sourceClause} ${scopeClause}
@@ -1298,44 +1301,28 @@ export function createV1Router(): express.Router {
         )
         .all(...scopeParams, pageSize, offset) as Array<Record<string, unknown>>;
 
-      const formatV1Media = (r: Record<string, unknown>) => {
-        const sourceType = String(r.source_type || 'manual');
-        const agentName = (r.agent_name as string) ?? null;
-        const sourceLabel = agentName || (sourceType === 'manual' ? 'Manual Upload' : 'Muse AI');
-        const w = r.width !== null && r.width !== undefined ? Number(r.width) : null;
-        const h = r.height !== null && r.height !== undefined ? Number(r.height) : null;
-        return {
-          id: String(r.id),
-          mediaAssetId: String(r.id),
-          title: (r.title as string) || cleanDefaultTitle(String(r.original_filename || 'video')),
-          original_filename: String(r.original_filename),
-          caption: truncatePreview(r.caption || '', 180),
-          hashtags: String(r.hashtags || ''),
-          tags: String(r.tags || ''),
-          mime_type: String(r.mime_type),
-          file_size_bytes: Number(r.file_size_bytes || 0),
-          sha256_hash: String(r.sha256_hash || ''),
-          duration_seconds:
-            r.duration_seconds !== null && r.duration_seconds !== undefined ? Number(r.duration_seconds) : null,
-          width: w,
-          height: h,
-          aspect_ratio: computeAspectRatioLabel(w, h),
-          source_type: sourceType,
-          source_label: sourceLabel,
-          agent_id: (r.agent_id as string) ?? null,
-          agent_name: agentName,
-          storage_provider: String(r.storage_provider || 'r2'),
-          status: String(r.status || 'ready'),
-          storage_status: String(r.storage_status || 'available'),
-          protect_from_auto_delete: Boolean(r.protect_from_auto_delete),
-          retention_hours: Number(r.retention_hours ?? 0),
-          expires_at: (r.expires_at as string) ?? null,
-          created_at: String(r.created_at),
-          updated_at: String(r.updated_at),
-        };
-      };
+      const items = rows.map((r) => ({
+        id: String(r.id),
+        title: truncatePreview(
+          (r.title as string) || cleanDefaultTitle(String(r.original_filename || 'video')),
+          100
+        ),
+        original_filename: String(r.original_filename),
+        file_size_bytes: Number(r.file_size_bytes || 0),
+        duration_seconds:
+          r.duration_seconds !== null && r.duration_seconds !== undefined ? Number(r.duration_seconds) : null,
+        status: String(r.status || 'ready'),
+        storage_status: String(r.storage_status || 'available'),
+        agent_id: (r.agent_id as string) ?? null,
+        agent_name: (r.agent_name as string) ?? null,
+        created_at: String(r.created_at),
+      }));
 
-      const items = rows.map(formatV1Media);
+      setCacheDiagnosticsHeaders(res, {
+        cacheKey: `refresh_media:${workspaceId}`,
+        limit: pagination.limit,
+        count: items.length,
+      });
       res.json({
         items,
         pagination: buildPaginationMeta(Number(totalRow?.cnt || 0), pagination),
@@ -1870,6 +1857,31 @@ export function createV1Router(): express.Router {
     };
   }
 
+  function formatJobSummaryForMuse(row: Record<string, unknown>) {
+    const status = String(row.status || 'Queued');
+    const processingStage = String(row.processing_stage || status);
+    return {
+      id: String(row.id),
+      jobId: String(row.id),
+      post_id: String(row.post_id),
+      platform: String(row.platform || ''),
+      social_account_id: String(row.social_account_id || ''),
+      account_name: (row.account_name as string) ?? null,
+      title: truncatePreview(row.title || '', 120),
+      status,
+      processingStage,
+      scheduled_for: normalizeUtcIso(row.scheduled_for),
+      completed_at: normalizeUtcIso(row.completed_at),
+      published_url: (row.published_url as string) ?? null,
+      error_code: (row.error_code as string) ?? null,
+      error_message: row.error_message ? truncatePreview(row.error_message, 140) : null,
+      isTerminal: TERMINAL_JOB_STATUSES.has(status),
+      isProcessing: IN_PROGRESS_JOB_STATUSES.has(status),
+      canRetry: RETRYABLE_JOB_STATUSES.has(status),
+      updated_at: normalizeUtcIso(row.updated_at),
+    };
+  }
+
   function formatAcceptedJobSummary(row: Record<string, unknown>, accountNameMap?: Map<string, string>) {
     const status = String(row.status || 'Queued');
     const socialAccountId = String(row.social_account_id || '');
@@ -2395,6 +2407,10 @@ export function createV1Router(): express.Router {
         token_expires_at: a.token_expires_at,
       };
     });
+    setCacheDiagnosticsHeaders(res, {
+      cacheKey: `oauth_state:${wsId}`,
+      count: accounts.length,
+    });
     sendJsonWithEtag(req, res, { accounts }, 30);
   });
 
@@ -2425,6 +2441,10 @@ export function createV1Router(): express.Router {
         ? members
         : members.filter((m) => allowedAccountSet.has(String(m.id)));
       return { ...g, members: visibleMembers };
+    });
+    setCacheDiagnosticsHeaders(res, {
+      cachePrefix: 'api_key_verify:',
+      count: withMembers.length,
     });
     sendJsonWithEtag(req, res, { accountGroups: withMembers }, 30);
   });
@@ -2467,7 +2487,7 @@ export function createV1Router(): express.Router {
       params.push(...allowedIds);
     }
 
-    const pagination = parsePaginationParams(req.query, 30, 100);
+    const pagination = parsePaginationParams(req.query, 15, 100);
     const totalRow = db
       .prepare(
         `SELECT COUNT(*) AS cnt
@@ -2479,15 +2499,10 @@ export function createV1Router(): express.Router {
 
     const rawJobs = db
       .prepare(
-        `SELECT j.id, j.post_id, j.post_target_id, j.media_asset_id, j.social_account_id,
-                j.platform, j.status, j.processing_stage, j.progress_pct,
-                j.scheduled_for, j.started_at, j.completed_at, j.next_retry_at,
-                j.retry_count, j.max_retries, j.external_container_id, j.external_container_status,
-                j.processing_started_at, j.last_checked_at, j.next_check_at,
-                j.processing_attempts, j.publish_submitted_at,
-                j.platform_post_id, j.published_url, j.duration_ms,
-                j.error_code, j.error_message, j.agent_id,
-                j.created_at, j.updated_at,
+        `SELECT j.id, j.post_id, j.social_account_id,
+                j.platform, j.status, j.processing_stage,
+                j.scheduled_for, j.completed_at, j.published_url,
+                j.error_code, j.error_message, j.updated_at,
                 p.title, sa.display_name AS account_name
          FROM publish_jobs j
          JOIN posts p ON p.id = j.post_id
@@ -2498,8 +2513,14 @@ export function createV1Router(): express.Router {
       )
       .all(...params, pagination.limit, pagination.offset) as Array<Record<string, unknown>>;
 
+    const jobs = rawJobs.map(formatJobSummaryForMuse);
+    setCacheDiagnosticsHeaders(res, {
+      cacheKey: `refresh_publish_jobs:${workspaceId}:120`,
+      limit: pagination.limit,
+      count: jobs.length,
+    });
     res.json({
-      jobs: rawJobs.map(formatJobForMuse),
+      jobs,
       pagination: buildPaginationMeta(Number(totalRow?.cnt || 0), pagination),
     });
   });
@@ -2722,7 +2743,7 @@ export function createV1Router(): express.Router {
 
   router.get('/content', requireApiKey('jobs:read'), (req: AuthedApiRequest, res) => {
     const wsId = req.apiKey!.workspace_id;
-    const pagination = parsePaginationParams(req.query, 30, 100);
+    const pagination = parsePaginationParams(req.query, 15, 100);
     const params: Array<string | number | null> = [wsId];
     let scopeClause = '';
     if (req.agent) {
@@ -2738,12 +2759,9 @@ export function createV1Router(): express.Router {
 
     const rawPosts = db
       .prepare(
-        `SELECT p.id, p.title, p.universal_caption, p.hashtags, p.tags, p.source_type, p.agent_id,
-                ag.name AS agent_name, p.schedule_mode, p.scheduled_at, p.created_at, p.updated_at,
-                ma.id AS media_asset_id, ma.original_filename, ma.file_size_bytes,
-                ma.duration_seconds, ma.width, ma.height, ma.status AS media_status
+        `SELECT p.id, p.title, p.universal_caption, p.agent_id, ag.name AS agent_name,
+                p.media_asset_id, p.schedule_mode, p.scheduled_at, p.created_at
          FROM posts p
-         JOIN media_assets ma ON ma.id = p.media_asset_id
          LEFT JOIN ai_agents ag ON ag.id = p.agent_id
          WHERE p.workspace_id = ? ${scopeClause}
          ORDER BY p.created_at DESC
@@ -2752,9 +2770,20 @@ export function createV1Router(): express.Router {
       .all(...params, pagination.limit, pagination.offset) as Array<Record<string, unknown>>;
 
     const posts = rawPosts.map((p) => ({
-      ...p,
-      universal_caption: truncatePreview(p.universal_caption, 200),
+      id: String(p.id),
+      title: truncatePreview(p.title || '', 120),
+      universal_caption: truncatePreview(p.universal_caption, 100),
+      agent_id: (p.agent_id as string) ?? null,
+      agent_name: (p.agent_name as string) ?? null,
+      media_asset_id: (p.media_asset_id as string) ?? null,
+      schedule_mode: String(p.schedule_mode || 'draft'),
+      scheduled_at: normalizeUtcIso(p.scheduled_at),
+      created_at: String(p.created_at),
     }));
+    setCacheDiagnosticsHeaders(res, {
+      limit: pagination.limit,
+      count: posts.length,
+    });
     res.json({
       content: posts,
       pagination: buildPaginationMeta(Number(totalRow?.cnt || 0), pagination),
@@ -2763,7 +2792,7 @@ export function createV1Router(): express.Router {
 
   router.get('/history', requireApiKey('history:read'), (req: AuthedApiRequest, res) => {
     const wsId = req.apiKey!.workspace_id;
-    const pagination = parsePaginationParams(req.query, 30, 100);
+    const pagination = parsePaginationParams(req.query, 15, 100);
     const params: Array<string | number | null> = [wsId];
     let scopeClause = '';
     if (req.agent) {
@@ -2790,10 +2819,10 @@ export function createV1Router(): express.Router {
 
     const rawRows = db
       .prepare(
-        `SELECT j.id, p.title, p.universal_caption, p.source_type, COALESCE(j.agent_id, p.agent_id) AS agent_id,
+        `SELECT j.id, p.title, p.universal_caption, COALESCE(j.agent_id, p.agent_id) AS agent_id,
                 ag.name AS agent_name, j.platform, j.social_account_id,
                 sa.display_name AS account_name, j.status, j.published_url,
-                j.duration_ms, j.error_message, j.completed_at, j.created_at
+                j.error_message, j.completed_at, j.created_at
          FROM publish_jobs j
          JOIN posts p ON p.id = j.post_id
          JOIN social_accounts sa ON sa.id = j.social_account_id
@@ -2805,10 +2834,24 @@ export function createV1Router(): express.Router {
       .all(...params, pagination.limit, pagination.offset) as Array<Record<string, unknown>>;
 
     const rows = rawRows.map((r) => ({
-      ...r,
-      universal_caption: truncatePreview(r.universal_caption, 160),
-      error_message: r.error_message ? truncatePreview(r.error_message, 240) : null,
+      id: String(r.id),
+      title: truncatePreview(r.title || '', 120),
+      universal_caption: truncatePreview(r.universal_caption, 100),
+      agent_id: (r.agent_id as string) ?? null,
+      agent_name: (r.agent_name as string) ?? null,
+      platform: String(r.platform || ''),
+      social_account_id: String(r.social_account_id || ''),
+      account_name: (r.account_name as string) ?? null,
+      status: String(r.status || ''),
+      published_url: (r.published_url as string) ?? null,
+      error_message: r.error_message ? truncatePreview(r.error_message, 140) : null,
+      completed_at: normalizeUtcIso(r.completed_at),
+      created_at: String(r.created_at),
     }));
+    setCacheDiagnosticsHeaders(res, {
+      limit: pagination.limit,
+      count: rows.length,
+    });
     res.json({
       history: rows,
       pagination: buildPaginationMeta(Number(totalRow?.cnt || 0), pagination),
@@ -2834,16 +2877,48 @@ export function createV1Router(): express.Router {
   router.get('/tasks', requireApiKey(), async (req: AuthedApiRequest, res) => {
     const agent = requireBoundAgent(req, res);
     if (!agent) return;
+    const wsId = req.apiKey!.workspace_id;
     const status = typeof req.query.status === 'string' ? req.query.status.trim() : undefined;
-    const pagination = parsePaginationParams(req.query, 30, 100);
+    const pagination = parsePaginationParams(req.query, 15, 100);
     try {
       const allTasks = await listAgentTasksAsync({
-        workspaceId: req.apiKey!.workspace_id,
+        workspaceId: wsId,
         agentId: agent.id,
         status,
         limit: Math.min(200, pagination.offset + pagination.limit),
       });
-      const slice = allTasks.slice(pagination.offset, pagination.offset + pagination.limit);
+      const slice = allTasks.slice(pagination.offset, pagination.offset + pagination.limit).map((t) => ({
+        id: t.id,
+        agent_id: t.agent_id,
+        agent_name: t.agent_name ?? null,
+        source: t.source,
+        task_type: t.task_type,
+        status: t.status,
+        priority: t.priority,
+        instruction: truncatePreview(t.instruction, 160),
+        progress_pct: t.progress_pct,
+        progress_message: t.progress_message ? truncatePreview(t.progress_message, 120) : null,
+        attempt_count: t.attempt_count,
+        max_attempts: t.max_attempts,
+        has_attachments: t.attachments.length > 0,
+        attachment_count: t.attachments.length,
+        result_text: t.result_text ? truncatePreview(t.result_text, 140) : null,
+        error_code: t.error_code,
+        error_message: t.error_message ? truncatePreview(t.error_message, 140) : null,
+        project_id: t.project_id,
+        content_item_id: t.content_item_id,
+        batch_id: t.batch_id,
+        claimed_by: t.claimed_by,
+        lease_expires_at: t.lease_expires_at,
+        created_at: t.created_at,
+        updated_at: t.updated_at,
+        completed_at: t.completed_at,
+      }));
+      setCacheDiagnosticsHeaders(res, {
+        cacheKey: `refresh_agent_tasks:${wsId}:${agent.id}`,
+        limit: pagination.limit,
+        count: slice.length,
+      });
       res.json({
         agentId: agent.id,
         tasks: slice,
@@ -3384,14 +3459,33 @@ export function createV1Router(): express.Router {
   router.get('/projects', requireApiKey(), async (req: AuthedApiRequest, res) => {
     const agent = requireBoundAgent(req, res);
     if (!agent) return;
-    const pagination = parsePaginationParams(req.query, 30, 100);
-    const allProjects = await listContentProjects(req.apiKey!.workspace_id, {
+    const wsId = req.apiKey!.workspace_id;
+    const pagination = parsePaginationParams(req.query, 15, 100);
+    const allProjects = await listContentProjects(wsId, {
       agentId: agent.id,
       strictAgentIsolation: true,
     });
     const paged = allProjects
       .slice(pagination.offset, pagination.offset + pagination.limit)
-      .map(({ production_metadata: _pm, ...summary }) => summary);
+      .map((p) => ({
+        id: p.id,
+        name: p.name,
+        slug: p.slug,
+        description: truncatePreview(p.description, 100),
+        agent_id: p.agent_id,
+        agent_name: p.agent_name,
+        status: p.status,
+        is_auto_project: p.is_auto_project,
+        workspace_type: p.workspace_type,
+        stats: p.stats,
+        created_at: p.created_at,
+        updated_at: p.updated_at,
+      }));
+    setCacheDiagnosticsHeaders(res, {
+      cachePrefix: `phase4_hydrate:${wsId}:`,
+      limit: pagination.limit,
+      count: paged.length,
+    });
     sendJsonWithEtag(
       req,
       res,
@@ -3448,8 +3542,9 @@ export function createV1Router(): express.Router {
   router.get('/content-items', requireApiKey(), async (req: AuthedApiRequest, res) => {
     const agent = requireBoundAgent(req, res);
     if (!agent) return;
-    const pagination = parsePaginationParams(req.query, 30, 100);
-    const allItems = await listContentItems(req.apiKey!.workspace_id, {
+    const wsId = req.apiKey!.workspace_id;
+    const pagination = parsePaginationParams(req.query, 15, 100);
+    const allItems = await listContentItems(wsId, {
       agentId: agent.id,
       strictAgentIsolation: true,
       projectId: typeof req.query.projectId === 'string' ? req.query.projectId : undefined,
@@ -3459,10 +3554,30 @@ export function createV1Router(): express.Router {
     });
     const items = allItems
       .slice(pagination.offset, pagination.offset + pagination.limit)
-      .map(({ production_metadata: _pm, platform_captions: _pc, ...summary }) => ({
-        ...summary,
-        caption: truncatePreview(summary.caption, 180),
+      .map((it) => ({
+        id: it.id,
+        title: truncatePreview(it.title, 120),
+        caption: truncatePreview(it.caption, 100),
+        pipeline_stage: it.pipeline_stage,
+        review_status: it.review_status,
+        project_id: it.project_id,
+        project_name: it.project_name,
+        batch_id: it.batch_id,
+        agent_id: it.agent_id,
+        agent_name: it.agent_name,
+        current_version_number: it.current_version_number,
+        publish_status: it.publish_summary.status,
+        published_count: it.publish_summary.publishedCount,
+        failed_count: it.publish_summary.failedCount,
+        scheduled_at: it.scheduled_at,
+        updated_at: it.updated_at,
+        created_at: it.created_at,
       }));
+    setCacheDiagnosticsHeaders(res, {
+      cachePrefix: `phase4_hydrate:${wsId}:`,
+      limit: pagination.limit,
+      count: items.length,
+    });
     res.json({
       items,
       pagination: buildPaginationMeta(allItems.length, pagination),
@@ -3596,12 +3711,35 @@ export function createV1Router(): express.Router {
   router.get('/batches', requireApiKey(), async (req: AuthedApiRequest, res) => {
     const agent = requireBoundAgent(req, res);
     if (!agent) return;
-    const pagination = parsePaginationParams(req.query, 30, 100);
-    const allBatches = await listContentBatches(req.apiKey!.workspace_id, {
+    const wsId = req.apiKey!.workspace_id;
+    const pagination = parsePaginationParams(req.query, 15, 100);
+    const allBatches = await listContentBatches(wsId, {
       agentId: agent.id,
       projectId: typeof req.query.projectId === 'string' ? req.query.projectId : undefined,
     });
-    const batches = allBatches.slice(pagination.offset, pagination.offset + pagination.limit);
+    const batches = allBatches
+      .slice(pagination.offset, pagination.offset + pagination.limit)
+      .map((b) => ({
+        id: b.id,
+        name: b.name,
+        description: truncatePreview(b.description, 100),
+        status: b.status,
+        project_id: b.project_id,
+        project_name: b.project_name,
+        agent_id: b.agent_id,
+        agent_name: b.agent_name,
+        schedule_mode: b.schedule_mode,
+        schedule_start_at: b.schedule_start_at,
+        interval_minutes: b.interval_minutes,
+        stats: b.stats,
+        created_at: b.created_at,
+        updated_at: b.updated_at,
+      }));
+    setCacheDiagnosticsHeaders(res, {
+      cachePrefix: `phase4_hydrate:${wsId}:`,
+      limit: pagination.limit,
+      count: batches.length,
+    });
     res.json({
       batches,
       pagination: buildPaginationMeta(allBatches.length, pagination),

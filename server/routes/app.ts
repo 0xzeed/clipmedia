@@ -31,6 +31,7 @@ import {
 import {
   buildPaginationMeta,
   parsePaginationParams,
+  setCacheDiagnosticsHeaders,
   truncatePreview,
 } from '../httpUtils.ts';
 import {
@@ -3000,7 +3001,7 @@ export function createAppRouter(): express.Router {
     if (getInfraStatus().supabaseConfigured) {
       await refreshMediaAssetsFromSupabase(wsId).catch(() => undefined);
     }
-    const pagination = parsePaginationParams(req.query, 30, 100);
+    const pagination = parsePaginationParams(req.query, 20, 100);
     const totalRow = db
       .prepare(`SELECT COUNT(*) AS cnt FROM media_assets WHERE workspace_id = ?`)
       .get(wsId) as { cnt: number };
@@ -3012,6 +3013,11 @@ export function createAppRouter(): express.Router {
          FROM media_assets WHERE workspace_id = ? ORDER BY created_at DESC LIMIT ? OFFSET ?`
       )
       .all(wsId, pagination.limit, pagination.offset);
+    setCacheDiagnosticsHeaders(res, {
+      cacheKey: `refresh_media:${wsId}`,
+      limit: pagination.limit,
+      count: rows.length,
+    });
     res.json({
       media: rows,
       pagination: buildPaginationMeta(Number(totalRow?.cnt || 0), pagination),
@@ -3274,7 +3280,7 @@ export function createAppRouter(): express.Router {
       await refreshPublishJobsFromSupabase(wsId).catch(() => undefined);
     }
     const baseUrl = getPreviewOrigin(req);
-    const pagination = parsePaginationParams(req.query, 30, 100);
+    const pagination = parsePaginationParams(req.query, 20, 100);
     const totalContentRow = db
       .prepare(`SELECT COUNT(*) AS cnt FROM posts WHERE workspace_id = ?`)
       .get(wsId) as { cnt: number };
@@ -3442,6 +3448,11 @@ export function createAppRouter(): express.Router {
         )
         .get(wsId) || null;
 
+    setCacheDiagnosticsHeaders(res, {
+      cacheKey: `refresh_publish_jobs:${wsId}:120`,
+      limit: pagination.limit,
+      count: items.length,
+    });
     res.json({
       items,
       pagination: buildPaginationMeta(Number(totalContentRow?.cnt || 0), pagination),
@@ -3799,7 +3810,7 @@ export function createAppRouter(): express.Router {
       params.push(accountGroupId);
     }
 
-    const pagination = parsePaginationParams(req.query, 50, 150);
+    const pagination = parsePaginationParams(req.query, 30, 150);
     const totalQueueRow = db
       .prepare(
         `SELECT COUNT(*) AS cnt
@@ -3835,10 +3846,15 @@ export function createAppRouter(): express.Router {
       .all(...params, pagination.limit, pagination.offset) as Array<Record<string, unknown>>;
     const normalizedJobs = jobs.map((r) => ({
       ...r,
-      universal_caption: truncatePreview(r.universal_caption, 200),
+      universal_caption: truncatePreview(r.universal_caption, 160),
       agent_id: (r.resolved_agent_id as string) ?? null,
     }));
     const diagnostics = await getQueueDiagnostics(wsId, { skipRefresh: true }).catch(() => null);
+    setCacheDiagnosticsHeaders(res, {
+      cacheKey: `refresh_publish_jobs:${wsId}:120`,
+      limit: pagination.limit,
+      count: normalizedJobs.length,
+    });
     res.json({
       jobs: normalizedJobs,
       pagination: buildPaginationMeta(Number(totalQueueRow?.cnt || 0), pagination),
@@ -4107,7 +4123,7 @@ export function createAppRouter(): express.Router {
       params.push(accountGroupId);
     }
 
-    const pagination = parsePaginationParams(req.query, 50, 150);
+    const pagination = parsePaginationParams(req.query, 30, 150);
     const totalHistoryRow = db
       .prepare(
         `SELECT COUNT(*) AS cnt
@@ -4136,8 +4152,12 @@ export function createAppRouter(): express.Router {
       .all(...params, pagination.limit, pagination.offset) as Array<Record<string, unknown>>;
     const rows = rawRows.map((r) => ({
       ...r,
-      universal_caption: truncatePreview(r.universal_caption, 180),
+      universal_caption: truncatePreview(r.universal_caption, 160),
     }));
+    setCacheDiagnosticsHeaders(res, {
+      limit: pagination.limit,
+      count: rows.length,
+    });
     res.json({
       history: rows,
       pagination: buildPaginationMeta(Number(totalHistoryRow?.cnt || 0), pagination),
@@ -6478,10 +6498,25 @@ export function createAppRouter(): express.Router {
       const wsId = req.session!.workspaceId;
       const agentId = req.params.id;
       const status = typeof req.query.status === 'string' ? req.query.status : undefined;
-      const limit = Math.max(1, Math.min(200, Number(req.query.limit) || 50));
-      const tasks = await listAgentTasksAsync({ workspaceId: wsId, agentId, status, limit });
+      const pagination = parsePaginationParams(req.query, 25, 100);
+      const allTasks = await listAgentTasksAsync({
+        workspaceId: wsId,
+        agentId,
+        status,
+        limit: Math.min(200, pagination.offset + pagination.limit),
+      });
+      const tasks = allTasks.slice(pagination.offset, pagination.offset + pagination.limit);
       const counts = await getAgentTaskSummaryCountsAsync(wsId, agentId);
-      res.json({ tasks, counts });
+      setCacheDiagnosticsHeaders(res, {
+        cacheKey: `refresh_agent_tasks:${wsId}:${agentId}`,
+        limit: pagination.limit,
+        count: tasks.length,
+      });
+      res.json({
+        tasks,
+        counts,
+        pagination: buildPaginationMeta(allTasks.length, pagination),
+      });
     } catch (err) {
       sendRouteError(res, err, 'Gagal memuat antrean tugas AI Agent.');
     }
@@ -6852,7 +6887,7 @@ export function createAppRouter(): express.Router {
   // --- Content Items & Pipeline ---
   router.get('/content-items', async (req: AuthedRequest, res) => {
     const wsId = req.session!.workspaceId;
-    const pagination = parsePaginationParams(req.query, 50, 150);
+    const pagination = parsePaginationParams(req.query, 30, 150);
     try {
       const allItems = await listContentItems(wsId, {
         search: typeof req.query.search === 'string' ? req.query.search : undefined,
@@ -6864,6 +6899,11 @@ export function createAppRouter(): express.Router {
         includeArchived: req.query.includeArchived === '1' || req.query.includeArchived === 'true',
       });
       const items = allItems.slice(pagination.offset, pagination.offset + pagination.limit);
+      setCacheDiagnosticsHeaders(res, {
+        cachePrefix: `phase4_hydrate:${wsId}:`,
+        limit: pagination.limit,
+        count: items.length,
+      });
       res.json({
         items,
         pagination: buildPaginationMeta(allItems.length, pagination),
@@ -7562,9 +7602,14 @@ export function createAppRouter(): express.Router {
   // --- Production Monitor ---
   router.get('/production/monitor', async (req: AuthedRequest, res) => {
     try {
-      const snapshot = await getProductionMonitorSnapshot(req.session!.workspaceId, {
+      const wsId = req.session!.workspaceId;
+      const snapshot = await getProductionMonitorSnapshot(wsId, {
         agentId: typeof req.query.agentId === 'string' ? req.query.agentId : undefined,
         status: typeof req.query.status === 'string' ? req.query.status : undefined,
+      });
+      setCacheDiagnosticsHeaders(res, {
+        cacheKey: `prod_monitor_pull:${wsId}`,
+        count: snapshot.recentTasks.length,
       });
       res.json(snapshot);
     } catch (err) {
