@@ -949,9 +949,10 @@ export async function touchAgentActivity(params: {
     // Non-blocking local mirror
   }
 
-  const throttleIntervalMs = params.isHeartbeat ? 2 * 60_000 : 5 * 60_000;
+  const throttleSeconds = 15 * 60;
   const throttleKey = `agent_activity:${params.agentId}:${params.isHeartbeat ? 'hb' : 'req'}`;
-  if (!shouldRunThrottledWrite(throttleKey, throttleIntervalMs)) {
+  const { acquireSharedThrottleSlot } = await import('./sharedCache.ts');
+  if (!(await acquireSharedThrottleSlot(throttleKey, throttleSeconds))) {
     return;
   }
 

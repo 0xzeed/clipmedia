@@ -2369,13 +2369,35 @@ export async function handleIncomingTelegramWebhookUpdate(params: {
       ? String(msg.from.id)
       : null;
 
-  // Targeted Supabase hydration BEFORE any router config, bot token, agent, or chat state read (cold-start safe!)
+  // 0. Fast payload-only rejections BEFORE touching Supabase
+  if (!chatId || !userId) {
+    return {
+      httpStatus: 200,
+      ok: true,
+      handled: false,
+      ignored: true,
+      dryRun: isDryRun || undefined,
+      reason: 'unsupported_update_type',
+    };
+  }
+
+  if (msg?.from?.is_bot) {
+    return {
+      httpStatus: 200,
+      ok: true,
+      handled: false,
+      ignored: true,
+      dryRun: isDryRun || undefined,
+      reason: 'bot_message_ignored',
+    };
+  }
+
+  // 1. Lightweight cached router/baseline check BEFORE running full 11-query context hydration
   try {
-    await ensureTelegramRouterContextHydrated(params.workspaceId, {
-      chatId,
-      userId,
-      includeAccounts: true,
-    });
+    await Promise.all([
+      refreshTelegramRouterFromSupabase(params.workspaceId),
+      ensureWorkspaceBaselineHydrated(params.workspaceId),
+    ]);
   } catch (err) {
     return {
       httpStatus: 503,
@@ -2386,9 +2408,8 @@ export async function handleIncomingTelegramWebhookUpdate(params: {
   }
 
   const routerRow = getTelegramRouterConfigRow(params.workspaceId);
-  const botInfo = getWorkspaceTelegramBotToken(params.workspaceId);
 
-  // 1. Inactive router mode check (default state before controlled migration)
+  // 2. Inactive router mode check (default state before controlled migration)
   if ((!routerRow || !routerRow.is_enabled) && !(isDryRun && allowWhenDisabled)) {
     return {
       httpStatus: 200,
@@ -2400,7 +2421,7 @@ export async function handleIncomingTelegramWebhookUpdate(params: {
     };
   }
 
-  // 2. Timing-safe webhook secret verification
+  // 3. Timing-safe webhook secret verification (before hydrating accounts/groups/messages)
   if (!params.skipSecretCheck) {
     if (!routerRow?.webhook_secret_hash || !params.secretTokenHeader) {
       return {
@@ -2425,28 +2446,23 @@ export async function handleIncomingTelegramWebhookUpdate(params: {
     }
   }
 
-  if (!chatId || !userId) {
+  // 4. Full targeted context hydration ONLY for authorized, actionable updates
+  try {
+    await ensureTelegramRouterContextHydrated(params.workspaceId, {
+      chatId,
+      userId,
+      includeAccounts: true,
+    });
+  } catch (err) {
     return {
-      httpStatus: 200,
-      ok: true,
+      httpStatus: 503,
+      ok: false,
       handled: false,
-      ignored: true,
-      dryRun: isDryRun || undefined,
-      reason: 'unsupported_update_type',
+      reason: err instanceof Error ? err.message : 'supabase_hydration_failed',
     };
   }
 
-  // Ignore messages from bots themselves
-  if (msg?.from?.is_bot) {
-    return {
-      httpStatus: 200,
-      ok: true,
-      handled: false,
-      ignored: true,
-      dryRun: isDryRun || undefined,
-      reason: 'bot_message_ignored',
-    };
-  }
+  const botInfo = getWorkspaceTelegramBotToken(params.workspaceId);
 
   // Dry-run path: zero DB mutations, zero dedup records, zero Telegram Bot API calls
   if (isDryRun) {

@@ -1325,6 +1325,7 @@ export function listAgentTasks(params: {
   workspaceId: string;
   agentId?: string;
   status?: string;
+  since?: string | null;
   limit?: number;
 }): AgentTaskRecord[] {
   const safeLimit = Math.max(1, Math.min(200, params.limit ?? 50));
@@ -1338,6 +1339,10 @@ export function listAgentTasks(params: {
   if (params.status && params.status !== 'all') {
     where.push('t.status = ?');
     bind.push(params.status);
+  }
+  if (params.since) {
+    where.push('COALESCE(t.updated_at, t.created_at) > ?');
+    bind.push(params.since);
   }
   bind.push(safeLimit);
 
@@ -1359,9 +1364,14 @@ export async function listAgentTasksAsync(params: {
   workspaceId: string;
   agentId?: string;
   status?: string;
+  since?: string | null;
   limit?: number;
+  skipSessions?: boolean;
 }): Promise<AgentTaskRecord[]> {
-  await refreshAgentTasksFromSupabase(params.workspaceId, params.agentId);
+  await refreshAgentTasksFromSupabase(params.workspaceId, params.agentId, {
+    skipSessions: params.skipSessions,
+    limit: params.limit,
+  });
   return listAgentTasks(params);
 }
 

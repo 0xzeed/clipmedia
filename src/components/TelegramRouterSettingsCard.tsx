@@ -17,6 +17,7 @@ import {
   Webhook,
 } from 'lucide-react';
 import { apiRequest, formatDateId } from '../api';
+import { useIdleVisibility } from '../hooks/useIdleVisibility';
 import type { AgentTaskCounts, AiAgentSummary, TelegramRouterConfig } from '../types';
 
 interface DryRunSimulationResult {
@@ -177,12 +178,14 @@ export function TelegramRouterSettingsCard({ timezone }: { timezone: string }) {
     void loadRouter();
   }, []);
 
-  // Poll active isolated worker test every 5 seconds until terminal status (pauses when tab is hidden)
+  const isWorkerTestActive = Boolean(workerTest && !TERMINAL_TEST_STATUSES.has(workerTest.status));
+  const { shouldPoll: shouldPollWorkerTest } = useIdleVisibility({ enabled: isWorkerTestActive });
+
+  // Poll active isolated worker test every 5 seconds until terminal status (pauses when hidden or idle >5m)
   useEffect(() => {
-    if (!workerTest || TERMINAL_TEST_STATUSES.has(workerTest.status)) return;
+    if (!workerTest || TERMINAL_TEST_STATUSES.has(workerTest.status) || !shouldPollWorkerTest) return;
     let active = true;
     const timer = window.setInterval(async () => {
-      if (typeof document !== 'undefined' && document.hidden) return;
       try {
         const res = await apiRequest<{ diagnostics: WorkerTestDiagnostics }>(
           `/api/telegram/router/worker-test/${workerTest.taskId}`
@@ -198,7 +201,7 @@ export function TelegramRouterSettingsCard({ timezone }: { timezone: string }) {
       active = false;
       window.clearInterval(timer);
     };
-  }, [workerTest?.taskId, workerTest?.status]);
+  }, [workerTest?.taskId, workerTest?.status, shouldPollWorkerTest]);
 
   const parseIdList = (raw: string): string[] =>
     Array.from(

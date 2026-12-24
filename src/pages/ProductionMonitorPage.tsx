@@ -15,6 +15,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { apiRequest, formatDateId } from '../api';
+import { useIdleVisibility } from '../hooks/useIdleVisibility';
 import type { PageId, ProductionMonitorSnapshot } from '../types';
 
 interface Props {
@@ -105,14 +106,20 @@ export function ProductionMonitorPage({ timezone, onNavigate }: Props) {
     void loadSnapshot(false);
   }, [loadSnapshot]);
 
+  const { shouldPoll } = useIdleVisibility({
+    enabled: autoRefresh,
+    onResume: () => {
+      void loadSnapshot(true);
+    },
+  });
+
   useEffect(() => {
-    if (!autoRefresh) return;
+    if (!shouldPoll) return;
     const timer = window.setInterval(() => {
-      if (typeof document !== 'undefined' && document.hidden) return;
       void loadSnapshot(true);
     }, 45000);
     return () => window.clearInterval(timer);
-  }, [autoRefresh, loadSnapshot]);
+  }, [shouldPoll, loadSnapshot]);
 
   const handleTogglePause = async (agent: ProductionMonitorSnapshot['agents'][number]) => {
     setBusyAgentId(agent.id);

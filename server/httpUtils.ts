@@ -71,6 +71,22 @@ export function truncatePreview(text: unknown, maxLen = 180): string {
 }
 
 /**
+ * Safely parses delta-sync timestamp query params (?since=... or ?updated_after=...).
+ * Returns a normalized UTC ISO string or null if absent/invalid.
+ */
+export function parseSinceParam(
+  query: Request['query'] | Record<string, unknown>
+): string | null {
+  const raw = query.since ?? query.updated_after ?? query.updatedAfter;
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 64) return null;
+  const parsed = new Date(trimmed);
+  if (!Number.isFinite(parsed.getTime())) return null;
+  return parsed.toISOString();
+}
+
+/**
  * Computes a lightweight weak ETag for JSON responses and returns 304 Not Modified
  * when the client's If-None-Match header matches.
  */
@@ -85,6 +101,7 @@ export function sendJsonWithEtag(
   const etag = `W/"${hash}"`;
 
   res.setHeader('ETag', etag);
+  res.setHeader('Vary', 'Accept-Encoding, Authorization');
   res.setHeader(
     'Cache-Control',
     `private, max-age=${maxAgeSeconds}, stale-while-revalidate=${Math.max(30, maxAgeSeconds * 2)}`
@@ -180,7 +197,7 @@ export function getTtlCacheMetaByPrefix(prefix: string): { status: CacheOutcomeS
 
 export function setCacheDiagnosticsHeaders(
   res: Response,
-  options: { cacheKey?: string; cachePrefix?: string; limit?: number; count?: number }
+  options: { cacheKey?: string; cachePrefix?: string; limit?: number; count?: number; since?: string | null }
 ): void {
   const meta = options.cacheKey
     ? getTtlCacheMeta(options.cacheKey)
@@ -197,6 +214,10 @@ export function setCacheDiagnosticsHeaders(
   if (typeof options.count === 'number') {
     res.setHeader('X-ClipMedia-List-Count', String(options.count));
   }
+  if (options.since) {
+    res.setHeader('X-ClipMedia-Delta-Since', options.since);
+  }
+  res.setHeader('X-ClipMedia-Server-Time', new Date().toISOString());
 }
 
 export function invalidateTtlPrefix(prefix: string): void {

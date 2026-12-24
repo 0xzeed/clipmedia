@@ -7,6 +7,14 @@ import {
   sanitizeSupabaseErrorMessage,
 } from './supabase.ts';
 import { invalidateTtlPrefix, runWithTtlDedup, shouldRunThrottledWrite } from './httpUtils.ts';
+import {
+  acquireSharedThrottleSlot,
+  sharedCacheDelete,
+  sharedCacheGetJson,
+  sharedCacheSetJson,
+} from './sharedCache.ts';
+
+const lastChangeMarkers = new Map<string, string>();
 
 export class SupabasePersistenceError extends Error {
   httpStatus: number;
@@ -1339,16 +1347,16 @@ export async function hydrateFromSupabase(): Promise<{
       pull('posts', 150, 'created_at'),
       pull('post_targets', 300, 'created_at'),
       pull('publish_jobs', 200, 'updated_at'),
-      pull('publish_attempts', 100, 'created_at'),
-      pull('publish_logs', 100, 'created_at'),
+      pull('publish_attempts', 50, 'created_at'),
+      pull('publish_logs', 50, 'created_at'),
       pull('api_keys'),
-      pull('api_activity_logs', 100, 'created_at'),
+      pull('api_activity_logs', 40, 'created_at'),
       pull('webhook_endpoints'),
-      pull('webhook_deliveries', 50, 'created_at'),
+      pull('webhook_deliveries', 25, 'created_at'),
       pull('caption_templates'),
       pullOptional('telegram_configs'),
-      pullOptional('telegram_notification_logs', 50, 'created_at'),
-      pullOptional('queue_worker_runs', 20, 'started_at'),
+      pullOptional('telegram_notification_logs', 25, 'created_at'),
+      pullOptional('queue_worker_runs', 15, 'started_at'),
       pullOptional('ai_agents'),
     ]);
 
@@ -2069,15 +2077,25 @@ export async function hydrateApiKeyFromSupabase(keyHash: string): Promise<boolea
  * so revoked or permanently deleted keys are immediately rejected even across warm
  * serverless instances or cached local SQLite mirrors.
  */
-const API_KEY_VERIFY_TTL_MS = 30_000;
-const API_KEY_REMOTE_TOUCH_INTERVAL_MS = 5 * 60_000;
+const API_KEY_VERIFY_TTL_MS = 5 * 60_000;
+const API_KEY_REMOTE_TOUCH_INTERVAL_MS = 15 * 60_000;
 
 export function invalidateApiKeyCache(keyHash?: string): void {
   if (keyHash) {
     invalidateTtlPrefix(`api_key_verify:${keyHash}`);
+    void sharedCacheDelete([`api_key:${keyHash}`]);
   } else {
     invalidateTtlPrefix('api_key_verify:');
   }
+}
+
+export function invalidateWorkspaceBaselineCache(workspaceId: string): void {
+  invalidateTtlPrefix(`ws_baseline:${workspaceId}`);
+  invalidateTtlPrefix(`api_key_runtime:${workspaceId}`);
+  invalidateTtlPrefix(`refresh_tg_router:${workspaceId}`);
+  lastChangeMarkers.delete(`jobs_marker:${workspaceId}`);
+  lastChangeMarkers.delete(`tasks_marker:${workspaceId}:all`);
+  void sharedCacheDelete([`ws_baseline:${workspaceId}`, `tg_router:${workspaceId}`]);
 }
 
 export async function verifyApiKeyFromSupabase(keyHash: string): Promise<{
@@ -2091,6 +2109,41 @@ export async function verifyApiKeyFromSupabase(keyHash: string): Promise<{
 
   return runWithTtlDedup(`api_key_verify:${keyHash}`, API_KEY_VERIFY_TTL_MS, async () => {
     try {
+      const sharedKey = `api_key:${keyHash}`;
+      const cachedKey = await sharedCacheGetJson<Record<string, unknown>>(sharedKey);
+      if (cachedKey && cachedKey.id && cachedKey.workspace_id) {
+        const cachedWsId = String(cachedKey.workspace_id);
+        if (!db.prepare(`SELECT id FROM workspaces WHERE id = ?`).get(cachedWsId)) {
+          await ensureApiKeyRuntimeHydrated(cachedWsId);
+        }
+        db.exec('PRAGMA foreign_keys = OFF;');
+        try {
+          db.prepare(
+            `INSERT OR REPLACE INTO api_keys (
+              id, workspace_id, agent_id, name, key_prefix, key_hash, permissions_json,
+              allowed_group_ids_json, rate_limit_per_min, expires_at, last_used_at, revoked_at, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          ).run(
+            cachedKey.id as string,
+            cachedWsId,
+            (cachedKey.agent_id as string) ?? null,
+            cachedKey.name as string,
+            cachedKey.key_prefix as string,
+            cachedKey.key_hash as string,
+            JSON.stringify(cachedKey.permissions || []),
+            JSON.stringify(cachedKey.allowed_group_ids || []),
+            Number(cachedKey.rate_limit_per_min ?? 60),
+            (cachedKey.expires_at as string) ?? null,
+            (cachedKey.last_used_at as string) ?? null,
+            (cachedKey.revoked_at as string) ?? null,
+            cachedKey.created_at as string
+          );
+        } finally {
+          db.exec('PRAGMA foreign_keys = ON;');
+        }
+        return { checked: true, found: true };
+      }
+
       const { data, error } = await admin
         .from('api_keys')
         .select(
@@ -2143,6 +2196,7 @@ export async function verifyApiKeyFromSupabase(keyHash: string): Promise<{
           } finally {
             db.exec('PRAGMA foreign_keys = ON;');
           }
+          void sharedCacheSetJson(sharedKey, akLegacy, Math.floor(API_KEY_VERIFY_TTL_MS / 1000));
           return { checked: true, found: true };
         }
         // Do not silently delete local state on transient network/DB errors
@@ -2152,6 +2206,7 @@ export async function verifyApiKeyFromSupabase(keyHash: string): Promise<{
       if (!data) {
         // Key does not exist in Supabase (e.g. permanently deleted) -> evict stale local cache immediately
         db.prepare(`DELETE FROM api_keys WHERE key_hash = ?`).run(keyHash);
+        void sharedCacheDelete([sharedKey]);
         return { checked: true, found: false };
       }
 
@@ -2187,6 +2242,7 @@ export async function verifyApiKeyFromSupabase(keyHash: string): Promise<{
       } finally {
         db.exec('PRAGMA foreign_keys = ON;');
       }
+      void sharedCacheSetJson(sharedKey, ak, Math.floor(API_KEY_VERIFY_TTL_MS / 1000));
       return { checked: true, found: true };
     } catch {
       return { checked: false, found: false };
@@ -2195,7 +2251,11 @@ export async function verifyApiKeyFromSupabase(keyHash: string): Promise<{
 }
 
 export async function touchApiKeyLastUsedInSupabase(keyId: string, timestampIso: string): Promise<void> {
-  if (!shouldRunThrottledWrite(`api_key_touch:${keyId}`, API_KEY_REMOTE_TOUCH_INTERVAL_MS)) {
+  const allowed = await acquireSharedThrottleSlot(
+    `api_key_touch:${keyId}`,
+    Math.floor(API_KEY_REMOTE_TOUCH_INTERVAL_MS / 1000)
+  );
+  if (!allowed) {
     return;
   }
   const admin = createSupabaseAdminClient();
@@ -2657,7 +2717,7 @@ export async function recordQueueWorkerRunAuthoritative(run: QueueWorkerRunRecor
     run.recovered_count === 0 &&
     run.cleaned_media_count === 0 &&
     !run.error_message;
-  if (isIdleRun && !shouldRunThrottledWrite('queue_worker_idle_run', 15 * 60_000)) {
+  if (isIdleRun && !(await acquireSharedThrottleSlot('queue_worker_idle_run', 15 * 60))) {
     return;
   }
 
@@ -3235,11 +3295,38 @@ export async function refreshPublishJobsFromSupabase(
   if (!admin) return;
   const limit = Math.max(10, Math.min(200, options?.limit ?? 120));
   const cacheKey = `refresh_publish_jobs:${workspaceId || 'all'}:${limit}`;
+  const markerKey = `jobs_marker:${workspaceId || 'all'}`;
   await runWithTtlDedup(
     cacheKey,
-    15_000,
+    30_000,
     async () => {
       try {
+        if (!options?.force) {
+          let markerQ = admin
+            .from('publish_jobs')
+            .select('updated_at')
+            .order('updated_at', { ascending: false })
+            .limit(1);
+          if (workspaceId) markerQ = markerQ.eq('workspace_id', workspaceId);
+          const { data: markerRows, error: markerErr } = await markerQ;
+          if (!markerErr && Array.isArray(markerRows)) {
+            const remoteMarker = markerRows[0]?.updated_at ? String(markerRows[0].updated_at) : 'EMPTY';
+            const localMarker =
+              (workspaceId
+                ? (db
+                    .prepare(`SELECT MAX(updated_at) AS max_u FROM publish_jobs WHERE workspace_id = ?`)
+                    .get(workspaceId) as { max_u?: string | null } | undefined)?.max_u
+                : (db
+                    .prepare(`SELECT MAX(updated_at) AS max_u FROM publish_jobs`)
+                    .get() as { max_u?: string | null } | undefined)?.max_u) || null;
+            if (remoteMarker === 'EMPTY' || (lastChangeMarkers.get(markerKey) === remoteMarker && localMarker)) {
+              lastChangeMarkers.set(markerKey, remoteMarker);
+              return;
+            }
+            lastChangeMarkers.set(markerKey, remoteMarker);
+          }
+        }
+
         let q = admin.from('publish_jobs').select('*').order('updated_at', { ascending: false }).limit(limit);
         if (workspaceId) q = q.eq('workspace_id', workspaceId);
         const { data, error } = await q;
@@ -3892,9 +3979,22 @@ export async function refreshTelegramRouterFromSupabase(
   if (!admin) return { checked: false, found: false, fetchError: null };
   return runWithTtlDedup(
     `refresh_tg_router:${workspaceId}`,
-    45_000,
+    10 * 60_000,
     async () => {
       try {
+        const sharedKey = `tg_router:${workspaceId}`;
+        if (!options?.force) {
+          const cached = await sharedCacheGetJson<Record<string, unknown>>(sharedKey);
+          if (cached) {
+            db.exec('PRAGMA foreign_keys = OFF;');
+            try {
+              hydrateTelegramRouterConfigLocally(cached);
+            } finally {
+              db.exec('PRAGMA foreign_keys = ON;');
+            }
+            return { checked: true, found: true, fetchError: null };
+          }
+        }
         const { data, error } = await admin
           .from('telegram_router_configs')
           .select('*')
@@ -3906,6 +4006,7 @@ export async function refreshTelegramRouterFromSupabase(
         if (!data) {
           return { checked: true, found: false, fetchError: null };
         }
+        void sharedCacheSetJson(sharedKey, data, 10 * 60);
         db.exec('PRAGMA foreign_keys = OFF;');
         try {
           hydrateTelegramRouterConfigLocally(data as Record<string, unknown>);
@@ -3928,32 +4029,71 @@ export async function refreshTelegramRouterFromSupabase(
 export async function refreshAgentTasksFromSupabase(
   workspaceId: string,
   agentId?: string,
-  options?: { force?: boolean }
+  options?: { force?: boolean; skipSessions?: boolean; limit?: number }
 ): Promise<void> {
   const admin = createSupabaseAdminClient();
   if (!admin) return;
+  const safeLimit = Math.max(10, Math.min(100, options?.limit ?? 30));
+  const skipSessions = options?.skipSessions === true;
+  const cacheKey = `refresh_agent_tasks:${workspaceId}:${agentId || 'all'}`;
+  const markerKey = `tasks_marker:${workspaceId}:${agentId || 'all'}`;
   await runWithTtlDedup(
-    `refresh_agent_tasks:${workspaceId}:${agentId || 'all'}`,
-    15_000,
+    cacheKey,
+    30_000,
     async () => {
       try {
+        // Cheap 1-row change marker check before pulling 30+ full task/session rows
+        if (!options?.force) {
+          let markerQ = admin
+            .from('agent_tasks')
+            .select('updated_at')
+            .eq('workspace_id', workspaceId)
+            .order('updated_at', { ascending: false })
+            .limit(1);
+          if (agentId) markerQ = markerQ.eq('agent_id', agentId);
+          const { data: markerRows, error: markerErr } = await markerQ;
+          if (!markerErr && Array.isArray(markerRows)) {
+            const remoteMarker = markerRows[0]?.updated_at ? String(markerRows[0].updated_at) : 'EMPTY';
+            const localCountRow = (
+              agentId
+                ? db
+                    .prepare(`SELECT COUNT(*) AS cnt FROM agent_tasks WHERE workspace_id = ? AND agent_id = ?`)
+                    .get(workspaceId, agentId)
+                : db.prepare(`SELECT COUNT(*) AS cnt FROM agent_tasks WHERE workspace_id = ?`).get(workspaceId)
+            ) as { cnt?: number } | undefined;
+            const hasLocalRows = Number(localCountRow?.cnt || 0) > 0;
+            const prevMarker = lastChangeMarkers.get(markerKey) || (await sharedCacheGetJson<string>(markerKey));
+            if (remoteMarker === 'EMPTY' || (prevMarker === remoteMarker && hasLocalRows)) {
+              lastChangeMarkers.set(markerKey, remoteMarker);
+              return;
+            }
+            lastChangeMarkers.set(markerKey, remoteMarker);
+            void sharedCacheSetJson(markerKey, remoteMarker, 30 * 60);
+          }
+        }
+
         let tasksQ = admin
           .from('agent_tasks')
           .select('*')
           .eq('workspace_id', workspaceId)
           .order('created_at', { ascending: false })
-          .limit(50);
+          .limit(safeLimit);
         if (agentId) tasksQ = tasksQ.eq('agent_id', agentId);
 
-        let sessionsQ = admin
-          .from('telegram_conversation_sessions')
-          .select('*')
-          .eq('workspace_id', workspaceId)
-          .order('updated_at', { ascending: false })
-          .limit(30);
-        if (agentId) sessionsQ = sessionsQ.eq('agent_id', agentId);
+        const sessionsPromise = skipSessions
+          ? Promise.resolve({ data: null as Array<Record<string, unknown>> | null, error: null })
+          : (() => {
+              let sessionsQ = admin
+                .from('telegram_conversation_sessions')
+                .select('*')
+                .eq('workspace_id', workspaceId)
+                .order('updated_at', { ascending: false })
+                .limit(20);
+              if (agentId) sessionsQ = sessionsQ.eq('agent_id', agentId);
+              return sessionsQ;
+            })();
 
-        const [tasksRes, sessionsRes] = await Promise.all([tasksQ, sessionsQ]);
+        const [tasksRes, sessionsRes] = await Promise.all([tasksQ, sessionsPromise]);
         db.exec('PRAGMA foreign_keys = OFF;');
         try {
           if (!tasksRes.error && Array.isArray(tasksRes.data)) {
@@ -4332,51 +4472,66 @@ export async function ensureWorkspaceBaselineHydrated(workspaceId: string): Prom
     const exists = Boolean(db.prepare(`SELECT id FROM workspaces WHERE id = ? LIMIT 1`).get(workspaceId));
     return { hydrated: false, workspaceFound: exists };
   }
-  try {
-    const [wsRes, settingsRes, tgRes] = await Promise.all([
-      admin.from('workspaces').select('*').eq('id', workspaceId).maybeSingle(),
-      admin.from('app_settings').select('*').eq('workspace_id', workspaceId).maybeSingle(),
-      admin.from('telegram_configs').select('*').eq('workspace_id', workspaceId).maybeSingle(),
-    ]);
-
-    const fallbackTs = new Date().toISOString();
-    db.exec('PRAGMA foreign_keys = OFF;');
+  return runWithTtlDedup(`ws_baseline:${workspaceId}`, 15 * 60_000, async () => {
     try {
-      if (!wsRes.error && wsRes.data) {
-        hydrateWorkspaceRowLocally(wsRes.data as Record<string, unknown>, fallbackTs);
+      const [wsRes, settingsRes, tgRes] = await Promise.all([
+        admin
+          .from('workspaces')
+          .select('id,name,slug,owner_id,is_primary,archived_at,created_at,updated_at')
+          .eq('id', workspaceId)
+          .maybeSingle(),
+        admin.from('app_settings').select('*').eq('workspace_id', workspaceId).maybeSingle(),
+        admin.from('telegram_configs').select('*').eq('workspace_id', workspaceId).maybeSingle(),
+      ]);
+
+      const fallbackTs = new Date().toISOString();
+      db.exec('PRAGMA foreign_keys = OFF;');
+      try {
+        if (!wsRes.error && wsRes.data) {
+          hydrateWorkspaceRowLocally(wsRes.data as Record<string, unknown>, fallbackTs);
+        }
+        if (!settingsRes.error && settingsRes.data) {
+          hydrateAppSettingsRowLocally(settingsRes.data as Record<string, unknown>, fallbackTs);
+        }
+        if (!tgRes.error && tgRes.data) {
+          hydrateTelegramConfigRowLocally(tgRes.data as Record<string, unknown>, fallbackTs);
+        }
+      } finally {
+        db.exec('PRAGMA foreign_keys = ON;');
       }
-      if (!settingsRes.error && settingsRes.data) {
-        hydrateAppSettingsRowLocally(settingsRes.data as Record<string, unknown>, fallbackTs);
-      }
-      if (!tgRes.error && tgRes.data) {
-        hydrateTelegramConfigRowLocally(tgRes.data as Record<string, unknown>, fallbackTs);
-      }
-    } finally {
-      db.exec('PRAGMA foreign_keys = ON;');
+      return { hydrated: true, workspaceFound: Boolean(wsRes.data) };
+    } catch {
+      const exists = Boolean(db.prepare(`SELECT id FROM workspaces WHERE id = ? LIMIT 1`).get(workspaceId));
+      return { hydrated: false, workspaceFound: exists };
     }
-    return { hydrated: true, workspaceFound: Boolean(wsRes.data) };
-  } catch {
-    const exists = Boolean(db.prepare(`SELECT id FROM workspaces WHERE id = ? LIMIT 1`).get(workspaceId));
-    return { hydrated: false, workspaceFound: exists };
-  }
+  });
 }
 
 /**
  * Targeted hydration for REST API v1 requests on cold-start containers.
  * Hydrates only small workspace metadata tables (workspace, settings, telegram config/router,
  * agents, account groups & members, social accounts) instead of dumping thousands of posts/logs.
+ * Deduplicated with a 15-min per-instance TTL cache so bursts never trigger redundant round-trips.
  */
 export async function ensureApiKeyRuntimeHydrated(workspaceId: string): Promise<void> {
   const admin = createSupabaseAdminClient();
   if (!admin) return;
+  await runWithTtlDedup(`api_key_runtime:${workspaceId}`, 15 * 60_000, async () => {
   try {
     const [wsRes, settingsRes, tgRes, routerRes, agentsRes, groupsRes, accountsRes, intRes] = await Promise.all([
-      admin.from('workspaces').select('*').eq('id', workspaceId).maybeSingle(),
+      admin
+        .from('workspaces')
+        .select('id,name,slug,owner_id,is_primary,archived_at,created_at,updated_at')
+        .eq('id', workspaceId)
+        .maybeSingle(),
       admin.from('app_settings').select('*').eq('workspace_id', workspaceId).maybeSingle(),
       admin.from('telegram_configs').select('*').eq('workspace_id', workspaceId).maybeSingle(),
       admin.from('telegram_router_configs').select('*').eq('workspace_id', workspaceId).maybeSingle(),
       admin.from('ai_agents').select('*').eq('workspace_id', workspaceId),
-      admin.from('account_groups').select('*').eq('workspace_id', workspaceId),
+      admin
+        .from('account_groups')
+        .select('id,workspace_id,name,description,is_default,archived_at,created_at,updated_at')
+        .eq('workspace_id', workspaceId),
       admin.from('social_accounts').select('*').eq('workspace_id', workspaceId),
       admin.from('integration_configs').select('*').eq('workspace_id', workspaceId),
     ]);
@@ -4388,7 +4543,7 @@ export async function ensureApiKeyRuntimeHydrated(workspaceId: string): Promise<
 
     const [memRes, credsRes] = await Promise.all([
       groupIds.length > 0
-        ? admin.from('account_group_members').select('*').in('group_id', groupIds)
+        ? admin.from('account_group_members').select('id,group_id,social_account_id,created_at').in('group_id', groupIds)
         : Promise.resolve({ data: [] as Array<Record<string, unknown>>, error: null }),
       accountIds.length > 0
         ? admin.from('oauth_credentials').select('*').in('social_account_id', accountIds)
@@ -4449,6 +4604,7 @@ export async function ensureApiKeyRuntimeHydrated(workspaceId: string): Promise<
   } catch {
     // Non-blocking best-effort targeted hydration
   }
+  });
 }
 
 /**
@@ -4760,6 +4916,16 @@ export async function refreshTelegramOutboxFromSupabase(workspaceId?: string): P
   if (!admin) return 0;
   try {
     const now = new Date().toISOString();
+    // 0-byte HEAD count pre-check before pulling outbox rows
+    let countQ = admin
+      .from('telegram_outbound_outbox')
+      .select('id', { count: 'exact', head: true })
+      .in('status', ['pending', 'retrying'])
+      .lte('next_retry_at', now);
+    if (workspaceId) countQ = countQ.eq('workspace_id', workspaceId);
+    const { count, error: countErr } = await countQ;
+    if (!countErr && Number(count || 0) === 0) return 0;
+
     let q = admin
       .from('telegram_outbound_outbox')
       .select('*')
@@ -4851,6 +5017,14 @@ export async function refreshExpiredTelegramAttachmentsFromSupabase(): Promise<n
   if (!admin) return 0;
   try {
     const now = new Date().toISOString();
+    // 0-byte HEAD count pre-check before pulling expired attachment rows
+    const { count, error: countErr } = await admin
+      .from('telegram_attachment_cache')
+      .select('id', { count: 'exact', head: true })
+      .is('deleted_at', null)
+      .lte('expires_at', now);
+    if (!countErr && Number(count || 0) === 0) return 0;
+
     const { data, error } = await admin
       .from('telegram_attachment_cache')
       .select('*')

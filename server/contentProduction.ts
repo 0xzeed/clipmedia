@@ -223,8 +223,10 @@ export interface ContentItemDTO {
     width: number | null;
     height: number | null;
     storage_status: string;
+    deleted?: boolean;
     thumbnail_object_key: string | null;
   } | null;
+  media_deleted: boolean;
   version_count: number;
   revision_count: number;
   publish_summary: AggregatedPublishSummary;
@@ -1127,11 +1129,19 @@ function mapContentItemRow(workspaceId: string, row: Record<string, unknown>): C
   const mediaRow = currentMediaId
     ? (db
         .prepare(
-          `SELECT id, title, original_filename, mime_type, file_size_bytes, duration_seconds, width, height, storage_status, thumbnail_object_key
+          `SELECT id, title, original_filename, mime_type, file_size_bytes, duration_seconds, width, height, status, storage_status, deleted_at, thumbnail_object_key
            FROM media_assets WHERE workspace_id = ? AND id = ? LIMIT 1`
         )
         .get(workspaceId, currentMediaId) as Record<string, unknown> | undefined)
     : undefined;
+
+  const mediaDeleted = Boolean(
+    mediaRow
+      ? mediaRow.deleted_at ||
+          String(mediaRow.status || '') === 'deleted' ||
+          String(mediaRow.storage_status || '') === 'deleted'
+      : currentMediaId
+  );
 
   const versionCountRow = db
     .prepare(`SELECT COUNT(*) AS cnt FROM media_versions WHERE workspace_id = ? AND content_item_id = ?`)
@@ -1252,10 +1262,12 @@ function mapContentItemRow(workspaceId: string, row: Record<string, unknown>): C
               : null,
           width: mediaRow.width !== null && mediaRow.width !== undefined ? Number(mediaRow.width) : null,
           height: mediaRow.height !== null && mediaRow.height !== undefined ? Number(mediaRow.height) : null,
-          storage_status: String(mediaRow.storage_status || 'available'),
+          storage_status: String(mediaRow.storage_status || (mediaDeleted ? 'deleted' : 'available')),
+          deleted: mediaDeleted,
           thumbnail_object_key: (mediaRow.thumbnail_object_key as string) ?? null,
         }
       : null,
+    media_deleted: mediaDeleted,
     version_count: Number(versionCountRow?.cnt || 0),
     revision_count: Number(revisionCountRow?.cnt || 0),
     publish_summary: publishSummary,
@@ -3663,30 +3675,87 @@ export async function getProductionMonitorSnapshot(
   const nowMs = Date.now();
   const since24h = new Date(nowMs - 24 * 60 * 60 * 1000).toISOString();
 
-  // Lightweight targeted pull of agents + recent agent_tasks from Supabase with 15s TTL dedup
+  // Lightweight targeted pull of agents + recent agent_tasks from Supabase with 30s TTL dedup + marker check
   const admin = createSupabaseAdminClient();
   if (admin) {
     await runWithTtlDedup(
       `prod_monitor_pull:${workspaceId}`,
-      15_000,
+      30_000,
       async () => {
         try {
+          const { data: markerRows, error: markerErr } = await admin
+            .from('agent_tasks')
+            .select('updated_at')
+            .eq('workspace_id', workspaceId)
+            .order('updated_at', { ascending: false })
+            .limit(1);
+          const remoteTaskMarker =
+            !markerErr && Array.isArray(markerRows) && markerRows[0]?.updated_at
+              ? String(markerRows[0].updated_at)
+              : 'EMPTY';
+          const localAgentsCount = Number(
+            (
+              db
+                .prepare(`SELECT COUNT(*) AS cnt FROM ai_agents WHERE workspace_id = ? AND archived_at IS NULL`)
+                .get(workspaceId) as { cnt?: number } | undefined
+            )?.cnt || 0
+          );
+          const localMaxTaskUpdated = (
+            db
+              .prepare(`SELECT MAX(updated_at) AS max_u FROM agent_tasks WHERE workspace_id = ?`)
+              .get(workspaceId) as { max_u?: string | null } | undefined
+          )?.max_u;
+          const shouldPullTasks =
+            remoteTaskMarker !== 'EMPTY' &&
+            (!localMaxTaskUpdated || remoteTaskMarker > localMaxTaskUpdated);
+
           const [agRes, taskRes] = await Promise.all([
-            admin.from('ai_agents').select('*').eq('workspace_id', workspaceId).is('archived_at', null),
-            admin
-              .from('agent_tasks')
-              .select('*')
-              .eq('workspace_id', workspaceId)
-              .order('created_at', { ascending: false })
-              .limit(40),
+            localAgentsCount > 0
+              ? admin
+                  .from('ai_agents')
+                  .select('id,is_enabled,is_paused,pause_reason,last_activity_at,last_heartbeat_at,updated_at,archived_at')
+                  .eq('workspace_id', workspaceId)
+                  .is('archived_at', null)
+              : admin.from('ai_agents').select('*').eq('workspace_id', workspaceId).is('archived_at', null),
+            shouldPullTasks
+              ? admin
+                  .from('agent_tasks')
+                  .select('*')
+                  .eq('workspace_id', workspaceId)
+                  .order('created_at', { ascending: false })
+                  .limit(30)
+              : Promise.resolve({ data: null, error: null }),
           ]);
           if (!agRes.error && Array.isArray(agRes.data)) {
-            const { hydrateAiAgentRowLocally } = await import('./sync.ts');
-            mirrorLocallyWithoutFk(() => {
-              for (const a of agRes.data as Array<Record<string, unknown>>) {
-                hydrateAiAgentRowLocally(a);
-              }
-            });
+            if (localAgentsCount > 0) {
+              mirrorLocallyWithoutFk(() => {
+                const upd = db.prepare(
+                  `UPDATE ai_agents
+                   SET is_enabled = ?, is_paused = ?, pause_reason = ?,
+                       last_activity_at = ?, last_heartbeat_at = ?, updated_at = COALESCE(?, updated_at)
+                   WHERE id = ? AND workspace_id = ?`
+                );
+                for (const a of agRes.data as Array<Record<string, unknown>>) {
+                  upd.run(
+                    a.is_enabled === false || a.is_enabled === 0 ? 0 : 1,
+                    a.is_paused === true || a.is_paused === 1 ? 1 : 0,
+                    (a.pause_reason as string) ?? null,
+                    (a.last_activity_at as string) ?? null,
+                    (a.last_heartbeat_at as string) ?? null,
+                    (a.updated_at as string) ?? null,
+                    String(a.id),
+                    workspaceId
+                  );
+                }
+              });
+            } else {
+              const { hydrateAiAgentRowLocally } = await import('./sync.ts');
+              mirrorLocallyWithoutFk(() => {
+                for (const a of agRes.data as Array<Record<string, unknown>>) {
+                  hydrateAiAgentRowLocally(a);
+                }
+              });
+            }
           }
           if (!taskRes.error && Array.isArray(taskRes.data)) {
             mirrorLocallyWithoutFk(() => {

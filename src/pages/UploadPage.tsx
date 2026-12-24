@@ -13,6 +13,7 @@ import {
   UploadCloud,
 } from 'lucide-react';
 import { apiRequest, formatBytes, formatDateId, formatDurationSec } from '../api';
+import { useIdleVisibility } from '../hooks/useIdleVisibility';
 import { ManualUploadModal } from '../components/ManualUploadModal';
 import { PlatformIcon, StatusIndicator } from '../components/PlatformIcons';
 import { PublishingTextPreview } from '../components/PublishingTextPreview';
@@ -67,15 +68,21 @@ export function UploadPage({
     void loadContent();
   }, []);
 
+  const hasActiveJobs = items.some((i) => i.overallStatus === 'Queued' || i.overallStatus === 'Processing');
+  const { shouldPoll } = useIdleVisibility({
+    enabled: hasActiveJobs,
+    onResume: () => {
+      void loadContent(true);
+    },
+  });
+
   useEffect(() => {
-    const hasActive = items.some((i) => i.overallStatus === 'Queued' || i.overallStatus === 'Processing');
-    if (!hasActive) return;
-    const timer = setInterval(() => {
-      if (typeof document !== 'undefined' && document.hidden) return;
+    if (!shouldPoll) return;
+    const timer = window.setInterval(() => {
       void loadContent(true);
     }, 30000);
-    return () => clearInterval(timer);
-  }, [items]);
+    return () => window.clearInterval(timer);
+  }, [shouldPoll]);
 
   const counts = useMemo(() => {
     const isAgentItem = (i: ContentItem) =>

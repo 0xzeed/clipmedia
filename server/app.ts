@@ -1,8 +1,10 @@
 import express from 'express';
+import compression from 'compression';
 import { initDatabase } from './db.ts';
 import { hydrateFromSupabase } from './sync.ts';
 import { createAppRouter } from './routes/app.ts';
 import { createV1Router } from './routes/v1.ts';
+import { normalizeEgressRouteLabel, runWithEgressRoute } from './egressMonitor.ts';
 
 let dbInitialized = false;
 let readyPromise: Promise<void> | null = null;
@@ -51,21 +53,43 @@ export function createClipMediaExpressApp(): express.Express {
   const app = express();
   app.set('trust proxy', 1);
 
+  // Enable gzip/deflate compression for JSON API responses (>= 1 KB); skip binary streams/uploads.
+  app.use(
+    '/api',
+    compression({
+      threshold: 1024,
+      filter: (req, res) => {
+        if (
+          req.path.startsWith('/media/preview/') ||
+          req.path.startsWith('/media/thumbnail/') ||
+          req.path.startsWith('/media/local-upload/') ||
+          req.path.startsWith('/media/local-thumbnail-upload/')
+        ) {
+          return false;
+        }
+        return compression.filter(req, res);
+      },
+    })
+  );
+
   // Initialize local SQLite schema only — NEVER query protected Supabase profiles before authentication.
   // Tag all /api responses with X-ClipMedia-Source so the client can distinguish backend vs proxy/hosting errors.
-  app.use('/api', (_req, res, next) => {
+  app.use('/api', (req, res, next) => {
     res.setHeader('X-ClipMedia-Source', 'backend');
-    try {
-      ensureLocalDatabaseInitialized();
-      next();
-    } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Gagal menginisialisasi penyimpanan lokal backend.',
-        errorCode: 'BACKEND_INIT_ERROR',
-        errorCategory: 'database',
-        errorSource: 'backend',
-      });
-    }
+    const routeLabel = normalizeEgressRouteLabel(req.method, req.originalUrl || req.path);
+    runWithEgressRoute(routeLabel, () => {
+      try {
+        ensureLocalDatabaseInitialized();
+        next();
+      } catch (err) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Gagal menginisialisasi penyimpanan lokal backend.',
+          errorCode: 'BACKEND_INIT_ERROR',
+          errorCategory: 'database',
+          errorSource: 'backend',
+        });
+      }
+    });
   });
 
   // Public unauthenticated health check endpoint (no secrets, no DB profile queries)

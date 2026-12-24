@@ -31,9 +31,18 @@ import {
 import {
   buildPaginationMeta,
   parsePaginationParams,
+  parseSinceParam,
+  sendJsonWithEtag,
   setCacheDiagnosticsHeaders,
   truncatePreview,
 } from '../httpUtils.ts';
+import {
+  getRetentionStatus,
+  runOperationalRetention,
+  runOperationalRetentionIfDue,
+} from '../retention.ts';
+import { getEgressDiagnosticsReport } from '../egressMonitor.ts';
+import { getSharedCacheStatus } from '../sharedCache.ts';
 import {
   buildR2CorsPolicy,
   createPresignedThumbnailUpload,
@@ -1121,6 +1130,8 @@ export function createAppRouter(): express.Router {
 
     const workerId = `cron-worker-${newId().slice(0, 8)}`;
     const summary = await processPendingQueue(workerId, batchSize, triggerSource);
+    // Throttled strictly to once per 24h in background — never delays the 1-minute queue cron
+    void runOperationalRetentionIfDue().catch(() => undefined);
     res.json({ ok: true, summary });
   });
 
@@ -1560,24 +1571,29 @@ export function createAppRouter(): express.Router {
       is_enabled: i.is_enabled,
     }));
 
-    res.json({
-      stats: {
-        scheduled: counts.scheduled_count ?? 0,
-        processing: counts.processing_count ?? 0,
-        published: counts.published_count ?? 0,
-        failed: counts.failed_count ?? 0,
-        connectedAccounts: accountStats.connected ?? 0,
-        totalAccounts: accountStats.total ?? 0,
-        tempFiles: storageStats.active_files ?? 0,
-        tempBytes: storageStats.total_bytes ?? 0,
-        activeApiKeys: apiKeyCount,
+    sendJsonWithEtag(
+      req,
+      res,
+      {
+        stats: {
+          scheduled: counts.scheduled_count ?? 0,
+          processing: counts.processing_count ?? 0,
+          published: counts.published_count ?? 0,
+          failed: counts.failed_count ?? 0,
+          connectedAccounts: accountStats.connected ?? 0,
+          totalAccounts: accountStats.total ?? 0,
+          tempFiles: storageStats.active_files ?? 0,
+          tempBytes: storageStats.total_bytes ?? 0,
+          activeApiKeys: apiKeyCount,
+        },
+        lastAgentRequest,
+        integrations,
+        recentActivity,
+        upcomingScheduled,
+        infra: getInfraStatus(),
       },
-      lastAgentRequest,
-      integrations,
-      recentActivity,
-      upcomingScheduled,
-      infra: getInfraStatus(),
-    });
+      10
+    );
   });
 
   // =========================================================================
@@ -1629,7 +1645,12 @@ export function createAppRouter(): express.Router {
         baseUrl: getPreviewOrigin(req),
         query,
       });
-      res.json(data);
+      setCacheDiagnosticsHeaders(res, {
+        cacheKey: `refresh_media:${wsId}`,
+        limit: query.pageSize,
+        count: data.items.length,
+      });
+      sendJsonWithEtag(req, res, data, 15);
     } catch (err) {
       sendRouteError(res, err, 'Gagal memuat daftar Pustaka Media.');
     }
@@ -3018,10 +3039,15 @@ export function createAppRouter(): express.Router {
       limit: pagination.limit,
       count: rows.length,
     });
-    res.json({
-      media: rows,
-      pagination: buildPaginationMeta(Number(totalRow?.cnt || 0), pagination),
-    });
+    sendJsonWithEtag(
+      req,
+      res,
+      {
+        media: rows,
+        pagination: buildPaginationMeta(Number(totalRow?.cnt || 0), pagination),
+      },
+      15
+    );
   });
 
   // =========================================================================
@@ -3453,14 +3479,19 @@ export function createAppRouter(): express.Router {
       limit: pagination.limit,
       count: items.length,
     });
-    res.json({
-      items,
-      pagination: buildPaginationMeta(Number(totalContentRow?.cnt || 0), pagination),
-      museStatus: {
-        activeApiKeys,
-        lastActivity,
+    sendJsonWithEtag(
+      req,
+      res,
+      {
+        items,
+        pagination: buildPaginationMeta(Number(totalContentRow?.cnt || 0), pagination),
+        museStatus: {
+          activeApiKeys,
+          lastActivity,
+        },
       },
-    });
+      10
+    );
   });
 
   router.patch('/posts/:id', async (req: AuthedRequest, res) => {
@@ -3810,6 +3841,12 @@ export function createAppRouter(): express.Router {
       params.push(accountGroupId);
     }
 
+    const sinceIso = parseSinceParam(req.query);
+    if (sinceIso) {
+      whereParts.push('COALESCE(j.updated_at, j.created_at) > ?');
+      params.push(sinceIso);
+    }
+
     const pagination = parsePaginationParams(req.query, 30, 150);
     const totalQueueRow = db
       .prepare(
@@ -3840,7 +3877,7 @@ export function createAppRouter(): express.Router {
          JOIN media_assets ma ON ma.id = j.media_asset_id
          LEFT JOIN ai_agents ag ON ag.id = COALESCE(j.agent_id, p.agent_id)
          WHERE ${whereParts.join(' AND ')}
-         ORDER BY j.created_at DESC
+         ORDER BY ${sinceIso ? 'COALESCE(j.updated_at, j.created_at) ASC' : 'j.created_at DESC'}
          LIMIT ? OFFSET ?`
       )
       .all(...params, pagination.limit, pagination.offset) as Array<Record<string, unknown>>;
@@ -3849,17 +3886,29 @@ export function createAppRouter(): express.Router {
       universal_caption: truncatePreview(r.universal_caption, 160),
       agent_id: (r.resolved_agent_id as string) ?? null,
     }));
+    const syncCursor = normalizedJobs.reduce<string | null>((max, j) => {
+      const updatedAt = (j as Record<string, unknown>).updated_at;
+      const ts = typeof updatedAt === 'string' ? updatedAt : null;
+      return ts && (!max || ts > max) ? ts : max;
+    }, sinceIso);
     const diagnostics = await getQueueDiagnostics(wsId, { skipRefresh: true }).catch(() => null);
     setCacheDiagnosticsHeaders(res, {
       cacheKey: `refresh_publish_jobs:${wsId}:120`,
       limit: pagination.limit,
       count: normalizedJobs.length,
+      since: sinceIso,
     });
-    res.json({
-      jobs: normalizedJobs,
-      pagination: buildPaginationMeta(Number(totalQueueRow?.cnt || 0), pagination),
-      diagnostics,
-    });
+    sendJsonWithEtag(
+      req,
+      res,
+      {
+        jobs: normalizedJobs,
+        pagination: buildPaginationMeta(Number(totalQueueRow?.cnt || 0), pagination),
+        diagnostics,
+        syncCursor,
+      },
+      10
+    );
   });
 
   router.get('/queue/diagnostics', async (req: AuthedRequest, res) => {
@@ -4158,10 +4207,15 @@ export function createAppRouter(): express.Router {
       limit: pagination.limit,
       count: rows.length,
     });
-    res.json({
-      history: rows,
-      pagination: buildPaginationMeta(Number(totalHistoryRow?.cnt || 0), pagination),
-    });
+    sendJsonWithEtag(
+      req,
+      res,
+      {
+        history: rows,
+        pagination: buildPaginationMeta(Number(totalHistoryRow?.cnt || 0), pagination),
+      },
+      15
+    );
   });
 
   // =========================================================================
@@ -6498,25 +6552,39 @@ export function createAppRouter(): express.Router {
       const wsId = req.session!.workspaceId;
       const agentId = req.params.id;
       const status = typeof req.query.status === 'string' ? req.query.status : undefined;
+      const sinceIso = parseSinceParam(req.query);
       const pagination = parsePaginationParams(req.query, 25, 100);
       const allTasks = await listAgentTasksAsync({
         workspaceId: wsId,
         agentId,
         status,
+        since: sinceIso,
+        skipSessions: true,
         limit: Math.min(200, pagination.offset + pagination.limit),
       });
       const tasks = allTasks.slice(pagination.offset, pagination.offset + pagination.limit);
       const counts = await getAgentTaskSummaryCountsAsync(wsId, agentId);
+      const syncCursor = tasks.reduce<string | null>(
+        (max, t) => (t.updated_at && (!max || t.updated_at > max) ? t.updated_at : max),
+        sinceIso
+      );
       setCacheDiagnosticsHeaders(res, {
         cacheKey: `refresh_agent_tasks:${wsId}:${agentId}`,
         limit: pagination.limit,
         count: tasks.length,
+        since: sinceIso,
       });
-      res.json({
-        tasks,
-        counts,
-        pagination: buildPaginationMeta(allTasks.length, pagination),
-      });
+      sendJsonWithEtag(
+        req,
+        res,
+        {
+          tasks,
+          counts,
+          pagination: buildPaginationMeta(allTasks.length, pagination),
+          syncCursor,
+        },
+        10
+      );
     } catch (err) {
       sendRouteError(res, err, 'Gagal memuat antrean tugas AI Agent.');
     }
@@ -6887,9 +6955,10 @@ export function createAppRouter(): express.Router {
   // --- Content Items & Pipeline ---
   router.get('/content-items', async (req: AuthedRequest, res) => {
     const wsId = req.session!.workspaceId;
+    const sinceIso = parseSinceParam(req.query);
     const pagination = parsePaginationParams(req.query, 30, 150);
     try {
-      const allItems = await listContentItems(wsId, {
+      const rawAllItems = await listContentItems(wsId, {
         search: typeof req.query.search === 'string' ? req.query.search : undefined,
         agentId: typeof req.query.agentId === 'string' ? req.query.agentId : undefined,
         projectId: typeof req.query.projectId === 'string' ? req.query.projectId : undefined,
@@ -6898,16 +6967,30 @@ export function createAppRouter(): express.Router {
         reviewStatus: typeof req.query.reviewStatus === 'string' ? req.query.reviewStatus : undefined,
         includeArchived: req.query.includeArchived === '1' || req.query.includeArchived === 'true',
       });
+      const allItems = sinceIso
+        ? rawAllItems.filter((it) => String(it.updated_at || it.created_at || '') > sinceIso)
+        : rawAllItems;
       const items = allItems.slice(pagination.offset, pagination.offset + pagination.limit);
+      const syncCursor = items.reduce<string | null>(
+        (max, it) => (it.updated_at && (!max || it.updated_at > max) ? it.updated_at : max),
+        sinceIso
+      );
       setCacheDiagnosticsHeaders(res, {
         cachePrefix: `phase4_hydrate:${wsId}:`,
         limit: pagination.limit,
         count: items.length,
+        since: sinceIso,
       });
-      res.json({
-        items,
-        pagination: buildPaginationMeta(allItems.length, pagination),
-      });
+      sendJsonWithEtag(
+        req,
+        res,
+        {
+          items,
+          pagination: buildPaginationMeta(allItems.length, pagination),
+          syncCursor,
+        },
+        15
+      );
     } catch (err) {
       sendRouteError(res, err, 'Gagal memuat daftar konten pipeline.');
     }
@@ -7488,7 +7571,11 @@ export function createAppRouter(): express.Router {
         accountGroupId: typeof req.query.accountGroupId === 'string' ? req.query.accountGroupId : undefined,
         status: typeof req.query.status === 'string' ? req.query.status : undefined,
       });
-      res.json(data);
+      setCacheDiagnosticsHeaders(res, {
+        cachePrefix: `phase4_hydrate:${req.session!.workspaceId}:`,
+        count: data.events.length,
+      });
+      sendJsonWithEtag(req, res, data, 15);
     } catch (err) {
       sendRouteError(res, err, 'Gagal memuat kalender konten.');
     }
@@ -7611,9 +7698,58 @@ export function createAppRouter(): express.Router {
         cacheKey: `prod_monitor_pull:${wsId}`,
         count: snapshot.recentTasks.length,
       });
-      res.json(snapshot);
+      sendJsonWithEtag(req, res, snapshot, 10);
     } catch (err) {
       sendRouteError(res, err, 'Gagal memuat snapshot Production Monitor.');
+    }
+  });
+
+  // --- Egress Diagnostics (Hourly in-memory aggregates, zero DB writes) ---
+  router.get('/diagnostics/egress', (req: AuthedRequest, res) => {
+    const rawLimit = Number(req.query.top);
+    const topLimit = Number.isFinite(rawLimit) ? rawLimit : 10;
+    const report = getEgressDiagnosticsReport(topLimit);
+    res.json({
+      ...report,
+      sharedCache: getSharedCacheStatus(),
+    });
+  });
+
+  // --- Operational Log Retention (Non-destructive, 90-day default) ---
+  router.get('/retention/status', (req: AuthedRequest, res) => {
+    const rawDays = Number(req.query.retentionDays);
+    const retentionDays = Number.isFinite(rawDays) ? rawDays : undefined;
+    const egress = getEgressDiagnosticsReport(5);
+    res.json({
+      ...getRetentionStatus(req.session!.workspaceId, retentionDays),
+      sharedCache: getSharedCacheStatus(),
+      egress: {
+        currentHour: egress.currentHour,
+        totals24h: egress.totals24h,
+        topContributors: egress.topContributors,
+      },
+    });
+  });
+
+  router.post('/retention/run', async (req: AuthedRequest, res) => {
+    const schema = z.object({
+      retentionDays: z.number().int().min(30).max(365).optional(),
+      dryRun: z.boolean().optional(),
+    });
+    const parsed = schema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Parameter retensi tidak valid (retentionDays: 30–365).' });
+      return;
+    }
+    try {
+      const result = await runOperationalRetention({
+        workspaceId: req.session!.workspaceId,
+        retentionDays: parsed.data.retentionDays,
+        dryRun: parsed.data.dryRun === true,
+      });
+      res.json({ ok: true, result });
+    } catch (err) {
+      sendRouteError(res, err, 'Gagal menjalankan pembersihan retensi log operasional.');
     }
   });
 

@@ -8,8 +8,10 @@ import { sha256Hex } from '../crypto.ts';
 import { getInfraStatus, getPreviewOrigin } from '../config.ts';
 import {
   buildPaginationMeta,
+  invalidateTtlPrefix,
   isHighFrequencyPollingPath,
   parsePaginationParams,
+  parseSinceParam,
   sendJsonWithEtag,
   setCacheDiagnosticsHeaders,
   truncatePreview,
@@ -67,6 +69,7 @@ import {
   computeExpirationForRetention,
   getWorkspaceRetentionPolicy,
   recordMediaAuditLog,
+  safeDeleteMediaAsset,
 } from '../mediaLibrary.ts';
 import {
   deriveInternalTitle,
@@ -817,7 +820,7 @@ export function createV1Router(): express.Router {
                 name: 'pageSize',
                 in: 'query',
                 required: false,
-                schema: { type: 'integer', minimum: 1, maximum: 100, default: 24 },
+                schema: { type: 'integer', minimum: 1, maximum: 100, default: 12 },
               },
             ],
             responses: { '200': { description: 'Daftar aset media aktif' } },
@@ -830,6 +833,50 @@ export function createV1Router(): express.Router {
             responses: {
               '200': { description: 'Detail aset media' },
               '404': { description: 'Aset media tidak ditemukan' },
+            },
+          },
+          delete: {
+            summary: 'Hapus fisik file media dari R2 secara aman (soft delete metadata, riwayat publish tetap utuh, idempoten)',
+            parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+            responses: {
+              '200': {
+                description: 'Media terhapus atau sudah terhapus sebelumnya (idempoten): { id, deleted: true, alreadyDeleted?: true }',
+              },
+              '400': { description: 'ID media tidak valid (bukan UUID)' },
+              '403': { description: 'Media milik agent atau API Key lain (CROSS_AGENT_MEDIA_FORBIDDEN / MEDIA_ACCESS_FORBIDDEN)' },
+              '404': { description: 'Aset media tidak ditemukan (MEDIA_NOT_FOUND)' },
+              '409': { description: 'Media masih dipakai oleh job publish/schedule aktif, approval pending, revisi aktif, atau stage pipeline aktif (MEDIA_IN_USE)' },
+              '502': { description: 'Verifikasi hapus di R2 atau Supabase belum tuntas (MEDIA_DELETE_VERIFICATION_FAILED)' },
+            },
+          },
+        },
+        '/media/delete-batch': {
+          post: {
+            summary: 'Hapus massal file media dari R2 (maks 50 UUID unik per permintaan) dengan isolasi kepemilikan dan perlindungan job aktif per item',
+            requestBody: {
+              required: true,
+              content: {
+                'application/json': {
+                  schema: {
+                    type: 'object',
+                    required: ['ids'],
+                    properties: {
+                      ids: {
+                        type: 'array',
+                        minItems: 1,
+                        maxItems: 50,
+                        items: { type: 'string', format: 'uuid' },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+            responses: {
+              '200': {
+                description: 'Hasil per item: { ok, deletedCount, alreadyDeletedCount, failedCount, results }',
+              },
+              '400': { description: 'Payload ids tidak valid (wajib 1–50 UUID)' },
             },
           },
         },
@@ -1323,10 +1370,15 @@ export function createV1Router(): express.Router {
         limit: pagination.limit,
         count: items.length,
       });
-      res.json({
-        items,
-        pagination: buildPaginationMeta(Number(totalRow?.cnt || 0), pagination),
-      });
+      sendJsonWithEtag(
+        req,
+        res,
+        {
+          items,
+          pagination: buildPaginationMeta(Number(totalRow?.cnt || 0), pagination),
+        },
+        15
+      );
     }
   );
 
@@ -1410,6 +1462,275 @@ export function createV1Router(): express.Router {
           updated_at: String(r.updated_at),
         },
       });
+    }
+  );
+
+  const mediaUuidSchema = z.string().uuid();
+  const deleteMediaBatchSchema = z.object({
+    ids: z.array(z.string().uuid()).min(1).max(50),
+  });
+
+  type AgentDeleteOutcome = {
+    httpStatus: number;
+    body: Record<string, unknown>;
+    shouldInvalidateCache: boolean;
+    deleted: boolean;
+    alreadyDeleted: boolean;
+  };
+
+  async function deleteMediaForApiRequest(
+    req: AuthedApiRequest,
+    rawMediaId: string,
+    reason: string
+  ): Promise<AgentDeleteOutcome> {
+    const idCheck = mediaUuidSchema.safeParse(rawMediaId);
+    if (!idCheck.success) {
+      return {
+        httpStatus: 400,
+        body: { id: rawMediaId, error: 'ID aset media tidak valid (harus UUID).', code: 'INVALID_MEDIA_ID' },
+        shouldInvalidateCache: false,
+        deleted: false,
+        alreadyDeleted: false,
+      };
+    }
+
+    const mediaAssetId = idCheck.data;
+    const workspaceId = req.apiKey!.workspace_id;
+
+    if (getInfraStatus().supabaseConfigured) {
+      const refresh = await refreshSingleMediaAssetFromSupabase(workspaceId, mediaAssetId).catch((err) => ({
+        found: false,
+        fetchError: err instanceof Error ? err.message : String(err),
+      }));
+      if ('fetchError' in refresh && refresh.fetchError) {
+        const localExists = db
+          .prepare(`SELECT id FROM media_assets WHERE id = ? AND workspace_id = ?`)
+          .get(mediaAssetId, workspaceId);
+        if (!localExists) {
+          return {
+            httpStatus: 502,
+            body: {
+              id: mediaAssetId,
+              error: `Gagal memeriksa status media di Supabase: ${refresh.fetchError}`,
+              code: 'MEDIA_DELETE_VERIFICATION_FAILED',
+              partialFailure: true,
+              pendingReconciliation: true,
+              verifiedInStorage: false,
+              verifiedInDatabase: false,
+            },
+            shouldInvalidateCache: false,
+            deleted: false,
+            alreadyDeleted: false,
+          };
+        }
+      }
+    }
+
+    const r = db
+      .prepare(
+        `SELECT id, agent_id, api_key_id, status, storage_status, deleted_at
+         FROM media_assets
+         WHERE id = ? AND workspace_id = ?`
+      )
+      .get(mediaAssetId, workspaceId) as
+      | {
+          id: string;
+          agent_id: string | null;
+          api_key_id: string | null;
+          status: string | null;
+          storage_status: string | null;
+          deleted_at: string | null;
+        }
+      | undefined;
+
+    if (!r) {
+      return {
+        httpStatus: 404,
+        body: {
+          id: mediaAssetId,
+          error: 'Aset media tidak ditemukan.',
+          code: 'MEDIA_NOT_FOUND',
+        },
+        shouldInvalidateCache: false,
+        deleted: false,
+        alreadyDeleted: false,
+      };
+    }
+
+    if (req.agent && r.agent_id !== req.agent.id) {
+      await recordMediaAuditLog({
+        workspaceId,
+        mediaAssetId,
+        actorId: req.agent.id,
+        actorType: 'muse_agent',
+        action: 'delete_blocked',
+        status: 'blocked',
+        summary: 'Penghapusan ditolak karena aset media milik agent atau sumber lain.',
+        details: { reason, code: 'CROSS_AGENT_MEDIA_FORBIDDEN', ownerAgentId: r.agent_id },
+      }).catch(() => undefined);
+      return {
+        httpStatus: 403,
+        body: {
+          id: mediaAssetId,
+          error: 'AI Agent tidak memiliki akses untuk menghapus aset media milik sumber atau agent lain.',
+          code: 'CROSS_AGENT_MEDIA_FORBIDDEN',
+        },
+        shouldInvalidateCache: false,
+        deleted: false,
+        alreadyDeleted: false,
+      };
+    }
+    if (!req.agent && !req.isLegacyUnscoped && r.api_key_id !== req.apiKey!.id) {
+      await recordMediaAuditLog({
+        workspaceId,
+        mediaAssetId,
+        actorId: req.apiKey!.id,
+        actorType: 'muse_agent',
+        action: 'delete_blocked',
+        status: 'blocked',
+        summary: 'Penghapusan ditolak karena API Key tidak memiliki akses ke aset media ini.',
+        details: { reason, code: 'MEDIA_ACCESS_FORBIDDEN', ownerApiKeyId: r.api_key_id },
+      }).catch(() => undefined);
+      return {
+        httpStatus: 403,
+        body: {
+          id: mediaAssetId,
+          error: 'API Key tidak memiliki akses untuk menghapus aset media ini.',
+          code: 'MEDIA_ACCESS_FORBIDDEN',
+        },
+        shouldInvalidateCache: false,
+        deleted: false,
+        alreadyDeleted: false,
+      };
+    }
+
+    const result = await safeDeleteMediaAsset({
+      workspaceId,
+      mediaAssetId,
+      actorId: req.agent?.id || req.apiKey!.id,
+      actorType: 'muse_agent',
+      reason,
+    });
+
+    if (result.blocked) {
+      return {
+        httpStatus: 409,
+        body: {
+          id: mediaAssetId,
+          error: result.message,
+          code: 'MEDIA_IN_USE',
+          blockingJobs: result.blockingJobs,
+        },
+        shouldInvalidateCache: false,
+        deleted: false,
+        alreadyDeleted: false,
+      };
+    }
+
+    if (result.partialFailure) {
+      return {
+        httpStatus: 502,
+        body: {
+          id: mediaAssetId,
+          error: result.message,
+          code: 'MEDIA_DELETE_VERIFICATION_FAILED',
+          partialFailure: true,
+          pendingReconciliation: Boolean(result.pendingReconciliation),
+          verifiedInStorage: Boolean(result.verifiedInStorage),
+          verifiedInDatabase: Boolean(result.verifiedInDatabase),
+        },
+        shouldInvalidateCache: Boolean(result.verifiedInDatabase),
+        deleted: false,
+        alreadyDeleted: false,
+      };
+    }
+
+    if (!result.ok && !result.alreadyDeleted) {
+      return {
+        httpStatus: 404,
+        body: {
+          id: mediaAssetId,
+          error: result.message || 'Aset media tidak ditemukan.',
+          code: 'MEDIA_NOT_FOUND',
+        },
+        shouldInvalidateCache: false,
+        deleted: false,
+        alreadyDeleted: false,
+      };
+    }
+
+    return {
+      httpStatus: 200,
+      body: result.alreadyDeleted
+        ? { id: mediaAssetId, deleted: true, alreadyDeleted: true }
+        : { id: mediaAssetId, deleted: true },
+      shouldInvalidateCache: true,
+      deleted: Boolean(result.deleted),
+      alreadyDeleted: Boolean(result.alreadyDeleted),
+    };
+  }
+
+  router.post(
+    '/media/delete-batch',
+    requireApiKey(['media:write', 'media:upload']),
+    async (req: AuthedApiRequest, res) => {
+      const parsed = deleteMediaBatchSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          error: 'Payload delete-batch tidak valid. Kirim { ids: string[] } berisi 1–50 UUID.',
+          code: 'INVALID_BATCH_PAYLOAD',
+          details: parsed.error.flatten(),
+        });
+        return;
+      }
+
+      const workspaceId = req.apiKey!.workspace_id;
+      const uniqueIds = Array.from(new Set(parsed.data.ids));
+      let deletedCount = 0;
+      let alreadyDeletedCount = 0;
+      let failedCount = 0;
+      let shouldInvalidate = false;
+      const results: Array<Record<string, unknown>> = [];
+
+      for (const id of uniqueIds) {
+        const outcome = await deleteMediaForApiRequest(req, id, 'agent_api_batch_delete');
+        if (outcome.shouldInvalidateCache) shouldInvalidate = true;
+        if (outcome.httpStatus === 200) {
+          if (outcome.alreadyDeleted) {
+            alreadyDeletedCount += 1;
+          } else {
+            deletedCount += 1;
+          }
+          results.push({ status: outcome.httpStatus, ...outcome.body });
+        } else {
+          failedCount += 1;
+          results.push({ status: outcome.httpStatus, deleted: false, ...outcome.body });
+        }
+      }
+
+      if (shouldInvalidate) {
+        invalidateTtlPrefix(`refresh_media:${workspaceId}`);
+      }
+
+      res.status(200).json({
+        ok: true,
+        deletedCount,
+        alreadyDeletedCount,
+        failedCount,
+        results,
+      });
+    }
+  );
+
+  router.delete(
+    '/media/:id',
+    requireApiKey(['media:write', 'media:upload']),
+    async (req: AuthedApiRequest, res) => {
+      const outcome = await deleteMediaForApiRequest(req, req.params.id, 'agent_api_delete');
+      if (outcome.shouldInvalidateCache) {
+        invalidateTtlPrefix(`refresh_media:${req.apiKey!.workspace_id}`);
+      }
+      res.status(outcome.httpStatus).json(outcome.body);
     }
   );
 
@@ -2468,11 +2789,16 @@ export function createV1Router(): express.Router {
       await refreshPublishJobsFromSupabase(workspaceId).catch(() => undefined);
     }
     const statusFilter = typeof req.query.status === 'string' ? req.query.status : null;
+    const sinceIso = parseSinceParam(req.query);
     const params: Array<string | number | null> = [workspaceId];
     const whereParts: string[] = ['j.workspace_id = ?'];
     if (statusFilter) {
       whereParts.push('j.status = ?');
       params.push(statusFilter);
+    }
+    if (sinceIso) {
+      whereParts.push('COALESCE(j.updated_at, j.created_at) > ?');
+      params.push(sinceIso);
     }
     if (req.agent) {
       whereParts.push('COALESCE(j.agent_id, p.agent_id) = ?');
@@ -2480,7 +2806,7 @@ export function createV1Router(): express.Router {
     } else if (!req.isLegacyUnscoped) {
       const allowedIds = req.allowedAccountIds || [];
       if (allowedIds.length === 0) {
-        res.json({ jobs: [] });
+        sendJsonWithEtag(req, res, { jobs: [], syncCursor: sinceIso }, 10);
         return;
       }
       whereParts.push(`j.social_account_id IN (${allowedIds.map(() => '?').join(',')})`);
@@ -2508,21 +2834,32 @@ export function createV1Router(): express.Router {
          JOIN posts p ON p.id = j.post_id
          JOIN social_accounts sa ON sa.id = j.social_account_id
          WHERE ${whereParts.join(' AND ')}
-         ORDER BY j.created_at DESC
+         ORDER BY ${sinceIso ? 'COALESCE(j.updated_at, j.created_at) ASC' : 'j.created_at DESC'}
          LIMIT ? OFFSET ?`
       )
       .all(...params, pagination.limit, pagination.offset) as Array<Record<string, unknown>>;
 
     const jobs = rawJobs.map(formatJobSummaryForMuse);
+    const syncCursor = jobs.reduce<string | null>(
+      (max, j) => (j.updated_at && (!max || j.updated_at > max) ? j.updated_at : max),
+      sinceIso
+    );
     setCacheDiagnosticsHeaders(res, {
       cacheKey: `refresh_publish_jobs:${workspaceId}:120`,
       limit: pagination.limit,
       count: jobs.length,
+      since: sinceIso,
     });
-    res.json({
-      jobs,
-      pagination: buildPaginationMeta(Number(totalRow?.cnt || 0), pagination),
-    });
+    sendJsonWithEtag(
+      req,
+      res,
+      {
+        jobs,
+        pagination: buildPaginationMeta(Number(totalRow?.cnt || 0), pagination),
+        syncCursor,
+      },
+      10
+    );
   });
 
   router.get('/jobs/:id', requireApiKey('jobs:read'), async (req: AuthedApiRequest, res) => {
@@ -2784,10 +3121,15 @@ export function createV1Router(): express.Router {
       limit: pagination.limit,
       count: posts.length,
     });
-    res.json({
-      content: posts,
-      pagination: buildPaginationMeta(Number(totalRow?.cnt || 0), pagination),
-    });
+    sendJsonWithEtag(
+      req,
+      res,
+      {
+        content: posts,
+        pagination: buildPaginationMeta(Number(totalRow?.cnt || 0), pagination),
+      },
+      15
+    );
   });
 
   router.get('/history', requireApiKey('history:read'), (req: AuthedApiRequest, res) => {
@@ -2852,10 +3194,15 @@ export function createV1Router(): express.Router {
       limit: pagination.limit,
       count: rows.length,
     });
-    res.json({
-      history: rows,
-      pagination: buildPaginationMeta(Number(totalRow?.cnt || 0), pagination),
-    });
+    sendJsonWithEtag(
+      req,
+      res,
+      {
+        history: rows,
+        pagination: buildPaginationMeta(Number(totalRow?.cnt || 0), pagination),
+      },
+      15
+    );
   });
 
   // =========================================================================
@@ -2879,51 +3226,49 @@ export function createV1Router(): express.Router {
     if (!agent) return;
     const wsId = req.apiKey!.workspace_id;
     const status = typeof req.query.status === 'string' ? req.query.status.trim() : undefined;
+    const sinceIso = parseSinceParam(req.query);
     const pagination = parsePaginationParams(req.query, 15, 100);
     try {
       const allTasks = await listAgentTasksAsync({
         workspaceId: wsId,
         agentId: agent.id,
         status,
-        limit: Math.min(200, pagination.offset + pagination.limit),
+        since: sinceIso,
+        skipSessions: true,
+        limit: Math.min(100, pagination.offset + pagination.limit),
       });
       const slice = allTasks.slice(pagination.offset, pagination.offset + pagination.limit).map((t) => ({
         id: t.id,
-        agent_id: t.agent_id,
-        agent_name: t.agent_name ?? null,
-        source: t.source,
-        task_type: t.task_type,
         status: t.status,
-        priority: t.priority,
-        instruction: truncatePreview(t.instruction, 160),
-        progress_pct: t.progress_pct,
-        progress_message: t.progress_message ? truncatePreview(t.progress_message, 120) : null,
-        attempt_count: t.attempt_count,
-        max_attempts: t.max_attempts,
+        task_type: t.task_type,
+        instruction: truncatePreview(t.instruction, 80),
         has_attachments: t.attachments.length > 0,
-        attachment_count: t.attachments.length,
-        result_text: t.result_text ? truncatePreview(t.result_text, 140) : null,
-        error_code: t.error_code,
-        error_message: t.error_message ? truncatePreview(t.error_message, 140) : null,
-        project_id: t.project_id,
-        content_item_id: t.content_item_id,
-        batch_id: t.batch_id,
-        claimed_by: t.claimed_by,
-        lease_expires_at: t.lease_expires_at,
+        error_code: t.error_code ?? null,
         created_at: t.created_at,
         updated_at: t.updated_at,
         completed_at: t.completed_at,
       }));
+      const syncCursor = slice.reduce<string | null>(
+        (max, t) => (t.updated_at && (!max || t.updated_at > max) ? t.updated_at : max),
+        sinceIso
+      );
       setCacheDiagnosticsHeaders(res, {
         cacheKey: `refresh_agent_tasks:${wsId}:${agent.id}`,
         limit: pagination.limit,
         count: slice.length,
+        since: sinceIso,
       });
-      res.json({
-        agentId: agent.id,
-        tasks: slice,
-        pagination: buildPaginationMeta(allTasks.length, pagination),
-      });
+      sendJsonWithEtag(
+        req,
+        res,
+        {
+          agentId: agent.id,
+          tasks: slice,
+          pagination: buildPaginationMeta(allTasks.length, pagination),
+          syncCursor,
+        },
+        10
+      );
     } catch (err) {
       res.status(503).json({
         error: err instanceof Error ? err.message : 'Gagal memuat antrean tugas agen dari Supabase.',
@@ -2946,7 +3291,6 @@ export function createV1Router(): express.Router {
       res.status(400).json({ error: 'Payload klaim tugas tidak valid.', details: parsed.error.flatten() });
       return;
     }
-    await refreshTelegramRouterFromSupabase(req.apiKey!.workspace_id).catch(() => undefined);
     const routerCfg = getTelegramRouterConfigRow(req.apiKey!.workspace_id);
     const leaseSeconds =
       parsed.data.leaseSeconds ?? parsed.data.lease_seconds ?? routerCfg?.task_lease_seconds ?? 300;
@@ -3543,8 +3887,9 @@ export function createV1Router(): express.Router {
     const agent = requireBoundAgent(req, res);
     if (!agent) return;
     const wsId = req.apiKey!.workspace_id;
+    const sinceIso = parseSinceParam(req.query);
     const pagination = parsePaginationParams(req.query, 15, 100);
-    const allItems = await listContentItems(wsId, {
+    const rawAllItems = await listContentItems(wsId, {
       agentId: agent.id,
       strictAgentIsolation: true,
       projectId: typeof req.query.projectId === 'string' ? req.query.projectId : undefined,
@@ -3552,6 +3897,9 @@ export function createV1Router(): express.Router {
       stage: typeof req.query.stage === 'string' ? req.query.stage : undefined,
       search: typeof req.query.search === 'string' ? req.query.search : undefined,
     });
+    const allItems = sinceIso
+      ? rawAllItems.filter((it) => String(it.updated_at || it.created_at || '') > sinceIso)
+      : rawAllItems;
     const items = allItems
       .slice(pagination.offset, pagination.offset + pagination.limit)
       .map((it) => ({
@@ -3566,6 +3914,7 @@ export function createV1Router(): express.Router {
         agent_id: it.agent_id,
         agent_name: it.agent_name,
         current_version_number: it.current_version_number,
+        media_deleted: it.media_deleted,
         publish_status: it.publish_summary.status,
         published_count: it.publish_summary.publishedCount,
         failed_count: it.publish_summary.failedCount,
@@ -3573,15 +3922,26 @@ export function createV1Router(): express.Router {
         updated_at: it.updated_at,
         created_at: it.created_at,
       }));
+    const syncCursor = items.reduce<string | null>(
+      (max, it) => (it.updated_at && (!max || it.updated_at > max) ? it.updated_at : max),
+      sinceIso
+    );
     setCacheDiagnosticsHeaders(res, {
       cachePrefix: `phase4_hydrate:${wsId}:`,
       limit: pagination.limit,
       count: items.length,
+      since: sinceIso,
     });
-    res.json({
-      items,
-      pagination: buildPaginationMeta(allItems.length, pagination),
-    });
+    sendJsonWithEtag(
+      req,
+      res,
+      {
+        items,
+        pagination: buildPaginationMeta(allItems.length, pagination),
+        syncCursor,
+      },
+      15
+    );
   });
 
   router.post('/content-items', requireApiKey(), async (req: AuthedApiRequest, res) => {
@@ -3740,10 +4100,15 @@ export function createV1Router(): express.Router {
       limit: pagination.limit,
       count: batches.length,
     });
-    res.json({
-      batches,
-      pagination: buildPaginationMeta(allBatches.length, pagination),
-    });
+    sendJsonWithEtag(
+      req,
+      res,
+      {
+        batches,
+        pagination: buildPaginationMeta(allBatches.length, pagination),
+      },
+      15
+    );
   });
 
   router.post('/batches', requireApiKey(), async (req: AuthedApiRequest, res) => {

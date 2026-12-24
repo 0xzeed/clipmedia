@@ -1,6 +1,7 @@
 import { createClient } from '@supabase/supabase-js';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { getSupabaseAnonKeyEnv, getSupabaseSecretKeyEnv, getSupabaseUrlEnv } from './config.ts';
+import { recordSupabaseEgressSample } from './egressMonitor.ts';
 
 export type SupabaseKeyKind = 'publishable' | 'secret' | 'jwt' | 'unknown' | 'missing';
 export type SupabaseCheckStatus = 'passed' | 'failed' | 'not_tested';
@@ -272,10 +273,68 @@ function createSupabaseAwareFetch(apiKey: string, userAccessToken?: string): typ
       }
     }
 
-    return fetch(input, {
+    const method = (init?.method || (input instanceof Request ? input.method : 'GET')).toUpperCase();
+    let requestBytes = 0;
+    if (typeof init?.body === 'string') {
+      requestBytes = Buffer.byteLength(init.body, 'utf8');
+    } else if (init?.body instanceof Uint8Array) {
+      requestBytes = init.body.byteLength;
+    } else if (init?.body instanceof ArrayBuffer) {
+      requestBytes = init.body.byteLength;
+    }
+
+    const res = await fetch(input, {
       ...init,
       headers,
     });
+
+    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (method !== 'HEAD' && res.status !== 204 && res.status !== 304) {
+      const contentLenHeader = res.headers.get('content-length');
+      const parsedLen = contentLenHeader ? Number(contentLenHeader) : NaN;
+      if (Number.isFinite(parsedLen) && parsedLen >= 0) {
+        recordSupabaseEgressSample({
+          url: urlStr,
+          method,
+          status: res.status,
+          responseBytes: parsedLen,
+          requestBytes,
+        });
+      } else {
+        // Measure uncompressed body size cleanly via clone without blocking/consuming caller stream
+        void res
+          .clone()
+          .arrayBuffer()
+          .then((buf) => {
+            recordSupabaseEgressSample({
+              url: urlStr,
+              method,
+              status: res.status,
+              responseBytes: buf.byteLength,
+              requestBytes,
+            });
+          })
+          .catch(() => {
+            recordSupabaseEgressSample({
+              url: urlStr,
+              method,
+              status: res.status,
+              responseBytes: 0,
+              requestBytes,
+            });
+          });
+      }
+    } else {
+      recordSupabaseEgressSample({
+        url: urlStr,
+        method,
+        status: res.status,
+        responseBytes: 0,
+        requestBytes,
+      });
+    }
+
+    return res;
   };
 }
 

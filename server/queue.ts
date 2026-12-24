@@ -40,6 +40,7 @@ import {
 } from './telegram.ts';
 import { cleanupExpiredTelegramAttachments } from './telegramAttachments.ts';
 import { processPendingTelegramOutbox } from './telegramRouter.ts';
+import { acquireSharedThrottleSlot } from './sharedCache.ts';
 
 export const ACTIVE_JOB_STATUSES = new Set([
   'Draft',
@@ -231,6 +232,27 @@ async function claimDueJobsAtomically(
   // TIER 1: Authoritative Supabase PostgreSQL FOR UPDATE SKIP LOCKED RPC
   if (admin) {
     try {
+      // Near-zero egress idle pre-check: 0-byte HEAD count on active/queued statuses.
+      // Only invokes claim_publish_jobs RPC when at least one active/due row exists.
+      if (IS_SERVERLESS) {
+        const { count: activeCount, error: countErr } = await admin
+          .from('publish_jobs')
+          .select('id', { count: 'exact', head: true })
+          .in('status', [
+            'Queued',
+            'Scheduled',
+            'Creating Container',
+            'Uploading',
+            'Processing',
+            'Ready to Publish',
+            'Publishing',
+            'Retry Scheduled',
+          ]);
+        if (!countErr && Number(activeCount || 0) === 0) {
+          return { jobs: [], recovered: 0, claimingMode: 'supabase_rpc' };
+        }
+      }
+
       const { data, error } = await admin.rpc('claim_publish_jobs', {
         p_worker_id: workerId,
         p_batch_size: batchSize,
@@ -849,8 +871,13 @@ export async function processPendingQueue(
 
     await Promise.allSettled(workers);
 
+    // Throttle idle media/attachment expiration sweep to once per 30 min (cross-instance when KV configured)
     if (Date.now() - startedMs < WORKER_TIME_BUDGET_MS) {
-      cleanedMedia = await cleanupExpiredMedia();
+      const shouldSweepMedia =
+        claimed.length > 0 || (await acquireSharedThrottleSlot('queue_cleanup_expired_media_30m', 30 * 60));
+      if (shouldSweepMedia) {
+        cleanedMedia = await cleanupExpiredMedia();
+      }
     }
 
     if (recovered > 0 || cleanedMedia > 0) {
@@ -867,8 +894,12 @@ export async function processPendingQueue(
   const finishedAt = nowIso();
   const durationMs = Date.now() - startedMs;
 
-  // Replay any transiently failed outgoing Telegram Router messages (non-blocking)
-  await processPendingTelegramOutbox().catch(() => undefined);
+  // Check Telegram outbox at most once per 3 minutes when cron is idle (uses 0-byte HEAD pre-check)
+  const shouldCheckOutbox =
+    claimed.length > 0 || (await acquireSharedThrottleSlot('queue_tg_outbox_check_3m', 3 * 60));
+  if (shouldCheckOutbox) {
+    await processPendingTelegramOutbox().catch(() => undefined);
+  }
 
   await recordQueueWorkerRunAuthoritative({
     id: runId,
