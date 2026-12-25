@@ -18,6 +18,10 @@ import {
 } from '../tiktokOAuth.ts';
 import { executeInstagramAsyncStep } from '../instagramPublisher.ts';
 import type { InstagramStepPending } from '../instagramPublisher.ts';
+import {
+  executeFacebookResumableStep,
+  executeYouTubeResumableStep,
+} from '../resumableUploader.ts';
 import { getInfraStatus } from '../config.ts';
 import { hydratePublishJobContextFromSupabase, updatePublishJobAuthoritative } from '../sync.ts';
 import { composePublishingText, generateYouTubeTitle } from '../../shared/publishingText.ts';
@@ -124,12 +128,65 @@ export class PublishAdapterError extends Error {
     }
   ) {
     super(sanitizeProviderError(message, 'Kesalahan saat memublikasikan konten ke platform.'));
+    this.name = 'PublishAdapterError';
     this.code = opts.code;
     this.transient = Boolean(opts.transient);
     this.actionRequired = Boolean(opts.actionRequired);
     this.httpStatus = opts.httpStatus;
     this.clearContainer = opts.clearContainer;
     this.providerMetadataPatch = opts.providerMetadataPatch;
+  }
+}
+
+function mirrorResumablePatchLocally(job: PublishJobRow, patch: Record<string, unknown>): void {
+  const sets: string[] = [];
+  const vals: Array<string | number | null> = [];
+  const mapCol = (key: string, col: string) => {
+    if (key in patch) {
+      sets.push(`${col} = ?`);
+      const v = patch[key];
+      vals.push(v === undefined ? null : (v as string | number | null));
+    }
+  };
+  mapCol('status', 'status');
+  mapCol('processing_stage', 'processing_stage');
+  mapCol('progress_pct', 'progress_pct');
+  mapCol('external_container_id', 'external_container_id');
+  mapCol('external_container_status', 'external_container_status');
+  mapCol('processing_started_at', 'processing_started_at');
+  mapCol('last_checked_at', 'last_checked_at');
+  mapCol('publish_submitted_at', 'publish_submitted_at');
+  mapCol('worker_lock_expires_at', 'worker_lock_expires_at');
+  mapCol('updated_at', 'updated_at');
+
+  if ('provider_metadata' in patch) {
+    const metaJson =
+      typeof patch.provider_metadata === 'string'
+        ? patch.provider_metadata
+        : JSON.stringify(patch.provider_metadata || {});
+    sets.push('provider_metadata_json = ?');
+    vals.push(metaJson);
+    job.provider_metadata_json = metaJson;
+  }
+  if (typeof patch.external_container_id === 'string') {
+    job.external_container_id = patch.external_container_id;
+  }
+  if (typeof patch.publish_submitted_at === 'string') {
+    job.publish_submitted_at = patch.publish_submitted_at;
+  }
+  if (typeof patch.processing_stage === 'string') {
+    job.processing_stage = patch.processing_stage;
+  }
+  if (typeof patch.progress_pct === 'number') {
+    job.progress_pct = patch.progress_pct;
+  }
+
+  if (sets.length === 0) return;
+  vals.push(job.id);
+  try {
+    db.prepare(`UPDATE publish_jobs SET ${sets.join(', ')} WHERE id = ?`).run(...vals);
+  } catch {
+    // Non-fatal local mirror
   }
 }
 
@@ -178,6 +235,8 @@ async function handlePostCommitProviderFailure(params: {
   parsedBody?: Record<string, unknown> | null;
   fallbackCode: string;
   fallbackMessage: string;
+  clearContainer?: boolean;
+  providerMetadataPatch?: Record<string, unknown>;
 }): Promise<never> {
   const classified = classifyPlatformApiError({
     platform: params.tokenCtx.platform,
@@ -200,6 +259,8 @@ async function handlePostCommitProviderFailure(params: {
     transient: classified.retryable,
     actionRequired: classified.actionRequired,
     httpStatus: params.httpStatus,
+    clearContainer: params.clearContainer,
+    providerMetadataPatch: params.providerMetadataPatch,
   });
 }
 
@@ -293,11 +354,6 @@ export async function publishToOfficialPlatform(job: PublishJobRow): Promise<Ada
     // 1. YOUTUBE SHORTS (YouTube Data API v3 Resumable Upload)
     // =========================================================================
     if (job.platform === 'youtube') {
-      const { buffer, sizeBytes } = await getReadableMediaStream({
-        storageProvider: media.storage_provider,
-        objectKey: media.object_key,
-      });
-
       const snippetPayload: Record<string, unknown> = {
         title: publishTexts.youtubeTitle,
         description: publishTexts.youtubeDescription,
@@ -307,105 +363,36 @@ export async function publishToOfficialPlatform(job: PublishJobRow): Promise<Ada
         snippetPayload.tags = parsedTags;
       }
 
-      // Pre-commit resumable session init wrapped in executeWithPlatformAuth:
-      // automatically refreshes expiring/401 tokens and retries init ONCE safely before binary transfer starts.
-      const initResult = await executeWithPlatformAuth<{ uploadLocation: URL }>({
-        socialAccountId: job.social_account_id,
-        platform: 'youtube',
-        stage: 'publish',
-        allowRetryAfterRefresh: true,
-        execute: async (ctx) => {
-          const initResp = await fetch(
-            'https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status',
-            {
-              method: 'POST',
-              headers: {
-                Authorization: `Bearer ${ctx.accessToken}`,
-                'Content-Type': 'application/json; charset=UTF-8',
-                'X-Upload-Content-Length': String(sizeBytes),
-                'X-Upload-Content-Type': media.mime_type || 'video/mp4',
-              },
-              body: JSON.stringify({
-                snippet: snippetPayload,
-                status: {
-                  privacyStatus: target.privacy_status === 'followers_only' ? 'unlisted' : target.privacy_status,
-                  selfDeclaredMadeForKids: false,
-                },
-              }),
-              signal: AbortSignal.timeout(20_000),
-            }
-          );
-
-          if (!initResp.ok) {
-            const rawBody = await initResp.text();
-            return { ok: false, httpStatus: initResp.status, rawBody };
-          }
-
-          const uploadLocation = initResp.headers.get('location');
-          let parsedUploadLoc: URL | null = null;
-          try {
-            if (uploadLocation) parsedUploadLoc = new URL(uploadLocation);
-          } catch {
-            parsedUploadLoc = null;
-          }
-          if (
-            !parsedUploadLoc ||
-            parsedUploadLoc.protocol !== 'https:' ||
-            !parsedUploadLoc.hostname.endsWith('.googleapis.com')
-          ) {
-            throw new PublishAdapterError(
-              'YouTube tidak mengembalikan header lokasi unggahan HTTPS googleapis.com yang valid.',
-              {
-                code: 'YOUTUBE_MISSING_LOCATION',
-                transient: true,
-              }
-            );
-          }
-          return { ok: true, data: { uploadLocation: parsedUploadLoc } };
+      const ytStep = await executeYouTubeResumableStep({
+        job,
+        media,
+        snippetPayload,
+        privacyStatus: target.privacy_status,
+        callbacks: {
+          onLog: (level, message, context) => {
+            appendJobLog(job.workspace_id, job.id, level, message, context || {});
+          },
+          onPersistRemote: async (patch) => {
+            mirrorResumablePatchLocally(job, patch);
+            await updatePublishJobAuthoritative(job.id, patch);
+          },
+          onError: handlePostCommitProviderFailure,
+          throwAdapterError: (message, opts) => {
+            throw new PublishAdapterError(message, opts);
+          },
         },
       });
 
-      if (initResult.tokenCtx.refreshed) {
-        appendJobLog(job.workspace_id, job.id, 'info', 'Token OAuth YouTube diperbarui otomatis sebelum unggah.');
-      }
-
-      db.prepare(`UPDATE publish_jobs SET progress_pct = 55, status = 'Processing', updated_at = ? WHERE id = ?`).run(
-        nowIso(),
-        job.id
-      );
-
-      // Binary transfer uses the pre-authorized uploadLocation — NEVER retried automatically after transfer begins
-      const uploadResp = await fetch(initResult.data.uploadLocation.toString(), {
-        method: 'PUT',
-        headers: {
-          'Content-Length': String(sizeBytes),
-          'Content-Type': media.mime_type || 'video/mp4',
-        },
-        body: new Uint8Array(buffer),
-        signal: AbortSignal.timeout(45_000),
-      });
-      const uploadRaw = await uploadResp.text();
-      let uploadData: { id?: string; error?: { message?: string } } = {};
-      try {
-        uploadData = JSON.parse(uploadRaw);
-      } catch {
-        // non-json
-      }
-
-      if (!uploadResp.ok || !uploadData.id) {
-        await handlePostCommitProviderFailure({
-          tokenCtx: initResult.tokenCtx,
-          httpStatus: uploadResp.status,
-          rawBody: uploadRaw,
-          parsedBody: uploadData as Record<string, unknown>,
-          fallbackCode: 'YOUTUBE_UPLOAD_ERROR',
-          fallbackMessage: uploadData.error?.message || `Unggahan biner YouTube gagal (${uploadResp.status}).`,
-        });
+      if (ytStep.outcome === 'pending_processing') {
+        return ytStep;
       }
 
       return {
-        platformPostId: uploadData.id!,
-        publishedUrl: `https://youtube.com/shorts/${uploadData.id}`,
+        outcome: 'published',
+        platformPostId: ytStep.platformPostId,
+        publishedUrl: ytStep.publishedUrl,
+        reconciled: ytStep.reconciled,
+        providerMetadataPatch: ytStep.providerMetadataPatch,
       };
     }
 
@@ -640,146 +627,35 @@ export async function publishToOfficialPlatform(job: PublishJobRow): Promise<Ada
     // 3. FACEBOOK REELS (Meta Graph API v21.0 — Page Access Token)
     // =========================================================================
     if (job.platform === 'facebook') {
-      const { buffer, sizeBytes } = await getReadableMediaStream({
-        storageProvider: media.storage_provider,
-        objectKey: media.object_key,
-      });
-
-      // Pre-commit upload_phase=start wrapped in executeWithPlatformAuth
-      const startResult = await executeWithPlatformAuth<{
-        pageId: string;
-        videoId: string;
-        uploadUrl: string;
-      }>({
-        socialAccountId: job.social_account_id,
-        platform: 'facebook',
-        stage: 'publish',
-        allowRetryAfterRefresh: true,
-        execute: async (ctx) => {
-          const pageId = String(ctx.metadata.pageId || ctx.account.platform_account_id || '');
-          if (!pageId) {
-            throw new PublishAdapterError('ID Facebook Page tidak ditemukan pada akun.', {
-              code: 'MISSING_PAGE_ID',
-              actionRequired: true,
-            });
-          }
-
-          const startResp = await fetch(
-            `https://graph.facebook.com/v21.0/${encodeURIComponent(pageId)}/video_reels`,
-            {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                upload_phase: 'start',
-                access_token: ctx.accessToken,
-              }),
-              signal: AbortSignal.timeout(20_000),
-            }
-          );
-          const rawBody = await startResp.text();
-          let startJson: {
-            video_id?: string;
-            upload_url?: string;
-            error?: Record<string, unknown>;
-          } = {};
-          try {
-            startJson = JSON.parse(rawBody);
-          } catch {
-            // non-json
-          }
-
-          if (
-            !startResp.ok ||
-            !startJson.video_id ||
-            !startJson.upload_url ||
-            !startJson.upload_url.startsWith('https://')
-          ) {
-            return {
-              ok: false,
-              httpStatus: startResp.status,
-              rawBody,
-              parsedBody: startJson as unknown as Record<string, unknown>,
-            };
-          }
-
-          return {
-            ok: true,
-            data: {
-              pageId,
-              videoId: startJson.video_id,
-              uploadUrl: startJson.upload_url,
-            },
-          };
+      const fbStep = await executeFacebookResumableStep({
+        job,
+        media,
+        description: publishTexts.facebookDescription,
+        callbacks: {
+          onLog: (level, message, context) => {
+            appendJobLog(job.workspace_id, job.id, level, message, context || {});
+          },
+          onPersistRemote: async (patch) => {
+            mirrorResumablePatchLocally(job, patch);
+            await updatePublishJobAuthoritative(job.id, patch);
+          },
+          onError: handlePostCommitProviderFailure,
+          throwAdapterError: (message, opts) => {
+            throw new PublishAdapterError(message, opts);
+          },
         },
       });
 
-      if (startResult.tokenCtx.refreshed) {
-        appendJobLog(job.workspace_id, job.id, 'info', 'Token Facebook Page diperbarui otomatis sebelum unggah.');
-      }
-
-      db.prepare(`UPDATE publish_jobs SET progress_pct = 55, status = 'Processing', updated_at = ? WHERE id = ?`).run(
-        nowIso(),
-        job.id
-      );
-
-      // Binary transfer & publish finish use the validated Page Access Token (no duplicate retries)
-      const ruploadResp = await fetch(startResult.data.uploadUrl, {
-        method: 'POST',
-        headers: {
-          Authorization: `OAuth ${startResult.tokenCtx.accessToken}`,
-          offset: '0',
-          file_size: String(sizeBytes),
-        },
-        body: new Uint8Array(buffer),
-        signal: AbortSignal.timeout(45_000),
-      });
-      if (!ruploadResp.ok) {
-        const ruploadRaw = await ruploadResp.text().catch(() => '');
-        await handlePostCommitProviderFailure({
-          tokenCtx: startResult.tokenCtx,
-          httpStatus: ruploadResp.status,
-          rawBody: ruploadRaw,
-          fallbackCode: 'FB_RUPLOAD_ERROR',
-          fallbackMessage: `Transfer biner Facebook Reels gagal (${ruploadResp.status}).`,
-        });
-      }
-
-      const finishResp = await fetch(
-        `https://graph.facebook.com/v21.0/${encodeURIComponent(startResult.data.pageId)}/video_reels`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            upload_phase: 'finish',
-            video_id: startResult.data.videoId,
-            video_state: 'PUBLISHED',
-            description: publishTexts.facebookDescription,
-            access_token: startResult.tokenCtx.accessToken,
-          }),
-          signal: AbortSignal.timeout(20_000),
-        }
-      );
-      const finishRaw = await finishResp.text();
-      let finishJson: { success?: boolean; error?: { message?: string } } = {};
-      try {
-        finishJson = JSON.parse(finishRaw);
-      } catch {
-        // non-json
-      }
-      if (!finishResp.ok || !finishJson.success) {
-        await handlePostCommitProviderFailure({
-          tokenCtx: startResult.tokenCtx,
-          httpStatus: finishResp.status,
-          rawBody: finishRaw,
-          parsedBody: finishJson as unknown as Record<string, unknown>,
-          fallbackCode: 'FB_REELS_FINISH_ERROR',
-          fallbackMessage: finishJson.error?.message || 'Facebook Reels finish gagal.',
-        });
+      if (fbStep.outcome === 'pending_processing') {
+        return fbStep;
       }
 
       return {
-        platformPostId: startResult.data.videoId,
-        publishedUrl: `https://www.facebook.com/reel/${startResult.data.videoId}`,
+        outcome: 'published',
+        platformPostId: fbStep.platformPostId,
+        publishedUrl: fbStep.publishedUrl,
+        reconciled: fbStep.reconciled,
+        providerMetadataPatch: fbStep.providerMetadataPatch,
       };
     }
 

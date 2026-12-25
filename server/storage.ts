@@ -222,6 +222,82 @@ export async function getReadableMediaStream(params: {
   return { buffer, sizeBytes: buffer.byteLength };
 }
 
+export async function getMediaSizeBytes(params: {
+  storageProvider: string;
+  objectKey: string;
+}): Promise<number> {
+  const info = await verifyStoredObject(params);
+  if (!info.exists) {
+    throw new Error('File media sementara tidak ditemukan di penyimpanan.');
+  }
+  return Math.max(0, Number(info.sizeBytes ?? 0));
+}
+
+export async function getMediaByteRange(params: {
+  storageProvider: string;
+  objectKey: string;
+  start: number;
+  end: number;
+  knownSizeBytes?: number;
+}): Promise<{ buffer: Buffer; start: number; end: number; totalSizeBytes: number }> {
+  const start = Math.max(0, Math.floor(params.start));
+  const end = Math.max(start, Math.floor(params.end));
+
+  if (params.storageProvider === 'r2') {
+    const client = createR2Client();
+    const bucket = process.env.R2_BUCKET_NAME!.trim();
+    const res = await client.send(
+      new GetObjectCommand({
+        Bucket: bucket,
+        Key: params.objectKey,
+        Range: `bytes=${start}-${end}`,
+      })
+    );
+    if (!res.Body) {
+      throw new Error('Objek media R2 kosong atau tidak ditemukan saat membaca chunk.');
+    }
+    const bytes = await res.Body.transformToByteArray();
+    const buffer = Buffer.from(bytes);
+    let totalSizeBytes = params.knownSizeBytes ?? 0;
+    if (res.ContentRange) {
+      const m = /\/(\d+)$/.exec(res.ContentRange);
+      if (m) totalSizeBytes = Number(m[1]);
+    }
+    if (!totalSizeBytes && res.ContentLength && start === 0) {
+      totalSizeBytes = Number(res.ContentLength);
+    }
+    return {
+      buffer,
+      start,
+      end: start + Math.max(0, buffer.byteLength - 1),
+      totalSizeBytes: totalSizeBytes || start + buffer.byteLength,
+    };
+  }
+
+  const localPath = resolveSafeLocalPath(params.objectKey);
+  if (!fs.existsSync(localPath)) {
+    throw new Error('File media sementara tidak ditemukan di penyimpanan.');
+  }
+  const stat = fs.statSync(localPath);
+  const clampedEnd = Math.min(end, Math.max(0, stat.size - 1));
+  const length = Math.max(0, clampedEnd - start + 1);
+  const buffer = Buffer.alloc(length);
+  const fd = fs.openSync(localPath, 'r');
+  try {
+    if (length > 0) {
+      fs.readSync(fd, buffer, 0, length, start);
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return {
+    buffer,
+    start,
+    end: clampedEnd,
+    totalSizeBytes: stat.size,
+  };
+}
+
 export const DEFAULT_PUBLISHING_SIGNED_URL_TTL_SECONDS = 24 * 3600; // 24 hours default for external platform ingestion
 export const MIN_PUBLISHING_SIGNED_URL_TTL_SECONDS = 300; // 5 minutes floor
 export const MAX_R2_SIGNED_URL_TTL_SECONDS = 7 * 24 * 3600; // 7 days (Cloudflare R2 SigV4 maximum)

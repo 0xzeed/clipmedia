@@ -18,6 +18,10 @@ import { getInfraStatus } from './config.ts';
 import { createSupabaseAdminClient } from './supabase.ts';
 import { appendJobLog, PublishAdapterError, publishToOfficialPlatform } from './adapters/publisher.ts';
 import type { PublishJobRow } from './adapters/publisher.ts';
+import {
+  MAX_RESUMABLE_RECOVERY_COUNT,
+  RESUMABLE_LOCK_LEASE_SECONDS,
+} from './resumableUploader.ts';
 import { getWorkspaceRetentionPolicy, safeDeleteMediaAsset } from './mediaLibrary.ts';
 import { dispatchWebhookEvent } from './webhooks.ts';
 import {
@@ -58,7 +62,8 @@ export const DEFAULT_WORKER_BATCH_SIZE = Math.max(
   1,
   Math.min(20, Number(process.env.CRON_WORKER_BATCH_SIZE || (IS_SERVERLESS ? 6 : 10)) || 6)
 );
-export const WORKER_LOCK_LEASE_SECONDS = 150; // 2.5 minutes (> Vercel 60s maxDuration)
+export const WORKER_LOCK_LEASE_SECONDS = RESUMABLE_LOCK_LEASE_SECONDS; // 10 minutes (renewed every chunk/stage)
+export const STALE_LOCK_THRESHOLD_MS = RESUMABLE_LOCK_LEASE_SECONDS * 1000;
 export const WORKER_CONCURRENCY = 4; // Up to 4 independent platform jobs in parallel
 export const WORKER_TIME_BUDGET_MS = Number(
   process.env.WORKER_MAX_EXECUTION_MS || (IS_SERVERLESS ? 42_000 : 120_000)
@@ -211,6 +216,140 @@ function mapRemoteClaimedRowToLocal(row: Record<string, unknown>): PublishJobRow
   return mapped;
 }
 
+async function recoverAndClaimResumableRemoteJobs(params: {
+  admin: NonNullable<ReturnType<typeof createSupabaseAdminClient>>;
+  workerId: string;
+  batchLimit: number;
+  ts: string;
+  lockExpiresIso: string;
+  staleCutoffIso: string;
+  mode: 'recover_only' | 'claim_only' | 'both';
+}): Promise<{ jobs: PublishJobRow[]; recovered: number }> {
+  const { admin, workerId, batchLimit, ts, lockExpiresIso, staleCutoffIso, mode } = params;
+  let recovered = 0;
+  const claimed: PublishJobRow[] = [];
+
+  if (mode === 'recover_only' || mode === 'both') {
+    const { data: lockedRows } = await admin
+      .from('publish_jobs')
+      .select('id,processing_stage,progress_pct,publish_submitted_at,locked_at,worker_lock_expires_at,provider_metadata')
+      .in('platform', ['youtube', 'facebook'])
+      .not('external_container_id', 'is', null)
+      .in('status', ['Creating Container', 'Uploading', 'Processing', 'Ready to Publish', 'Publishing'])
+      .not('locked_at', 'is', null)
+      .limit(20);
+
+    for (const row of (lockedRows || []) as Array<Record<string, unknown>>) {
+      const expiresAt = row.worker_lock_expires_at ? String(row.worker_lock_expires_at) : null;
+      const lockedAt = row.locked_at ? String(row.locked_at) : null;
+      const isStale = Boolean((expiresAt && expiresAt < ts) || (!expiresAt && lockedAt && lockedAt < staleCutoffIso));
+      if (!isStale) continue;
+
+      const metaObj = parseRemoteMetaObj(row.provider_metadata);
+      const resumableObj =
+        metaObj.resumable && typeof metaObj.resumable === 'object' && !Array.isArray(metaObj.resumable)
+          ? ({ ...(metaObj.resumable as Record<string, unknown>) })
+          : null;
+      const nextRecovery = Math.max(0, Number(resumableObj?.recoveryCount || 0)) + 1;
+      const exceeded = nextRecovery >= MAX_RESUMABLE_RECOVERY_COUNT;
+      const nextMeta = resumableObj
+        ? { ...metaObj, resumable: { ...resumableObj, recoveryCount: nextRecovery } }
+        : metaObj;
+
+      const updatePayload: Record<string, unknown> = exceeded
+        ? {
+            status: 'Action Required',
+            processing_stage: 'Action Required',
+            locked_at: null,
+            locked_by: null,
+            worker_lock_expires_at: null,
+            next_check_at: null,
+            completed_at: ts,
+            error_code: 'MAX_RECOVERY_EXCEEDED',
+            error_message: `Unggahan terhenti berulang kali (${nextRecovery}x pemulihan otomatis setelah >10 menit tanpa progres). Periksa file video atau ulangi publikasi secara manual.`,
+            provider_metadata: nextMeta,
+            updated_at: ts,
+          }
+        : {
+            status: 'Processing',
+            processing_stage:
+              typeof row.processing_stage === 'string' && row.processing_stage
+                ? row.processing_stage
+                : row.publish_submitted_at
+                ? 'Publishing'
+                : 'Processing',
+            locked_at: null,
+            locked_by: null,
+            worker_lock_expires_at: null,
+            next_check_at: ts,
+            provider_metadata: nextMeta,
+            updated_at: ts,
+          };
+
+      let q = admin
+        .from('publish_jobs')
+        .update(updatePayload)
+        .eq('id', String(row.id))
+        .not('locked_at', 'is', null);
+      if (expiresAt) {
+        q = q.lt('worker_lock_expires_at', ts);
+      } else {
+        q = q.is('worker_lock_expires_at', null).lt('locked_at', staleCutoffIso);
+      }
+      const { data: upd } = await q.select('id');
+      if (upd && upd.length > 0) recovered++;
+    }
+  }
+
+  if ((mode === 'claim_only' || mode === 'both') && batchLimit > 0) {
+    const { data: dueRows } = await admin
+      .from('publish_jobs')
+      .select('*')
+      .in('platform', ['youtube', 'facebook'])
+      .not('external_container_id', 'is', null)
+      .in('status', ['Processing', 'Ready to Publish', 'Publishing'])
+      .is('locked_at', null)
+      .order('next_check_at', { ascending: true, nullsFirst: true })
+      .limit(batchLimit * 2);
+
+    for (const cand of (dueRows || []) as Array<Record<string, unknown>>) {
+      if (claimed.length >= batchLimit) break;
+      const nextCheckMs = cand.next_check_at ? new Date(String(cand.next_check_at)).getTime() : 0;
+      if (nextCheckMs > Date.now()) continue;
+
+      const { data: locked } = await admin
+        .from('publish_jobs')
+        .update({
+          locked_at: ts,
+          locked_by: workerId,
+          worker_lock_expires_at: lockExpiresIso,
+          started_at: cand.started_at || ts,
+          updated_at: ts,
+        })
+        .eq('id', String(cand.id))
+        .is('locked_at', null)
+        .in('status', ['Processing', 'Ready to Publish', 'Publishing'])
+        .select('*');
+
+      if (locked && locked.length > 0) {
+        claimed.push(mapRemoteClaimedRowToLocal(locked[0] as Record<string, unknown>));
+      }
+    }
+  }
+
+  return { jobs: claimed, recovered };
+}
+
+function parseRemoteMetaObj(raw: unknown): Record<string, unknown> {
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    return raw as Record<string, unknown>;
+  }
+  if (typeof raw === 'string') {
+    return safeParseJsonObj(raw);
+  }
+  return {};
+}
+
 /**
  * Atomically recovers stale locks and claims up to `batchSize` due jobs across all platforms.
  * Prefers Supabase PostgreSQL `claim_publish_jobs` (`FOR UPDATE SKIP LOCKED`), falling back
@@ -227,7 +366,7 @@ async function claimDueJobsAtomically(
   const admin = createSupabaseAdminClient();
   const ts = nowIso();
   const lockExpiresIso = new Date(Date.now() + WORKER_LOCK_LEASE_SECONDS * 1000).toISOString();
-  const staleCutoffIso = new Date(Date.now() - 3 * 60 * 1000).toISOString();
+  const staleCutoffIso = new Date(Date.now() - STALE_LOCK_THRESHOLD_MS).toISOString();
 
   // TIER 1: Authoritative Supabase PostgreSQL FOR UPDATE SKIP LOCKED RPC
   if (admin) {
@@ -253,6 +392,18 @@ async function claimDueJobsAtomically(
         }
       }
 
+      // Backward-compatibility guard for deployments before migration 011:
+      // protect stale (>10m) YouTube/Facebook resumable jobs before legacy RPC Step 6b runs.
+      const preRecover = await recoverAndClaimResumableRemoteJobs({
+        admin,
+        workerId,
+        batchLimit: 0,
+        ts,
+        lockExpiresIso,
+        staleCutoffIso,
+        mode: 'recover_only',
+      }).catch(() => ({ jobs: [], recovered: 0 }));
+
       const { data, error } = await admin.rpc('claim_publish_jobs', {
         p_worker_id: workerId,
         p_batch_size: batchSize,
@@ -261,34 +412,69 @@ async function claimDueJobsAtomically(
 
       if (!error && Array.isArray(data)) {
         const rows = data as Array<Record<string, unknown>>;
-        const recovered = rows.length > 0 ? Number(rows[0].recovered_stale_count ?? 0) : 0;
+        let recovered = preRecover.recovered + (rows.length > 0 ? Number(rows[0].recovered_stale_count ?? 0) : 0);
         const claimed = rows.map(mapRemoteClaimedRowToLocal);
+
+        // Backward-compatibility claim for due YouTube/Facebook resumable jobs when RPC is still migration 005
+        const remaining = batchSize - claimed.length;
+        if (remaining > 0) {
+          const extra = await recoverAndClaimResumableRemoteJobs({
+            admin,
+            workerId,
+            batchLimit: remaining,
+            ts,
+            lockExpiresIso,
+            staleCutoffIso,
+            mode: 'claim_only',
+          }).catch(() => ({ jobs: [], recovered: 0 }));
+          recovered += extra.recovered;
+          const seenIds = new Set(claimed.map((j) => j.id));
+          for (const ej of extra.jobs) {
+            if (!seenIds.has(ej.id)) {
+              claimed.push(ej);
+            }
+          }
+        }
+
         return { jobs: claimed, recovered, claimingMode: 'supabase_rpc' };
       }
 
       // TIER 2: Fallback if migration 005 RPC doesn't exist yet in Supabase
       if (error) {
-        let recovered = 0;
-        // Recover stale locks via Supabase direct query
+        let recovered = preRecover.recovered;
+        // Recover stale non-resumable locks via Supabase direct query (>10 min threshold, max 5x cap)
         const { data: staleRows } = await admin
           .from('publish_jobs')
-          .select('id,retry_count,max_retries')
-          .in('status', ['Uploading', 'Processing'])
+          .select('id,retry_count,max_retries,external_container_id,platform')
+          .in('status', ['Creating Container', 'Uploading', 'Processing', 'Ready to Publish', 'Publishing'])
           .lt('locked_at', staleCutoffIso)
           .limit(20);
 
-        for (const sr of (staleRows || []) as Array<{ id: string; retry_count: number; max_retries: number }>) {
-          const canRetry = sr.retry_count < sr.max_retries;
+        for (const sr of (staleRows || []) as Array<{
+          id: string;
+          retry_count: number;
+          max_retries: number;
+          external_container_id: string | null;
+          platform: string;
+        }>) {
+          if (sr.external_container_id) continue;
+          const nextRetries = sr.retry_count + 1;
+          const exceededCap = nextRetries >= MAX_RESUMABLE_RECOVERY_COUNT || sr.retry_count >= sr.max_retries;
           const { data: upd } = await admin
             .from('publish_jobs')
             .update({
-              status: canRetry ? 'Queued' : 'Failed',
-              retry_count: canRetry ? sr.retry_count + 1 : sr.retry_count,
+              status: exceededCap ? 'Action Required' : 'Retry Scheduled',
+              processing_stage: exceededCap ? 'Action Required' : 'Retry Scheduled',
+              retry_count: exceededCap ? sr.retry_count : nextRetries,
               locked_at: null,
               locked_by: null,
-              error_code: 'STALE_WORKER_LOCK',
-              error_message: 'Eksekusi worker sebelumnya terhenti sebelum selesai dan dipulihkan otomatis.',
-              next_retry_at: canRetry ? new Date(Date.now() + 30_000).toISOString() : null,
+              worker_lock_expires_at: null,
+              error_code: exceededCap ? 'MAX_RECOVERY_EXCEEDED' : 'STALE_WORKER_LOCK',
+              error_message: exceededCap
+                ? 'Eksekusi worker terhenti berulang kali tanpa progres (>10 menit). Silakan periksa file video dan ulangi publikasi secara manual.'
+                : 'Eksekusi worker sebelumnya terhenti lebih dari 10 menit dan dipulihkan otomatis.',
+              next_retry_at: exceededCap ? null : new Date(Date.now() + 30_000).toISOString(),
+              completed_at: exceededCap ? ts : null,
               updated_at: ts,
             })
             .eq('id', sr.id)
@@ -297,37 +483,52 @@ async function claimDueJobsAtomically(
           if (upd && upd.length > 0) recovered++;
         }
 
-        const { data: dueRows } = await admin
-          .from('publish_jobs')
-          .select('*')
-          .in('status', ['Queued', 'Scheduled'])
-          .lte('scheduled_for', ts)
-          .is('locked_at', null)
-          .order('scheduled_for', { ascending: true })
-          .limit(batchSize * 2);
+        const resumableClaim = await recoverAndClaimResumableRemoteJobs({
+          admin,
+          workerId,
+          batchLimit: batchSize,
+          ts,
+          lockExpiresIso,
+          staleCutoffIso,
+          mode: 'claim_only',
+        }).catch(() => ({ jobs: [], recovered: 0 }));
 
-        const claimed: PublishJobRow[] = [];
-        for (const cand of (dueRows || []) as Array<Record<string, unknown>>) {
-          if (claimed.length >= batchSize) break;
-          const nextRetryMs = cand.next_retry_at ? new Date(String(cand.next_retry_at)).getTime() : 0;
-          if (nextRetryMs > Date.now()) continue;
+        const claimed: PublishJobRow[] = [...resumableClaim.jobs];
+        const remaining = batchSize - claimed.length;
 
-          // Atomic conditional lock in Supabase: only ONE worker wins `locked_at IS NULL`
-          const { data: locked } = await admin
+        if (remaining > 0) {
+          const { data: dueRows } = await admin
             .from('publish_jobs')
-            .update({
-              locked_at: ts,
-              locked_by: workerId,
-              started_at: cand.started_at || ts,
-              updated_at: ts,
-            })
-            .eq('id', String(cand.id))
+            .select('*')
+            .in('status', ['Queued', 'Scheduled', 'Retry Scheduled'])
+            .lte('scheduled_for', ts)
             .is('locked_at', null)
-            .in('status', ['Queued', 'Scheduled'])
-            .select('*');
+            .order('scheduled_for', { ascending: true })
+            .limit(remaining * 2);
 
-          if (locked && locked.length > 0) {
-            claimed.push(mapRemoteClaimedRowToLocal(locked[0] as Record<string, unknown>));
+          for (const cand of (dueRows || []) as Array<Record<string, unknown>>) {
+            if (claimed.length >= batchSize) break;
+            const nextRetryMs = cand.next_retry_at ? new Date(String(cand.next_retry_at)).getTime() : 0;
+            if (nextRetryMs > Date.now()) continue;
+
+            // Atomic conditional lock in Supabase: only ONE worker wins `locked_at IS NULL`
+            const { data: locked } = await admin
+              .from('publish_jobs')
+              .update({
+                locked_at: ts,
+                locked_by: workerId,
+                worker_lock_expires_at: lockExpiresIso,
+                started_at: cand.started_at || ts,
+                updated_at: ts,
+              })
+              .eq('id', String(cand.id))
+              .is('locked_at', null)
+              .in('status', ['Queued', 'Scheduled', 'Retry Scheduled'])
+              .select('*');
+
+            if (locked && locked.length > 0) {
+              claimed.push(mapRemoteClaimedRowToLocal(locked[0] as Record<string, unknown>));
+            }
           }
         }
         return { jobs: claimed, recovered, claimingMode: 'supabase_conditional' };
@@ -338,19 +539,13 @@ async function claimDueJobsAtomically(
   }
 
   // TIER 3: Local SQLite atomic recovery & claiming (used in local preview & unit tests)
-  // 3a. Recover stale Instagram jobs that ALREADY have a persisted container_id without losing container or counting retry
-  const staleIgRes = db
+  // 3a. Recover stale resumable jobs (Instagram, YouTube, Facebook) that ALREADY have a persisted
+  //     external_container_id without losing session/offset; cap at MAX_RESUMABLE_RECOVERY_COUNT (5).
+  const staleResumableRows = db
     .prepare(
-      `UPDATE publish_jobs
-       SET status = 'Processing',
-           processing_stage = CASE WHEN publish_submitted_at IS NOT NULL THEN 'Publishing' ELSE 'Processing' END,
-           locked_at = NULL,
-           locked_by = NULL,
-           worker_lock_expires_at = NULL,
-           next_check_at = ?,
-           updated_at = ?
-       WHERE platform = 'instagram'
-         AND external_container_id IS NOT NULL
+      `SELECT id, platform, processing_stage, publish_submitted_at, provider_metadata_json
+       FROM publish_jobs
+       WHERE external_container_id IS NOT NULL
          AND status IN ('Creating Container', 'Uploading', 'Processing', 'Ready to Publish', 'Publishing')
          AND locked_at IS NOT NULL
          AND (
@@ -358,36 +553,121 @@ async function claimDueJobsAtomically(
            OR (worker_lock_expires_at IS NULL AND locked_at < ?)
          )`
     )
-    .run(ts, ts, ts, staleCutoffIso);
+    .all(ts, staleCutoffIso) as Array<{
+    id: string;
+    platform: string;
+    processing_stage: string | null;
+    publish_submitted_at: string | null;
+    provider_metadata_json: string | null;
+  }>;
 
-  // 3b. Recover other abandoned locked jobs
+  let staleResumableRecovered = 0;
+  for (const sr of staleResumableRows) {
+    const metaObj = safeParseJsonObj(sr.provider_metadata_json);
+    const resumableObj =
+      metaObj.resumable && typeof metaObj.resumable === 'object' && !Array.isArray(metaObj.resumable)
+        ? ({ ...(metaObj.resumable as Record<string, unknown>) })
+        : null;
+    const nextRecovery = Math.max(0, Number(resumableObj?.recoveryCount || 0)) + 1;
+    const exceeded = nextRecovery >= MAX_RESUMABLE_RECOVERY_COUNT;
+    const nextMeta = resumableObj
+      ? JSON.stringify({ ...metaObj, resumable: { ...resumableObj, recoveryCount: nextRecovery } })
+      : JSON.stringify(metaObj);
+
+    if (exceeded && sr.platform !== 'instagram') {
+      const upd = db
+        .prepare(
+          `UPDATE publish_jobs
+           SET status = 'Action Required',
+               processing_stage = 'Action Required',
+               locked_at = NULL,
+               locked_by = NULL,
+               worker_lock_expires_at = NULL,
+               next_check_at = NULL,
+               completed_at = ?,
+               error_code = 'MAX_RECOVERY_EXCEEDED',
+               error_message = ?,
+               provider_metadata_json = ?,
+               updated_at = ?
+           WHERE id = ?`
+        )
+        .run(
+          ts,
+          `Unggahan terhenti berulang kali (${nextRecovery}x pemulihan otomatis setelah >10 menit tanpa progres). Periksa file video atau ulangi publikasi secara manual.`,
+          nextMeta,
+          ts,
+          sr.id
+        );
+      if (upd.changes > 0) staleResumableRecovered++;
+    } else {
+      const nextStage =
+        sr.platform === 'instagram'
+          ? sr.publish_submitted_at
+            ? 'Publishing'
+            : 'Processing'
+          : sr.processing_stage || 'Processing';
+      const upd = db
+        .prepare(
+          `UPDATE publish_jobs
+           SET status = 'Processing',
+               processing_stage = ?,
+               locked_at = NULL,
+               locked_by = NULL,
+               worker_lock_expires_at = NULL,
+               next_check_at = ?,
+               provider_metadata_json = ?,
+               updated_at = ?
+           WHERE id = ?`
+        )
+        .run(nextStage, ts, nextMeta, ts, sr.id);
+      if (upd.changes > 0) staleResumableRecovered++;
+    }
+  }
+
+  // 3b. Recover other abandoned locked jobs (no resumable session yet), with max recovery cap
   const staleOtherRes = db
     .prepare(
       `UPDATE publish_jobs
-       SET status = CASE WHEN retry_count < max_retries THEN 'Retry Scheduled' ELSE 'Failed' END,
-           processing_stage = CASE WHEN retry_count < max_retries THEN 'Retry Scheduled' ELSE 'Failed' END,
-           retry_count = CASE WHEN retry_count < max_retries THEN retry_count + 1 ELSE retry_count END,
+       SET status = CASE WHEN retry_count < max_retries AND retry_count < ? THEN 'Retry Scheduled' ELSE 'Action Required' END,
+           processing_stage = CASE WHEN retry_count < max_retries AND retry_count < ? THEN 'Retry Scheduled' ELSE 'Action Required' END,
+           retry_count = CASE WHEN retry_count < max_retries AND retry_count < ? THEN retry_count + 1 ELSE retry_count END,
            locked_at = NULL,
            locked_by = NULL,
            worker_lock_expires_at = NULL,
-           error_code = 'STALE_WORKER_LOCK',
-           error_message = 'Eksekusi worker sebelumnya terhenti sebelum selesai dan dipulihkan otomatis.',
-           next_retry_at = CASE WHEN retry_count < max_retries THEN ? ELSE NULL END,
-           completed_at = CASE WHEN retry_count < max_retries THEN NULL ELSE ? END,
+           error_code = CASE WHEN retry_count < max_retries AND retry_count < ? THEN 'STALE_WORKER_LOCK' ELSE 'MAX_RECOVERY_EXCEEDED' END,
+           error_message = CASE
+             WHEN retry_count < max_retries AND retry_count < ? THEN 'Eksekusi worker sebelumnya terhenti lebih dari 10 menit dan dipulihkan otomatis.'
+             ELSE 'Eksekusi worker terhenti berulang kali tanpa selesai. Silakan periksa file video dan ulangi publikasi secara manual.'
+           END,
+           next_retry_at = CASE WHEN retry_count < max_retries AND retry_count < ? THEN ? ELSE NULL END,
+           completed_at = CASE WHEN retry_count < max_retries AND retry_count < ? THEN NULL ELSE ? END,
            updated_at = ?
        WHERE status IN ('Creating Container', 'Uploading', 'Processing', 'Ready to Publish', 'Publishing')
-         AND NOT (platform = 'instagram' AND external_container_id IS NOT NULL)
+         AND external_container_id IS NULL
          AND locked_at IS NOT NULL
          AND (
            (worker_lock_expires_at IS NOT NULL AND worker_lock_expires_at < ?)
            OR (worker_lock_expires_at IS NULL AND locked_at < ?)
          )`
     )
-    .run(new Date(Date.now() + 30_000).toISOString(), ts, ts, ts, staleCutoffIso);
+    .run(
+      MAX_RESUMABLE_RECOVERY_COUNT - 1,
+      MAX_RESUMABLE_RECOVERY_COUNT - 1,
+      MAX_RESUMABLE_RECOVERY_COUNT - 1,
+      MAX_RESUMABLE_RECOVERY_COUNT - 1,
+      MAX_RESUMABLE_RECOVERY_COUNT - 1,
+      MAX_RESUMABLE_RECOVERY_COUNT - 1,
+      new Date(Date.now() + 30_000).toISOString(),
+      MAX_RESUMABLE_RECOVERY_COUNT - 1,
+      ts,
+      ts,
+      ts,
+      staleCutoffIso
+    );
 
-  const recovered = Number(staleIgRes.changes || 0) + Number(staleOtherRes.changes || 0);
+  const recovered = staleResumableRecovered + Number(staleOtherRes.changes || 0);
 
-  // 3c. Select due candidates (both standard queued/scheduled/retry jobs AND IG containers ready for status check)
+  // 3c. Select due candidates (queued/scheduled/retry jobs AND resumable IG/YT/FB sessions ready for next chunk/check)
   const candidates = db
     .prepare(
       `SELECT * FROM publish_jobs
@@ -403,15 +683,14 @@ async function claimDueJobsAtomically(
            AND (next_retry_at IS NULL OR next_retry_at <= ?)
          )
          OR (
-           platform = 'instagram'
-           AND external_container_id IS NOT NULL
+           external_container_id IS NOT NULL
            AND status IN ('Processing', 'Ready to Publish', 'Publishing')
            AND (next_check_at IS NULL OR next_check_at <= ?)
          )
        )
        ORDER BY
          CASE
-           WHEN platform = 'instagram' AND external_container_id IS NOT NULL THEN 0
+           WHEN external_container_id IS NOT NULL AND status IN ('Processing', 'Ready to Publish', 'Publishing') THEN 0
            WHEN status = 'Retry Scheduled' THEN 1
            ELSE 2
          END ASC,
@@ -477,12 +756,12 @@ async function executeSingleClaimedJob(
 ): Promise<'published' | 'processing' | 'retried' | 'failed'> {
   const startMs = Date.now();
   const startIso = nowIso();
-  const isIgContainerCheck = job.platform === 'instagram' && Boolean(job.external_container_id);
+  const isResumableContinuation = Boolean(job.external_container_id);
 
-  // Transition non-IG jobs (or initial IG jobs) to active status while preserving IG container stage
-  if (!isIgContainerCheck) {
+  // Transition initial jobs to active status while preserving resumable upload/container stage & progress
+  if (!isResumableContinuation) {
     const activeStatus = job.platform === 'instagram' ? 'Creating Container' : 'Uploading';
-    const activeProgress = job.platform === 'instagram' ? 20 : 25;
+    const activeProgress = job.platform === 'instagram' ? 20 : 5;
     db.prepare(
       `UPDATE publish_jobs
        SET status = ?, processing_stage = ?, progress_pct = ?, updated_at = ?
@@ -497,11 +776,11 @@ async function executeSingleClaimedJob(
   }
 
   const attemptId = newId();
-  const attemptNum = isIgContainerCheck
+  const attemptNum = isResumableContinuation
     ? Math.max(1, job.retry_count + 1)
     : job.retry_count + 1;
 
-  if (!isIgContainerCheck) {
+  if (!isResumableContinuation) {
     db.prepare(
       `INSERT INTO publish_attempts (id, publish_job_id, attempt_number, status, started_at)
        VALUES (?, ?, ?, ?, ?)`
@@ -529,8 +808,8 @@ async function executeSingleClaimedJob(
       .get(job.social_account_id, job.post_id) as { title?: string; account_name?: string } | undefined;
   }
 
-  // Send deduplicated publishing_started notification only on initial start/retry (not on IG status polling ticks)
-  if (!isIgContainerCheck) {
+  // Send deduplicated publishing_started notification only on initial start/retry (not on resumable chunk/status ticks)
+  if (!isResumableContinuation) {
     await notifyTelegramPublishingStarted(job.workspace_id, {
       jobId: job.id,
       postId: job.post_id,
@@ -545,7 +824,7 @@ async function executeSingleClaimedJob(
     const result = await publishToOfficialPlatform(job);
 
     // =========================================================================
-    // ASYNC PROCESSING CONTINUATION (Instagram container IN_PROGRESS / reconciling)
+    // ASYNC PROCESSING CONTINUATION (IG container / YT & FB resumable chunks)
     // =========================================================================
     if ('outcome' in result && result.outcome === 'pending_processing') {
       const checkIso = nowIso();
@@ -581,7 +860,7 @@ async function executeSingleClaimedJob(
         job.id
       );
 
-      if (!isIgContainerCheck) {
+      if (!isResumableContinuation) {
         db.prepare(
           `UPDATE publish_attempts SET status = 'Processing', http_status = 200, finished_at = ? WHERE id = ?`
         ).run(checkIso, attemptId);
@@ -640,7 +919,7 @@ async function executeSingleClaimedJob(
       job.id
     );
 
-    if (!isIgContainerCheck) {
+    if (!isResumableContinuation) {
       db.prepare(
         `UPDATE publish_attempts SET status = 'Published', http_status = 200, finished_at = ? WHERE id = ?`
       ).run(finishIso, attemptId);
@@ -716,10 +995,17 @@ async function executeSingleClaimedJob(
       ...safeParseJsonObj(job.provider_metadata_json),
       ...(isAdapterErr && err.providerMetadataPatch ? err.providerMetadataPatch : {}),
     };
+    const preserveResumableProgress =
+      !clearContainer && Boolean(nextContainerId || mergedMeta.resumable);
+    const nextProgressPct = preserveResumableProgress ? Math.max(0, job.progress_pct || 0) : 0;
+    const nextStageLabel =
+      preserveResumableProgress && nextStatus === 'Retry Scheduled' && job.processing_stage
+        ? job.processing_stage
+        : nextStatus;
 
     db.prepare(
       `UPDATE publish_jobs
-       SET status = ?, processing_stage = ?, progress_pct = 0, retry_count = ?, next_retry_at = ?,
+       SET status = ?, processing_stage = ?, progress_pct = ?, retry_count = ?, next_retry_at = ?,
            next_check_at = NULL,
            external_container_id = ?, external_container_status = ?, publish_submitted_at = ?,
            locked_at = NULL, locked_by = NULL, worker_lock_expires_at = NULL,
@@ -728,7 +1014,8 @@ async function executeSingleClaimedJob(
        WHERE id = ?`
     ).run(
       nextStatus,
-      nextStatus,
+      nextStageLabel,
+      nextProgressPct,
       canRetry ? attemptNum : job.retry_count,
       nextRetryAt,
       nextContainerId,
@@ -743,7 +1030,7 @@ async function executeSingleClaimedJob(
       job.id
     );
 
-    if (!isIgContainerCheck) {
+    if (!isResumableContinuation) {
       db.prepare(
         `UPDATE publish_attempts
          SET status = ?, http_status = ?, error_code = ?, error_message = ?, finished_at = ?
@@ -755,8 +1042,8 @@ async function executeSingleClaimedJob(
 
     await updatePublishJobAuthoritative(job.id, {
       status: nextStatus,
-      processing_stage: nextStatus,
-      progress_pct: 0,
+      processing_stage: nextStageLabel,
+      progress_pct: nextProgressPct,
       retry_count: canRetry ? attemptNum : job.retry_count,
       next_retry_at: nextRetryAt,
       next_check_at: null,
@@ -951,7 +1238,7 @@ export async function getQueueDiagnostics(
 
   const nowMs = Date.now();
   const nowStr = new Date(nowMs).toISOString();
-  const staleCutoffStr = new Date(nowMs - 3 * 60 * 1000).toISOString();
+  const staleCutoffStr = new Date(nowMs - STALE_LOCK_THRESHOLD_MS).toISOString();
   const overdueCutoffStr = new Date(nowMs - 2 * 60 * 1000).toISOString();
 
   const recentRuns = await fetchQueueWorkerRunsAuthoritative(8);
