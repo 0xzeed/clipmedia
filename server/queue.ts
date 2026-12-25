@@ -86,6 +86,37 @@ export interface QueueProcessSummary {
   cleanedMedia: number;
   durationMs: number;
   claimingMode: 'supabase_rpc' | 'supabase_conditional' | 'local_sqlite';
+  idle?: boolean;
+  maintenanceRan?: boolean;
+}
+
+const idleDurationSamples: number[] = [];
+const MAX_IDLE_DURATION_SAMPLES = 60;
+
+function recordIdleDurationSample(durationMs: number): void {
+  idleDurationSamples.push(Math.max(0, Math.round(durationMs)));
+  if (idleDurationSamples.length > MAX_IDLE_DURATION_SAMPLES) {
+    idleDurationSamples.shift();
+  }
+}
+
+export function getIdleCronTimingStats(): {
+  samples: number;
+  lastMs: number | null;
+  avgMs: number | null;
+  maxMs: number | null;
+} {
+  if (idleDurationSamples.length === 0) {
+    return { samples: 0, lastMs: null, avgMs: null, maxMs: null };
+  }
+  const sum = idleDurationSamples.reduce((acc, v) => acc + v, 0);
+  const max = idleDurationSamples.reduce((acc, v) => (v > acc ? v : acc), 0);
+  return {
+    samples: idleDurationSamples.length,
+    lastMs: idleDurationSamples[idleDurationSamples.length - 1],
+    avgMs: Math.round(sum / idleDurationSamples.length),
+    maxMs: max,
+  };
 }
 
 export interface QueueDiagnosticsReport {
@@ -113,6 +144,12 @@ export interface QueueDiagnosticsReport {
     serverlessMode: boolean;
     vercelCronSchedule: string;
     recommendedExternalScheduler: string;
+    idleTiming?: {
+      samples: number;
+      lastMs: number | null;
+      avgMs: number | null;
+      maxMs: number | null;
+    };
   };
 }
 
@@ -1115,56 +1152,75 @@ export async function processPendingQueue(
   let cleanedMedia = 0;
   let runError: string | null = null;
 
+  let runIdleMaintenance = false;
+  let isIdleTick = false;
+
   try {
     const claimRes = await claimDueJobsAtomically(workerId, clampedBatch);
     claimed = claimRes.jobs;
     recovered = claimRes.recovered;
     claimingMode = claimRes.claimingMode;
 
-    // Cold-start serverless guarantee: hydrate parent posts, post_targets, media_assets,
-    // social_accounts, and oauth_credentials from Supabase BEFORE running any publisher adapter.
-    if (claimed.length > 0 && getInfraStatus().supabaseConfigured) {
-      await hydrateClaimedJobsContextFromSupabase(claimed);
-    }
+    isIdleTick = claimed.length === 0 && recovered === 0;
 
-    // Execute independent platform jobs with bounded concurrency so Instagram never blocks YouTube/Facebook/TikTok
-    let cursor = 0;
-    const concurrency = Math.min(WORKER_CONCURRENCY, Math.max(1, claimed.length));
-    const workers: Promise<void>[] = [];
-
-    for (let w = 0; w < concurrency; w++) {
-      workers.push(
-        (async () => {
-          while (cursor < claimed.length) {
-            const idx = cursor++;
-            const job = claimed[idx];
-            if (!job) break;
-
-            // Respect serverless execution time budget so worker finishes cleanly before Vercel kills it
-            if (Date.now() - startedMs >= WORKER_TIME_BUDGET_MS) {
-              await releaseUnusedClaim(job);
-              continue;
-            }
-
-            const outcome = await executeSingleClaimedJob(job);
-            if (outcome === 'published') published++;
-            else if (outcome === 'processing') processing++;
-            else if (outcome === 'retried') retried++;
-            else if (outcome === 'failed') failed++;
+    if (isIdleTick) {
+      // Single coordinated gate for ALL idle background work (outbox, expired media, heartbeat, retention).
+      // 14 out of 15 idle 1-min ticks return immediately after the single 0-byte HEAD pre-check.
+      runIdleMaintenance = await acquireSharedThrottleSlot('queue_idle_maintenance_15m', 15 * 60);
+      if (runIdleMaintenance) {
+        if (Date.now() - startedMs < WORKER_TIME_BUDGET_MS) {
+          const shouldSweepMedia = await acquireSharedThrottleSlot(
+            'queue_cleanup_expired_media_60m',
+            60 * 60
+          );
+          if (shouldSweepMedia) {
+            cleanedMedia = await cleanupExpiredMedia();
           }
-        })()
-      );
-    }
+        }
+        await processPendingTelegramOutbox().catch(() => undefined);
+      }
+    } else {
+      // Cold-start serverless guarantee: hydrate parent posts, post_targets, media_assets,
+      // social_accounts, and oauth_credentials from Supabase BEFORE running any publisher adapter.
+      if (claimed.length > 0 && getInfraStatus().supabaseConfigured) {
+        await hydrateClaimedJobsContextFromSupabase(claimed);
+      }
 
-    await Promise.allSettled(workers);
+      // Execute independent platform jobs with bounded concurrency so Instagram never blocks YouTube/Facebook/TikTok
+      let cursor = 0;
+      const concurrency = Math.min(WORKER_CONCURRENCY, Math.max(1, claimed.length));
+      const workers: Promise<void>[] = [];
 
-    // Throttle idle media/attachment expiration sweep to once per 30 min (cross-instance when KV configured)
-    if (Date.now() - startedMs < WORKER_TIME_BUDGET_MS) {
-      const shouldSweepMedia =
-        claimed.length > 0 || (await acquireSharedThrottleSlot('queue_cleanup_expired_media_30m', 30 * 60));
-      if (shouldSweepMedia) {
+      for (let w = 0; w < concurrency; w++) {
+        workers.push(
+          (async () => {
+            while (cursor < claimed.length) {
+              const idx = cursor++;
+              const job = claimed[idx];
+              if (!job) break;
+
+              // Respect serverless execution time budget so worker finishes cleanly before Vercel kills it
+              if (Date.now() - startedMs >= WORKER_TIME_BUDGET_MS) {
+                await releaseUnusedClaim(job);
+                continue;
+              }
+
+              const outcome = await executeSingleClaimedJob(job);
+              if (outcome === 'published') published++;
+              else if (outcome === 'processing') processing++;
+              else if (outcome === 'retried') retried++;
+              else if (outcome === 'failed') failed++;
+            }
+          })()
+        );
+      }
+
+      await Promise.allSettled(workers);
+
+      if (Date.now() - startedMs < WORKER_TIME_BUDGET_MS && claimed.length > 0) {
         cleanedMedia = await cleanupExpiredMedia();
       }
+      await processPendingTelegramOutbox().catch(() => undefined);
     }
 
     if (recovered > 0 || cleanedMedia > 0) {
@@ -1181,36 +1237,38 @@ export async function processPendingQueue(
   const finishedAt = nowIso();
   const durationMs = Date.now() - startedMs;
 
-  // Check Telegram outbox at most once per 3 minutes when cron is idle (uses 0-byte HEAD pre-check)
-  const shouldCheckOutbox =
-    claimed.length > 0 || (await acquireSharedThrottleSlot('queue_tg_outbox_check_3m', 3 * 60));
-  if (shouldCheckOutbox) {
-    await processPendingTelegramOutbox().catch(() => undefined);
+  if (isIdleTick && !runError) {
+    recordIdleDurationSample(durationMs);
   }
 
-  await recordQueueWorkerRunAuthoritative({
-    id: runId,
-    worker_id: workerId,
-    trigger_source: triggerSource,
-    started_at: startedAt,
-    finished_at: finishedAt,
-    duration_ms: durationMs,
-    status: runError ? 'failed' : 'completed',
-    claimed_count: claimed.length,
-    published_count: published,
-    processing_count: processing,
-    retried_count: retried,
-    failed_count: failed,
-    recovered_count: recovered,
-    cleaned_media_count: cleanedMedia,
-    error_message: runError,
-    metadata: {
-      claimingMode,
-      batchSize: clampedBatch,
-      serverless: IS_SERVERLESS,
-    },
-    created_at: startedAt,
-  }).catch(() => undefined);
+  // Only persist worker run row when active, errored, or on the 15-min idle maintenance tick
+  if (!isIdleTick || runIdleMaintenance || runError) {
+    await recordQueueWorkerRunAuthoritative({
+      id: runId,
+      worker_id: workerId,
+      trigger_source: triggerSource,
+      started_at: startedAt,
+      finished_at: finishedAt,
+      duration_ms: durationMs,
+      status: runError ? 'failed' : 'completed',
+      claimed_count: claimed.length,
+      published_count: published,
+      processing_count: processing,
+      retried_count: retried,
+      failed_count: failed,
+      recovered_count: recovered,
+      cleaned_media_count: cleanedMedia,
+      error_message: runError,
+      metadata: {
+        claimingMode,
+        batchSize: clampedBatch,
+        serverless: IS_SERVERLESS,
+        idle: isIdleTick,
+        maintenanceRan: runIdleMaintenance,
+      },
+      created_at: startedAt,
+    }).catch(() => undefined);
+  }
 
   return {
     runId,
@@ -1225,6 +1283,8 @@ export async function processPendingQueue(
     cleanedMedia,
     durationMs,
     claimingMode,
+    idle: isIdleTick,
+    maintenanceRan: runIdleMaintenance,
   };
 }
 
@@ -1368,6 +1428,7 @@ export async function getQueueDiagnostics(
       serverlessMode: IS_SERVERLESS,
       vercelCronSchedule: '0 0 * * *',
       recommendedExternalScheduler: 'Supabase pg_cron + pg_net (* * * * *)',
+      idleTiming: getIdleCronTimingStats(),
     },
   };
 }

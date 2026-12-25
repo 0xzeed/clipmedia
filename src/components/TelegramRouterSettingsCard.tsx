@@ -181,7 +181,7 @@ export function TelegramRouterSettingsCard({ timezone }: { timezone: string }) {
   const isWorkerTestActive = Boolean(workerTest && !TERMINAL_TEST_STATUSES.has(workerTest.status));
   const { shouldPoll: shouldPollWorkerTest } = useIdleVisibility({ enabled: isWorkerTestActive });
 
-  // Poll active isolated worker test every 5 seconds until terminal status (pauses when hidden or idle >5m)
+  // Poll active isolated worker test every 10 seconds until terminal status (pauses when hidden or idle >5m)
   useEffect(() => {
     if (!workerTest || TERMINAL_TEST_STATUSES.has(workerTest.status) || !shouldPollWorkerTest) return;
     let active = true;
@@ -196,7 +196,7 @@ export function TelegramRouterSettingsCard({ timezone }: { timezone: string }) {
       } catch {
         // Keep last state on transient polling error
       }
-    }, 5000);
+    }, 10000);
     return () => {
       active = false;
       window.clearInterval(timer);

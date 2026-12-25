@@ -1130,8 +1130,10 @@ export function createAppRouter(): express.Router {
 
     const workerId = `cron-worker-${newId().slice(0, 8)}`;
     const summary = await processPendingQueue(workerId, batchSize, triggerSource);
-    // Throttled strictly to once per 24h in background — never delays the 1-minute queue cron
-    void runOperationalRetentionIfDue().catch(() => undefined);
+    // Run 24h-throttled operational retention only during the coordinated 15-min idle maintenance tick
+    if (summary.maintenanceRan) {
+      await runOperationalRetentionIfDue().catch(() => undefined);
+    }
     res.json({ ok: true, summary });
   });
 

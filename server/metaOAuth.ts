@@ -128,7 +128,7 @@ export function logMetaDiagnostic(
   const safeSummary = sanitizeProviderError(summary, 'Meta OAuth diagnostic');
   if (level === 'warn') {
     console.warn(`[ClipMedia Meta OAuth] ${safeSummary}`, safePayload);
-  } else {
+  } else if (process.env.NODE_ENV !== 'production') {
     console.info(`[ClipMedia Meta OAuth] ${safeSummary}`, safePayload);
   }
 }

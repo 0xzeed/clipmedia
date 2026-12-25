@@ -6,7 +6,9 @@
  */
 
 interface MemoryCacheEntry {
-  valueJson: string;
+  valueJson?: string;
+  parsedValue?: unknown;
+  hasParsed: boolean;
   expiresAt: number;
 }
 
@@ -61,10 +63,18 @@ export async function sharedCacheGetJson<T>(key: string): Promise<T | null> {
   if (local) {
     if (local.expiresAt > now) {
       sharedCacheHits += 1;
-      try {
-        return JSON.parse(local.valueJson) as T;
-      } catch {
-        memoryStore.delete(key);
+      if (local.hasParsed) {
+        return local.parsedValue as T;
+      }
+      if (local.valueJson) {
+        try {
+          const parsed = JSON.parse(local.valueJson) as T;
+          local.parsedValue = parsed;
+          local.hasParsed = true;
+          return parsed;
+        } catch {
+          memoryStore.delete(key);
+        }
       }
     } else {
       memoryStore.delete(key);
@@ -92,14 +102,16 @@ export async function sharedCacheGetJson<T>(key: string): Promise<T | null> {
       sharedCacheMisses += 1;
       return null;
     }
-    // Warm local memory briefly (30s) to avoid repeated KV round-trips within one burst
+    const parsed = JSON.parse(payload.result) as T;
+    // Warm local memory briefly (30s) with parsed value to avoid repeated KV round-trips and JSON.parse
     memoryStore.set(key, {
-      valueJson: payload.result,
+      parsedValue: parsed,
+      hasParsed: true,
       expiresAt: now + 30_000,
     });
     pruneMemory();
     sharedCacheHits += 1;
-    return JSON.parse(payload.result) as T;
+    return parsed;
   } catch {
     sharedCacheErrors += 1;
     return null;
@@ -108,21 +120,23 @@ export async function sharedCacheGetJson<T>(key: string): Promise<T | null> {
 
 export async function sharedCacheSetJson(key: string, value: unknown, ttlSeconds: number): Promise<void> {
   const safeTtl = Math.max(5, Math.min(86_400, Math.floor(ttlSeconds)));
+  const expiresAt = Date.now() + safeTtl * 1000;
+  memoryStore.set(key, {
+    parsedValue: value,
+    hasParsed: true,
+    expiresAt,
+  });
+  pruneMemory();
+
+  const cfg = getKvConfig();
+  if (!cfg) return;
+
   let encoded: string;
   try {
     encoded = JSON.stringify(value);
   } catch {
     return;
   }
-
-  memoryStore.set(key, {
-    valueJson: encoded,
-    expiresAt: Date.now() + safeTtl * 1000,
-  });
-  pruneMemory();
-
-  const cfg = getKvConfig();
-  if (!cfg) return;
 
   try {
     await fetch(`${cfg.url}/set/${encodeURIComponent(key)}?EX=${safeTtl}`, {
@@ -186,11 +200,11 @@ export async function acquireSharedThrottleSlot(key: string, intervalSeconds: nu
         const body = (await res.json()) as { result?: string | null };
         const acquired = body.result === 'OK';
         if (acquired) {
-          memoryStore.set(`throttle:${key}`, { valueJson: '1', expiresAt: now + safeSec * 1000 });
+          memoryStore.set(`throttle:${key}`, { parsedValue: true, hasParsed: true, expiresAt: now + safeSec * 1000 });
           pruneMemory();
         } else {
           // Cache locally for 30s so repeated ticks inside the same instance skip KV
-          memoryStore.set(`throttle:${key}`, { valueJson: '1', expiresAt: now + Math.min(30_000, safeSec * 1000) });
+          memoryStore.set(`throttle:${key}`, { parsedValue: true, hasParsed: true, expiresAt: now + Math.min(30_000, safeSec * 1000) });
           pruneMemory();
         }
         return acquired;
@@ -200,7 +214,7 @@ export async function acquireSharedThrottleSlot(key: string, intervalSeconds: nu
     }
   }
 
-  memoryStore.set(`throttle:${key}`, { valueJson: '1', expiresAt: now + safeSec * 1000 });
+  memoryStore.set(`throttle:${key}`, { parsedValue: true, hasParsed: true, expiresAt: now + safeSec * 1000 });
   pruneMemory();
   return true;
 }

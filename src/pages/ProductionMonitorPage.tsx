@@ -200,7 +200,7 @@ export function ProductionMonitorPage({ timezone, onNavigate }: Props) {
                 : 'bg-white dark:bg-zinc-900 text-zinc-700 dark:text-zinc-300 border-zinc-200 dark:border-zinc-800'
             }`}
           >
-            Auto-Refresh 10d: {autoRefresh ? 'Aktif' : 'Nonaktif'}
+            Auto-Refresh 45d: {autoRefresh ? 'Aktif' : 'Nonaktif'}
           </button>
           <button
             type="button"
